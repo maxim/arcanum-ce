@@ -2338,41 +2338,19 @@ bool tig_file_copy_native(const char* src, const char* dst)
 bool tig_file_copy_internal(TigFile* dst, TigFile* src)
 {
     unsigned char buffer[1 << 15];
-    unsigned int size;
+    int remaining = tig_file_filelength(src);
 
-    // FIX (porting bug #336): the test is of the length (0x53126f `test
-    // esi,esi`); CE tested the stream. No effect: an empty file fails at the
-    // zero-size read below either way.
-    size = tig_file_filelength(src);
-    if (size == 0) {
-        return false;
-    }
-
-    // NOTE: Faithful: a file whose length is a multiple of 32 KiB is copied
-    // in full and then reported as a failure, because the last read is of
-    // zero bytes (0x5312c7-0x5312e7). CE's save-folder migration counts such
-    // a file as not copied.
-    while (size >= sizeof(buffer)) {
-        if (tig_file_fread(buffer, sizeof(buffer), 1, src) != 1) {
+    // A zero-length tail read reported a good copy as failed.
+    while (remaining > 0) {
+        size_t chunk = (size_t)remaining < sizeof(buffer) ? (size_t)remaining : sizeof(buffer);
+        if (tig_file_fread(buffer, chunk, 1, src) != 1
+            || tig_file_fwrite(buffer, chunk, 1, dst) != 1) {
             return false;
         }
-
-        if (tig_file_fwrite(buffer, sizeof(buffer), 1, dst) != 1) {
-            return false;
-        }
-
-        size -= sizeof(buffer);
+        remaining -= (int)chunk;
     }
 
-    if (tig_file_fread(buffer, size, 1, src) != 1) {
-        return false;
-    }
-
-    if (tig_file_fwrite(buffer, size, 1, dst) != 1) {
-        return false;
-    }
-
-    return true;
+    return remaining == 0;
 }
 
 // 0x531320

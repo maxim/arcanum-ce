@@ -1305,8 +1305,33 @@ TEST(rmdir_ex_removes_under_every_directory_repository)
     tig_file_rmdir("./arcanum_test_rmdir_a");
 }
 
+TEST(copy_accepts_empty_and_whole_block_files)
+{
+    static const int sizes[] = { 0, 32767, 32768, 32769, 163840 };
+    static unsigned char source[163840];
+    static unsigned char copy[sizeof(source) + 1];
+
+    for (size_t i = 0; i < sizeof(source); i++) {
+        source[i] = (unsigned char)(i ^ (i >> 9));
+    }
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        CHECK(write_bytes(BASE_PATH, source, sizes[i]));
+        CHECK(tig_file_copy(BASE_PATH, MOD_PATH));
+        FILE* stream = fopen(MOD_PATH, "rb");
+        CHECK(stream != NULL);
+        if (stream != NULL) {
+            CHECK_INT(fread(copy, 1, sizeof(copy), stream), sizes[i]);
+            CHECK_INT(memcmp(source, copy, sizes[i]), 0);
+            fclose(stream);
+        }
+        remove(BASE_PATH);
+        remove(MOD_PATH);
+    }
+}
+
 void test_file_suite(void)
 {
+    RUN(copy_accepts_empty_and_whole_block_files);
     RUN(the_save_folder_redirect_rewrites_only_a_leading_save_component);
     RUN(rmdir_answers_whether_the_directory_went);
     RUN(rmdir_ex_removes_under_every_directory_repository);
