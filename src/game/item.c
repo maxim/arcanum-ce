@@ -1222,6 +1222,11 @@ int64_t item_find_by_proto(int64_t parent_obj, int64_t item_prototype_obj, unsig
             continue;
         }
 
+        // Schematic searches (0x7) need a usable round, not an empty stack.
+        if (flags == 0x7 && obj_field_int32_get(item_obj, OBJ_F_TYPE) == OBJ_TYPE_AMMO
+            && obj_field_int32_get(item_obj, OBJ_F_AMMO_QUANTITY) <= 0) {
+            continue;
+        }
         if ((flags & 0x04) != 0) {
             if (obj_field_int32_get(item_obj, OBJ_F_DESCRIPTION) != obj_field_int32_get(item_prototype_obj, OBJ_F_DESCRIPTION)) {
                 continue;

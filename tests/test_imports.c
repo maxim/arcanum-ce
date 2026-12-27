@@ -221,8 +221,29 @@ TEST(a_cancelled_throw_returns_one_item_without_spending_ap)
     feature_clear_overrides();
 }
 
+TEST(an_empty_ammo_stack_is_not_an_ingredient)
+{
+    int64_t pc = living(OBJ_TYPE_PC);
+    int64_t proto = obj_harness_create_proto(OBJ_TYPE_AMMO);
+    int64_t item;
+    test_obj_find_move_off = true;
+    obj_create_inst(proto, 1, &item);
+    test_obj_find_move_off = false;
+    obj_arrayfield_obj_set(pc, OBJ_F_CRITTER_INVENTORY_LIST_IDX, 0, item);
+    obj_field_int32_set(pc, OBJ_F_CRITTER_INVENTORY_NUM, 1);
+    obj_field_int32_set(item, OBJ_F_AMMO_QUANTITY, 1);
+    CHECK(item_find_by_proto(pc, proto, 7) == item);
+    obj_field_int32_set(item, OBJ_F_AMMO_QUANTITY, 0);
+    CHECK(item_find_by_proto(pc, proto, 7) == OBJ_HANDLE_NULL);
+    CHECK(item_find_by_proto(pc, proto, 0) == item);
+    obj_harness_destroy(item);
+    obj_harness_destroy(proto);
+    obj_harness_destroy(pc);
+}
+
 void test_imports_suite(void)
 {
+    RUN(an_empty_ammo_stack_is_not_an_ingredient);
     RUN(a_cancelled_throw_returns_one_item_without_spending_ap);
     RUN(a_dead_target_and_our_own_follower_do_not_lock_combat);
 }
