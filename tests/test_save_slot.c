@@ -428,6 +428,31 @@ TEST(exact_slot_resolution_uses_the_newest_label_within_the_requested_slot)
     slot_name = "Slot0001";
 }
 
+TEST(a_deleted_save_is_gone_with_all_its_labels)
+{
+    begin(true);
+    add_older_label();
+    CHECK(save_transaction_delete("Slot0001description"));
+    CHECK(access(REPO "/Save/Slot0001description.gsi", F_OK) != 0);
+    CHECK(access(REPO "/Save/Slot0001another.gsi", F_OK) != 0);
+    CHECK(access(REPO "/Save/Slot0001.tfaf", F_OK) != 0);
+    CHECK(access(REPO "/Save/Slot0001.tfai", F_OK) != 0);
+    CHECK(access(REPO "/Save/Slot0001.bmp", F_OK) != 0);
+    CHECK(!save_transaction_delete("Slot"));
+    end();
+
+    // When a file can't be removed, the save stays as it was.
+    begin(true);
+    armed = true;
+    fail_at = 1;
+    CHECK(!save_transaction_delete("Slot0001description"));
+    reset_faults();
+    CHECK(save_transaction_recover());
+    check_generation(false, true);
+    end();
+}
+
+
 TEST(partial_cleanup_never_rolls_back_a_committed_generation)
 {
     begin(true);
@@ -945,6 +970,7 @@ void test_save_slot_suite(void)
     RUN(overwriting_an_imported_slot_retires_every_old_valid_label);
     RUN(clean_commit_preserves_slot_names_and_loadable_archives);
     RUN(exact_slot_resolution_uses_the_newest_label_within_the_requested_slot);
+    RUN(a_deleted_save_is_gone_with_all_its_labels);
     RUN(partial_cleanup_never_rolls_back_a_committed_generation);
     RUN(failed_restore_retains_all_backups_and_blocks_readers);
     RUN(metadata_and_thumbnail_failures_do_not_touch_the_old_slot);

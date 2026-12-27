@@ -10,6 +10,10 @@ void save_transaction_select_labels(struct TigFileList* list);
 #define SAVE_TRANSACTION_DIR "save\\ce-save-transaction"
 #define SAVE_TRANSACTION_STAGE SAVE_TRANSACTION_DIR "\\new"
 
+// Removes the save with this label, such as "Slot0001Crash Site", and
+// whatever other labels it has. False if it's still there.
+bool save_transaction_delete(const char* label);
+
 bool save_transaction_begin(void);
 bool save_transaction_commit(const char* name, const char* description);
 bool save_transaction_recover(void);

@@ -3559,7 +3559,7 @@ bool mainmenu_ui_load_game_handle_delete(void)
 
     gamelib_savelist_sort(&mainmenu_ui_gsl, GAME_SAVE_LIST_ORDER_DATE, false);
     window->selected_index = -1;
-    window->cnt--;
+    window->cnt = mainmenu_ui_gsl.count; // Several labels may be gone.
     window->refresh_func(NULL);
 
     return true;
@@ -4222,7 +4222,7 @@ bool mainmenu_ui_save_game_handle_delete(void)
     gamelib_savelist_create(&mainmenu_ui_gsl);
     gamelib_savelist_sort(&mainmenu_ui_gsl, GAME_SAVE_LIST_ORDER_DATE, false);
     window->selected_index = -1;
-    window->cnt--;
+    window->cnt = mainmenu_ui_gsl.count + 1; // As above.
     window->refresh_func(NULL);
 
     return true;

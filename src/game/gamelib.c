@@ -1463,25 +1463,13 @@ bool gamelib_load(const char* name)
 // 0x403790
 bool gamelib_delete(const char* name)
 {
-    char path[TIG_MAX_PATH];
-
     if (tig_strcasecmp(name, "SlotAutoAuto-Save") == 0) {
         return false;
     }
 
-    snprintf(path, sizeof(path), "save\\%s.gsi", name);
-    tig_file_remove(path);
-
-    snprintf(&(path[13]), sizeof(path) - 13, ".bmp");
-    tig_file_remove(path);
-
-    snprintf(&(path[13]), sizeof(path) - 13, ".tfaf");
-    tig_file_remove(path);
-
-    snprintf(&(path[13]), sizeof(path) - 13, ".tfai");
-    tig_file_remove(path);
-
-    return true;
+    // The original left other labels of the same save behind, and never
+    // looked whether anything was removed.
+    return save_transaction_delete(name);
 }
 
 // 0x403850

@@ -414,6 +414,29 @@ bool save_transaction_recover(void)
     return cleanup();
 }
 
+// Delete the selected label last. If an earlier removal fails, the
+// selected label and archive are still available.
+bool save_transaction_delete(const char* label)
+{
+    SaveTransaction record = { 0 };
+    char keep[TIG_MAX_PATH];
+    char path[TIG_MAX_PATH];
+    int index;
+
+    if (strlen(label) < 8 || snprintf(keep, sizeof(keep), "%s.gsi", label) >= (int)sizeof(keep)
+        || !metadata_valid(keep, NULL)) return false;
+    memcpy(record.name, label, 8);
+
+    metadata_path(keep, path);
+    if (!remove_other_labels(&record, keep) || !remove_if_present(path)) return false;
+
+    for (index = 0; index < 3; index++) {
+        live_path(&record, index, path);
+        if (!remove_if_present(path)) tig_debug_printf("save delete: %s stays behind\n", path);
+    }
+    return true;
+}
+
 bool save_transaction_begin(void)
 {
     char directory[TIG_MAX_PATH];
