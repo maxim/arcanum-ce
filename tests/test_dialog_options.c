@@ -480,8 +480,17 @@ TEST(expanded_player_name_stays_in_its_option)
     dlg_remove();
 }
 
+TEST(a_high_byte_is_not_the_end_of_dialogue)
+{
+    int out[8];
+    CHECK_INT(collect("{100}{Well?}{}{}{}{0}{}\r\n"
+                      "{101}{A\xff!}{}{1}{}{0}{}\r\n", 100, out), 1);
+    CHECK_STR(first_option, "A\xff!");
+}
+
 void test_dialog_options_suite(void)
 {
+    RUN(a_high_byte_is_not_the_end_of_dialogue);
     RUN(expanded_player_name_stays_in_its_option);
     RUN(the_first_of_twelve_dialogue_files_is_still_parsed);
     RUN(adjacent_options_are_collected_in_order);
