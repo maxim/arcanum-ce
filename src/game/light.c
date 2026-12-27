@@ -2235,14 +2235,15 @@ void light_palette_update(Light* light)
     }
 
     light->tint_color = tig_color_make(light->r, light->g, light->b);
-    if (light->tint_color == tig_color_make(255, 255, 255)) {
+    // Without the light's art there's no palette to tint.
+    if (light->tint_color == tig_color_make(255, 255, 255)
+        || tig_art_anim_data(light->art_id, &art_anim_data) != TIG_OK) {
         light_palette_destroy(light);
     } else {
         if (light->palette == NULL) {
             light->palette = tig_palette_create();
         }
 
-        tig_art_anim_data(light->art_id, &art_anim_data);
         palette_modify_info.flags = TIG_PALETTE_MODIFY_TINT;
         palette_modify_info.tint_color = light->tint_color;
         palette_modify_info.src_palette = art_anim_data.palette1;

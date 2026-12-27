@@ -1429,6 +1429,10 @@ int tig_art_anim_data(tig_art_id_t art_id, TigArtAnimData* data)
 
     cache_entry_index = tig_art_cache_entry_index_get(art_id);
     if (cache_entry_index == -1) {
+        // Callers use palettes and divide by fps even on a miss.
+        memset(data, 0, sizeof(*data));
+        data->fps = 1;
+        data->num_frames = 1;
         return TIG_ERR_GENERIC;
     }
 

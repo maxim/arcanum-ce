@@ -20,6 +20,13 @@
 
 #include <string.h>
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#include "game/light.h"
+#include "tig/art.h"
 #include "tig/color.h"
 #include "tig/palette.h"
 
@@ -266,6 +273,72 @@ TEST(system_memory_size_accounts_for_the_back_pointer)
         (long long)(sizeof(TigPalette) + sizeof(void*)));
 }
 
+TEST(a_light_loads_without_tint_when_its_art_is_missing)
+{
+    const char* path = "./missing_light.bin";
+    Light source = { 0 };
+    Light* loaded = NULL;
+    TigFile* file = tig_file_fopen(path, "wb");
+
+    source.r = 200;
+    CHECK(file != NULL);
+    if (file == NULL) {
+        return;
+    }
+    CHECK(light_write(file, &source));
+    tig_file_fclose(file);
+
+    file = tig_file_fopen(path, "rb");
+    CHECK(file != NULL);
+    if (file != NULL) {
+        CHECK(light_read(file, &loaded));
+        if (loaded != NULL) {
+            CHECK(loaded->palette == NULL);
+            light_deallocate(loaded);
+        }
+        tig_file_fclose(file);
+    }
+    remove(path);
+}
+
+TEST(missing_art_has_no_palette_and_safe_frame_defaults)
+{
+    TigArtAnimData data;
+
+    memset(&data, 0xAB, sizeof(data));
+    CHECK(tig_art_anim_data(0, &data) != TIG_OK);
+    CHECK(data.palette1 == NULL);
+    CHECK(data.palette2 == NULL);
+    CHECK_INT(data.num_frames, 1);
+    CHECK_INT(data.fps, 1);
+}
+
+#ifndef _WIN32
+TEST(missing_palettes_leave_the_destination_alone)
+{
+    // Isolate the old null memcpy so the other cases can still run.
+    fflush(NULL);
+    pid_t child = fork();
+    if (child == 0) {
+        TigPaletteModifyInfo info = { 0 };
+        TigPalette dest = { 0 };
+
+        dest.colors[0] = 123;
+        info.flags = TIG_PALETTE_MODIFY_TINT;
+        info.dst_palette = &dest;
+        tig_palette_modify(&info);
+        info.src_palette = &dest;
+        info.dst_palette = NULL;
+        tig_palette_modify(&info);
+        _exit(dest.colors[0] == 123 ? 0 : 1);
+    }
+
+    int status;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child
+        && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
 void test_palette_suite(void)
 {
     // Mirrors what `tig_init` does, in the same order: the colour masks feed
@@ -274,6 +347,11 @@ void test_palette_suite(void)
     tig_color_set_rgba_settings(R_MASK, G_MASK, B_MASK, A_MASK);
     tig_palette_init(NULL);
 
+    RUN(missing_art_has_no_palette_and_safe_frame_defaults);
+    RUN(a_light_loads_without_tint_when_its_art_is_missing);
+#ifndef _WIN32
+    RUN(missing_palettes_leave_the_destination_alone);
+#endif
     RUN(fill_sets_every_entry);
     RUN(copy_duplicates_every_entry);
     RUN(create_and_destroy_recycle_without_corrupting_the_free_list);

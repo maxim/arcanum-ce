@@ -103,7 +103,8 @@ void tig_palette_modify(const TigPaletteModifyInfo* modify_info)
 {
     int index;
 
-    if (modify_info->flags == 0) {
+    // Missing art can leave either palette unavailable.
+    if (modify_info->flags == 0 || modify_info->src_palette == NULL || modify_info->dst_palette == NULL) {
         return;
     }
 
