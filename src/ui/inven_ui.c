@@ -723,7 +723,11 @@ void inven_ui_prepare_target(int64_t pc_obj, int64_t target_obj, int mode)
             gold_obj = item_find_by_proto(substitute_inventory_obj, prototype_obj, 0);
             while (gold_obj != OBJ_HANDLE_NULL) {
                 amt = item_gold_get(gold_obj);
-                item_gold_transfer(substitute_inventory_obj, target_obj, amt, gold_obj);
+
+                // Gold that stays where it is would be found again forever.
+                if (amt <= 0 || !item_gold_transfer(substitute_inventory_obj, target_obj, amt, gold_obj)) {
+                    break;
+                }
                 gold_obj = item_find_by_proto(substitute_inventory_obj, prototype_obj, 0);
             }
         }

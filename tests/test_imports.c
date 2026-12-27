@@ -16,6 +16,7 @@
 #include "ui/intgame.h"
 #include "ui/inven_ui.h"
 #include "game/item.h"
+#include "game/proto.h"
 #include "game/magictech.h"
 #include "game/obj.h"
 #include "game/object.h"
@@ -451,8 +452,54 @@ TEST(a_queued_conversation_stops_when_the_speaker_is_attacked)
     actor = 0;
 }
 
+static int64_t coin_proto_obj;
+
+int64_t __real_proto_get_first_by_type(ObjectType type);
+int64_t __wrap_proto_get_first_by_type(ObjectType type)
+{
+    return coin_proto_obj != OBJ_HANDLE_NULL ? coin_proto_obj : __real_proto_get_first_by_type(type);
+}
+
+// The original asked for the same gold again until it was gone.
+TEST(a_shop_opens_though_its_gold_can_not_move)
+{
+    ObjectID gold_id = objid_create_a(BP_GOLD + 20);
+    int64_t proto_obj;
+    int64_t store_obj;
+    int64_t coins_obj;
+    extern bool test_obj_find_move_off;
+
+    int64_t merchant_obj = living(OBJ_TYPE_NPC);
+    int64_t hero_obj = living(OBJ_TYPE_PC);
+    extern bool test_reject_object_creation;
+    obj_field_handle_set(merchant_obj, OBJ_F_CRITTER_GOLD, OBJ_HANDLE_NULL);
+    store_obj = obj_harness_create_proto(OBJ_TYPE_CONTAINER);
+    proto_obj = obj_harness_create_proto(OBJ_TYPE_GOLD);
+    obj_pool_perm_oid_set(gold_id, proto_obj);
+    coin_proto_obj = proto_obj;
+    test_obj_find_move_off = true;
+    obj_create_inst(proto_obj, 1, &coins_obj);
+    test_obj_find_move_off = false;
+    obj_field_int32_set(coins_obj, OBJ_F_GOLD_QUANTITY, 37);
+    obj_arrayfield_obj_set(store_obj, OBJ_F_CONTAINER_INVENTORY_LIST_IDX, 0, coins_obj);
+    obj_field_int32_set(store_obj, OBJ_F_CONTAINER_INVENTORY_NUM, 1);
+    obj_field_handle_set(merchant_obj, OBJ_F_NPC_SUBSTITUTE_INVENTORY, store_obj);
+
+    test_reject_object_creation = true;
+    CHECK(critter_substitute_inventory_get(merchant_obj) == store_obj);
+    inven_ui_prepare_target(hero_obj, merchant_obj, INVEN_UI_MODE_BARTER);
+    test_reject_object_creation = false;
+    CHECK_INT(item_gold_get(coins_obj), 37);
+
+    coin_proto_obj = OBJ_HANDLE_NULL;
+    obj_pool_perm_oid_remove(gold_id);
+    obj_harness_destroy(hero_obj);
+    obj_harness_destroy(merchant_obj);
+}
+
 void test_imports_suite(void)
 {
+    RUN(a_shop_opens_though_its_gold_can_not_move);
     RUN(a_queued_conversation_stops_when_the_speaker_is_attacked);
     RUN(uap_uses_classic_plate_and_keeps_walking_shields);
     RUN(mastery_quotes_the_fatigue_that_the_spell_charges);
