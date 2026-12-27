@@ -497,8 +497,47 @@ TEST(a_shop_opens_though_its_gold_can_not_move)
     obj_harness_destroy(merchant_obj);
 }
 
+extern int64_t inven_ui_target_inventory_obj;
+extern int64_t inven_ui_pending_item_obj;
+extern int64_t inven_ui_pending_source_obj;
+extern int64_t inven_ui_pending_target_obj;
+extern int inven_ui_pending_inventory_location;
+extern int inven_ui_pending_cost;
+extern int inven_ui_pending_flags;
+
+TEST(a_drop_that_fails_costs_nothing)
+{
+    extern bool test_reject_object_creation;
+    int64_t pc = living(OBJ_TYPE_PC);
+    int64_t gold = obj_harness_create_proto(OBJ_TYPE_GOLD);
+    obj_field_int32_set(gold, OBJ_F_GOLD_QUANTITY, 40);
+    obj_field_handle_set(pc, OBJ_F_CRITTER_GOLD, gold);
+    obj_field_handle_set(gold, OBJ_F_ITEM_PARENT, pc);
+    obj_field_int32_set(gold, OBJ_F_FLAGS, OF_INVENTORY);
+
+    extern int64_t inven_ui_pc_obj;
+    inven_ui_pc_obj = pc;
+    inven_ui_pending_item_obj = gold;
+    inven_ui_pending_source_obj = pc;
+    inven_ui_pending_target_obj = OBJ_HANDLE_NULL;
+    inven_ui_pending_flags = 0x2; // Drop.
+    inven_ui_pending_cost = 0;
+    test_reject_object_creation = true;
+    inven_ui_send_transfer_packet(15);
+    test_reject_object_creation = false;
+    CHECK_INT(item_gold_get(pc), 40);
+
+    inven_ui_pc_obj = OBJ_HANDLE_NULL;
+    inven_ui_pending_item_obj = OBJ_HANDLE_NULL;
+    inven_ui_pending_source_obj = OBJ_HANDLE_NULL;
+    inven_ui_pending_flags = 0;
+    obj_harness_destroy(gold);
+    obj_harness_destroy(pc);
+}
+
 void test_imports_suite(void)
 {
+    RUN(a_drop_that_fails_costs_nothing);
     RUN(a_shop_opens_though_its_gold_can_not_move);
     RUN(a_queued_conversation_stops_when_the_speaker_is_attacked);
     RUN(uap_uses_classic_plate_and_keeps_walking_shields);

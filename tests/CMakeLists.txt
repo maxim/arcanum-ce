@@ -1063,6 +1063,13 @@ set(INVEN_UI_TEST_DATA
     inven_ui_drag_source_obj
     inven_ui_pc_obj
     inven_ui_target_obj
+    inven_ui_target_inventory_obj
+    inven_ui_pending_item_obj
+    inven_ui_pending_source_obj
+    inven_ui_pending_target_obj
+    inven_ui_pending_inventory_location
+    inven_ui_pending_cost
+    inven_ui_pending_flags
 )
 set(INVEN_UI_TEST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/inven_ui_globalized.o")
 set(_inven_ui_globalize_args "")

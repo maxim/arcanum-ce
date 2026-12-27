@@ -4292,13 +4292,21 @@ bool inven_ui_process_transfer_packet(Packet81* pkt)
     if ((flags & 0x10) == 0) {
         if (item_type == OBJ_TYPE_GOLD) {
             if (!tig_net_is_active() || tig_net_is_host()) {
+                // What's dropped has to be there before it leaves the purse.
+                int64_t loc = obj_field_int64_get(v1, OBJ_F_LOCATION);
+                int64_t gold_obj = (flags & 0x06) != 0 ? item_gold_create(qty, loc) : OBJ_HANDLE_NULL;
+
+                if ((flags & 0x06) != 0 && gold_obj == OBJ_HANDLE_NULL) {
+                    return true;
+                }
                 if (!item_gold_transfer(v1, v3, qty, v2)) {
+                    if (gold_obj != OBJ_HANDLE_NULL) {
+                        object_destroy(gold_obj);
+                    }
                     return true;
                 }
 
                 if ((flags & 0x06) != 0) {
-                    int64_t loc = obj_field_int64_get(v1, OBJ_F_LOCATION);
-                    int64_t gold_obj = item_gold_create(qty, loc);
                     if (v6 != OBJ_HANDLE_NULL) {
                         int sound_id = sfx_item_sound(gold_obj, v1, OBJ_HANDLE_NULL, ITEM_SOUND_DROP);
                         mp_gsound_play_sfx_for_obj(v6, sound_id);
