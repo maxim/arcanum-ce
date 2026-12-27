@@ -2287,7 +2287,7 @@ int magictech_spell_fatigue_cost(int64_t obj, int magictech)
 {
     int cost;
 
-    cost = magictech_spells[magictech].cost;
+    cost = magictech_spells != NULL ? magictech_spells[magictech].cost : 1;
     if (magictech >= 0 && magictech < MT_80
         && spell_mastery_get(obj) == COLLEGE_FROM_SPELL(magictech)) {
         // FIX (porting bug #114): half, rounded up on the ORIGINAL cost's

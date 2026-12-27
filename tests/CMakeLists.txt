@@ -844,7 +844,7 @@ set(MAGICTECH_TEST_STATICS
 )
 set(MAGICTECH_TEST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/magictech_test_globalized.o")
 set(_magictech_test_globalize_args "")
-foreach(sym ${MAGICTECH_TEST_STATICS})
+foreach(sym ${MAGICTECH_TEST_STATICS} magictech_initialized)
     list(APPEND _magictech_test_globalize_args "--globalize-symbol=${sym}")
 endforeach()
 
@@ -858,7 +858,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}"
         "-DOBJ=${MAGICTECH_TEST_OBJ}"
         "-DSYMS=${MAGICTECH_TEST_STATICS}"
-        "-DDATA_SYMS="
+        "-DDATA_SYMS=magictech_initialized"
         "-DNM=${CMAKE_NM}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/verify_globalized.cmake"
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/magictechtestobj"

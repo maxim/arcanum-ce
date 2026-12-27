@@ -359,8 +359,34 @@ TEST(the_party_stops_before_a_known_trap_even_on_a_fallback_path)
     location_limits_set(x, y);
 }
 
+extern bool magictech_initialized;
+
+TEST(mastery_quotes_the_fatigue_that_the_spell_charges)
+{
+    int64_t pc = living(OBJ_TYPE_PC);
+    MagicTechInfo* saved = magictech_spells;
+    bool initialized = magictech_initialized;
+    MagicTechInfo table[2] = { 0 };
+    magictech_spells = table;
+    magictech_initialized = true;
+    obj_arrayfield_uint32_set(pc, OBJ_F_CRITTER_SPELL_TECH_IDX, SPELL_MASTERY_IDX, 0);
+    for (int dwarf = 0; dwarf <= 1; dwarf++) {
+        stat_base_set(pc, STAT_RACE, dwarf ? RACE_DWARF : RACE_HUMAN);
+        for (int cost = 1; cost <= 10; cost++) {
+            table[1].cost = cost;
+            int expected = ((cost + 1) / 2) * (dwarf ? 2 : 1);
+            CHECK_INT(magictech_spell_fatigue_cost(pc, 1), expected);
+            CHECK_INT(spell_cast_cost(1, pc), expected);
+        }
+    }
+    magictech_initialized = initialized;
+    magictech_spells = saved;
+    obj_harness_destroy(pc);
+}
+
 void test_imports_suite(void)
 {
+    RUN(mastery_quotes_the_fatigue_that_the_spell_charges);
     RUN(the_party_stops_before_a_known_trap_even_on_a_fallback_path);
     RUN(a_separated_follower_is_hidden_until_its_map_returns);
     RUN(dismissing_a_stale_familiar_keeps_the_last_companion);

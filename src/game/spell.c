@@ -358,21 +358,8 @@ int spell_cost(int spell)
  */
 int spell_cast_cost(int spell, int64_t obj)
 {
-    int cost;
-
-    cost = magictech_get_cost(spell);
-
-    // Double cost for dwarves.
-    if (stat_level_get(obj, STAT_RACE) == RACE_DWARF) {
-        cost *= 2;
-    }
-
-    // Halve cost if critter has mastered the spell's college.
-    if (spell_mastery_get(obj) == COLLEGE_FROM_SPELL(spell)) {
-        cost /= 2;
-    }
-
-    return cost;
+    // Quote the actual charge, including mastery before the dwarf multiplier.
+    return magictech_spell_fatigue_cost(obj, spell);
 }
 
 /**
