@@ -35,7 +35,7 @@ int background_text_get(int64_t obj);
 void background_generate_inventory(int64_t obj);
 void background_educate_followers(int64_t obj);
 
-// Pure: the training levels the Educator's pass sets on one follower's basic
+// Pure: the training levels the Educator's pass sets on one follower's chosen
 // skill, in order, written to `levels` (at most `max`); returns the count. The
 // trainer has `educator` training and the follower `follower`. `uap` is UAP's
 // MasterEducator rule (`uap master educator`); otherwise the original's: from

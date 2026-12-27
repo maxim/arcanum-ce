@@ -51,6 +51,8 @@
 //   which in CE only log. QA1 phase 3.
 
 #include <string.h>
+#include "game/feature.h"
+#include "game/background.h"
 #include <limits.h>
 #include "game/object_node.h"
 #include "game/timeevent.h"
@@ -974,8 +976,38 @@ TEST(age_is_derived_once_even_after_writing_the_base_back_and_reloading)
     obj_harness_destroy(pc);
 }
 
+TEST(master_educator_teaches_basic_and_tech_skills_through_master)
+{
+    int64_t pc = obj_harness_create_proto(OBJ_TYPE_PC);
+    int64_t pupil = obj_harness_create_proto(OBJ_TYPE_NPC);
+    settings_init(&settings, "unused");
+    feature_init();
+    settings_set_value(&settings, feature_key(FEATURE_UAP_MASTER_EDUCATOR), 1);
+    obj_arrayfield_obj_set(pc, OBJ_F_CRITTER_FOLLOWER_IDX, 0, pupil);
+
+    // The pupil has the skill points; only the hero has training.
+    stat_base_set(pupil, STAT_DEXTERITY, 20);
+    stat_base_set(pupil, STAT_PERCEPTION, 20);
+    obj_arrayfield_int32_set(pupil, OBJ_F_CRITTER_BASIC_SKILL_IDX, BASIC_SKILL_MELEE, 20);
+    obj_arrayfield_int32_set(pupil, OBJ_F_CRITTER_TECH_SKILL_IDX, TECH_SKILL_FIREARMS, 20);
+    int trained = 20 | (TRAINING_MASTER << 6);
+    obj_arrayfield_int32_set(pc, OBJ_F_CRITTER_BASIC_SKILL_IDX, BASIC_SKILL_MELEE, trained);
+    obj_arrayfield_int32_set(pc, OBJ_F_CRITTER_TECH_SKILL_IDX, TECH_SKILL_FIREARMS, trained);
+    background_educate_followers(pc);
+
+    CHECK_INT(basic_skill_training_get(pupil, BASIC_SKILL_MELEE), TRAINING_MASTER);
+    CHECK_INT(tech_skill_training_get(pupil, TECH_SKILL_FIREARMS), TRAINING_MASTER);
+    CHECK_INT(tech_skill_training_get(pupil, TECH_SKILL_REPAIR), TRAINING_NONE);
+
+    settings_set_value(&settings, feature_key(FEATURE_UAP_MASTER_EDUCATOR), 0);
+    settings_exit(&settings);
+    obj_harness_destroy(pupil);
+    obj_harness_destroy(pc);
+}
+
 void test_compare_fixes_suite(void)
 {
+    RUN(master_educator_teaches_basic_and_tech_skills_through_master);
     RUN(age_is_derived_once_even_after_writing_the_base_back_and_reloading);
     RUN(a_large_ammo_stack_is_weighed_before_narrowing);
     RUN(a_sleeping_wanderer_gets_up_near_the_day_standpoint);

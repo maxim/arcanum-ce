@@ -384,40 +384,13 @@ void background_generate_inventory(int64_t obj)
 
 int background_educate_levels(int educator, int follower, bool uap, int* levels, int max)
 {
+    // A trainee more than one rank behind got no lessons.
+    int last = uap ? educator : educator - 1;
     int count = 0;
-    int training;
 
-    if (!uap) {
-        // The original (0x4C29AE-0x4C29E6): only above Apprentice, from one
-        // above the follower's training up to one below the educator's.
-        if (educator <= TRAINING_APPRENTICE) {
-            return 0;
-        }
-        for (training = follower + 1; training < educator && count < max; training++) {
-            levels[count++] = training;
-        }
-        return count;
+    for (int training = follower + 1; training <= last && count < max; training++) {
+        levels[count++] = training;
     }
-
-    // UAP (0x4C29B1, 0x4C29CD, 0x4C29D0, 0x4C29E6): MasterEducator, ported as
-    // the patch has it. From Apprentice up; the follower's own training is set
-    // first, unchanged, and the loop repeats only while the next level equals
-    // the educator's, so a follower exactly one below is raised to equal the
-    // educator and one further below gains nothing. The patched instructions:
-    // `jle` -> `jl`, `inc` -> `nop`, `jge` -> `je`, `jl` -> `je`.
-    if (educator < TRAINING_APPRENTICE) {
-        return 0;
-    }
-    training = follower;
-    if (training == educator) {
-        return 0;
-    }
-    do {
-        if (count < max) {
-            levels[count++] = training;
-        }
-        training++;
-    } while (training == educator);
     return count;
 }
 
@@ -435,56 +408,38 @@ void background_educate_followers(int64_t obj)
     int skill;
     int educator_training;
     int follower_training;
+    bool master_educator = feature_enabled(FEATURE_UAP_MASTER_EDUCATOR);
 
-    // Validate that the object is a PC with the "Educator" background. CE
-    // (`uap master educator`; release 1, R1): UAP's optional MasterEducator
-    // add-on drops the background test (0x4C2982) - "educator background
-    // effect always on" - and changes the basic-skill pass below; the
-    // tech-skill pass it leaves as it is.
     if (obj_field_int32_get(obj, OBJ_F_TYPE) != OBJ_TYPE_PC
-        || (background_get(obj) != BACKGROUND_EDUCATOR
-            && !feature_enabled(FEATURE_UAP_MASTER_EDUCATOR))) {
+        || (!master_educator && background_get(obj) != BACKGROUND_EDUCATOR)) {
         return;
     }
 
     object_list_followers(obj, &followers);
 
-    // Update basic skills for all followers.
     for (skill = 0; skill < BASIC_SKILL_COUNT; skill++) {
         educator_training = basic_skill_training_get(obj, skill);
-        node = followers.head;
-        while (node != NULL) {
-            // Increment follower training up to the educator's level.
-            int levels[TRAINING_COUNT + 1];
-            int count;
-            int index;
-
+        for (node = followers.head; node != NULL; node = node->next) {
+            int levels[TRAINING_COUNT];
             follower_training = basic_skill_training_get(node->obj, skill);
-            count = background_educate_levels(educator_training,
-                follower_training,
-                feature_enabled(FEATURE_UAP_MASTER_EDUCATOR),
-                levels,
-                TRAINING_COUNT + 1);
-            for (index = 0; index < count; index++) {
+            int count = background_educate_levels(educator_training, follower_training,
+                master_educator, levels, TRAINING_COUNT);
+            for (int index = 0; index < count; index++) {
                 basic_skill_training_set(node->obj, skill, levels[index]);
             }
-            node = node->next;
         }
     }
 
-    // Update tech skills for all followers.
+    // With Master Educator, technical skills can reach Master too.
     for (skill = 0; skill < TECH_SKILL_COUNT; skill++) {
         educator_training = tech_skill_training_get(obj, skill);
-        if (educator_training > TRAINING_APPRENTICE) {
-            node = followers.head;
-            while (node != NULL) {
-                // Increment follower training up to the educator's level.
-                follower_training = tech_skill_training_get(node->obj, skill) + 1;
-                while (follower_training < educator_training) {
-                    tech_skill_training_set(node->obj, skill, follower_training);
-                    follower_training++;
-                }
-                node = node->next;
+        for (node = followers.head; node != NULL; node = node->next) {
+            int levels[TRAINING_COUNT];
+            follower_training = tech_skill_training_get(node->obj, skill);
+            int count = background_educate_levels(educator_training, follower_training,
+                master_educator, levels, TRAINING_COUNT);
+            for (int index = 0; index < count; index++) {
+                tech_skill_training_set(node->obj, skill, levels[index]);
             }
         }
     }
