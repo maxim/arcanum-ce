@@ -5,9 +5,11 @@
 #include "game/save_transaction.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <utime.h>
 #ifndef _WIN32
 // The two kill cases fork a child and SIGKILL it at every I/O boundary; the
 // Windows build of the suite (release 1, R6, under Wine) has neither, so it
@@ -32,8 +34,36 @@ static int events;
 static int fail_at;
 static int kill_at;
 static bool armed;
+#ifdef __linux__
+static const char* unreadable;
+bool __real_tig_file_exists(const char*, TigFileInfo*);
+bool __wrap_tig_file_exists(const char* path, TigFileInfo* info)
+{
+    if (unreadable && strstr(path, unreadable)) {
+        errno = EIO;
+        return false;
+    }
+    return __real_tig_file_exists(path, info);
+}
+
+DIR* __real_opendir(const char*);
+DIR* __wrap_opendir(const char* path)
+{
+    if (unreadable && strcmp(unreadable, "directory") == 0) {
+        errno = EIO;
+        return NULL;
+    }
+    return __real_opendir(path);
+}
+#endif
+
 static bool fail_publish;
 static bool fail_restore;
+static bool no_restore_space;
+#ifdef __linux__
+static int flushes;
+static bool restoring_without_barrier;
+#endif
 static bool fail_cleanup;
 static const char* fail_open;
 static const char* fail_close;
@@ -76,6 +106,9 @@ int __wrap_tig_file_rename(const char* src, const char* dst)
         || (fail_restore && strstr(src, "restore.tmp") != NULL)) {
         return 1;
     }
+#ifdef __linux__
+    if (armed && flushes == 0 && strstr(src, "restore.tmp")) restoring_without_barrier = true;
+#endif
     rc = __real_tig_file_rename(src, dst);
     crash();
     return rc;
@@ -96,6 +129,10 @@ TigFile* __wrap_tig_file_fopen(const char* path, const char* mode)
 {
     TigFile* stream;
     if (fault() || (fail_open != NULL && strstr(path, fail_open) != NULL)) {
+        return NULL;
+    }
+    if (no_restore_space && strstr(path, "restore.tmp") != NULL) {
+        errno = ENOSPC;
         return NULL;
     }
     stream = __real_tig_file_fopen(path, mode);
@@ -196,7 +233,7 @@ static void reset_faults(void)
 {
     armed = false;
     events = fail_at = kill_at = 0;
-    fail_publish = fail_restore = fail_cleanup = false;
+    no_restore_space = fail_publish = fail_restore = fail_cleanup = false;
     fail_open = fail_close = NULL;
     close_target = NULL;
     fake_bmp = 0;
@@ -346,7 +383,14 @@ TEST(clean_commit_preserves_slot_names_and_loadable_archives)
     slot_name = "Slot0001";
 }
 
-TEST(exact_slot_resolution_never_uses_timestamp_or_directory_order)
+static void add_older_label(void)
+{
+    struct utimbuf older = { 1100000000, 1100000000 };
+    write_text(REPO "/Save/Slot0001another.gsi", "stale metadata");
+    CHECK_INT(utime(REPO "/Save/Slot0001another.gsi", &older), 0);
+}
+
+TEST(exact_slot_resolution_uses_the_newest_label_within_the_requested_slot)
 {
     char name[64];
 
@@ -361,8 +405,19 @@ TEST(exact_slot_resolution_never_uses_timestamp_or_directory_order)
     CHECK(!gamelib_save_name_resolve("Slot0001extra", name, sizeof(name)));
     CHECK(!gamelib_save_name_resolve("Slot0001", name, 8));
 
-    write_text(REPO "/Save/Slot0001another.gsi", "ambiguous metadata");
-    CHECK(!gamelib_save_name_resolve("Slot0001", name, sizeof(name)));
+    add_older_label();
+    CHECK(gamelib_save_name_resolve("Slot0001", name, sizeof(name)));
+    CHECK_STR(name, "Slot0001description");
+    CHECK_STR(gamelib_last_save_name(), "Slot0001description");
+    GameSaveList list;
+    gamelib_savelist_create(&list);
+    CHECK_INT(list.count, 1);
+    if (list.count) CHECK_STR(list.names[0], "Slot0001description");
+    gamelib_savelist_destroy(&list);
+    struct utimbuf same = { 1100000000, 1100000000 };
+    CHECK_INT(utime(REPO "/Save/Slot0001description.gsi", &same), 0);
+    CHECK(gamelib_save_name_resolve("Slot0001", name, sizeof(name)));
+    CHECK_STR(name, "Slot0001another");
     end();
 
     slot_name = "SlotAuto";
@@ -463,7 +518,8 @@ TEST(every_commit_io_failure_recovers_a_whole_generation)
             begin(old != 0);
             fail_at = point;
             armed = true;
-            committed = save_transaction_commit(slot_name, "description");
+            // A failed final durability barrier reports failure but leaves a complete new slot.
+            committed = save_transaction_commit(slot_name, "description") || access(TXN "/settled", F_OK) == 0;
             reset_faults();
             CHECK(save_transaction_recover());
             CHECK(save_transaction_recover());
@@ -613,10 +669,258 @@ TEST(a_blocked_recovery_is_still_reportable_after_the_list_is_refused)
     end();
 }
 
+#ifdef __linux__
+// Model card writeback separately from process death. A successful syncfs
+// snapshots the whole save filesystem. On a cut we can lose everything since
+// that barrier, or keep newer directory entries but lose unsynced data.
+#define STABLE REPO "/stable"
+#define LIVE REPO "/Save"
+static bool snapshot;
+static int directories;
+static bool no_dir_sync;
+
+static void mirror(const char* src, const char* dst)
+{
+    DIR* dir = opendir(src);
+    struct dirent* entry;
+    if (!dir || mkdir(dst, 0700) != 0) abort();
+    while ((entry = readdir(dir)) != NULL) {
+        char a[512], b[512];
+        if (entry->d_name[0] == '.') continue;
+        snprintf(a, sizeof(a), "%s/%s", src, entry->d_name);
+        snprintf(b, sizeof(b), "%s/%s", dst, entry->d_name);
+        if (entry->d_type == DT_DIR) {
+            mirror(a, b);
+        } else {
+            FILE* in = fopen(a, "rb");
+            FILE* out = fopen(b, "wb");
+            char buf[4096];
+            size_t n;
+            if (!in || !out) abort();
+            while ((n = fread(buf, 1, sizeof(buf), in)) != 0) {
+                if (fwrite(buf, 1, n, out) != n) abort();
+            }
+            if (ferror(in) || fclose(in) || fclose(out)) abort();
+            // A snapshot must preserve the order of imported labels.
+            struct stat st;
+            if (stat(a, &st) || utime(b, &(struct utimbuf){ st.st_atime, st.st_mtime })) abort();
+        }
+    }
+    closedir(dir);
+}
+
+int __real_syncfs(int);
+int __wrap_syncfs(int fd)
+{
+    if (fault()) { errno = EIO; return -1; }
+    int result = __real_syncfs(fd);
+    if (armed && result == 0) {
+        flushes++;
+        if (snapshot) {
+            erase(STABLE);
+            mirror(LIVE, STABLE);
+        }
+    }
+    crash();
+    return result;
+}
+
+int __real_fsync(int);
+int __wrap_fsync(int fd)
+{
+    struct stat st;
+    if (fault()) { errno = EIO; return -1; }
+    if (armed && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        directories++;
+        if (no_dir_sync) { errno = EINVAL; return -1; }
+    }
+    int result = __real_fsync(fd);
+    crash();
+    return result;
+}
+
+static bool new_visible(void)
+{
+    FILE* f = fopen(LIVE "/Slot0001description.gsi", "rb");
+    if (!f) return false;
+    int first = fgetc(f);
+    fclose(f);
+    return first == 'n';
+}
+
+static void power_loss(bool keep_names, bool old, bool rollback)
+{
+    // Model an interrupted cross-directory rename: if live publication
+    // started before pending hit the card the missing file is unrecoverable.
+    bool middle = access(TXN "/pending", F_OK) == 0 && (rollback || access(TXN "/new.tfai", F_OK) != 0);
+    if (!keep_names) {
+        erase(LIVE);
+        mirror(STABLE, LIVE);
+        if (middle) unlink(LIVE "/Slot0001.tfai");
+    } else if (access(TXN "/pending", F_OK) == 0
+        && access(STABLE "/ce-save-transaction/old.tfaf", F_OK) != 0) {
+        unlink(TXN "/old.tfaf");
+    }
+    bool pending = access(TXN "/pending", F_OK) == 0;
+    CHECK(gamelib_slot_recover());
+    CHECK(gamelib_slot_recover());
+    bool replaced = access(LIVE "/Slot0001replacement.gsi", F_OK) == 0;
+    if (old) {
+        char name[64] = { 0 };
+        CHECK(gamelib_save_name_resolve(slot_name, name, sizeof(name)));
+        CHECK_STR(name, replaced ? "Slot0001replacement" : "Slot0001description");
+        if (pending || replaced) CHECK(access(LIVE "/Slot0001another.gsi", F_OK) != 0);
+    }
+    if (replaced) {
+        CHECK(access(LIVE "/Slot0001description.gsi", F_OK) != 0);
+        check_text(LIVE "/Slot0001replacement.gsi", "new metadata");
+        CHECK_INT(rename(LIVE "/Slot0001replacement.gsi", LIVE "/Slot0001description.gsi"), 0);
+    }
+    check_generation(!rollback && new_visible(), old);
+}
+
+TEST(power_cuts_lose_dirty_writes_during_commit_and_recovery)
+{
+    for (int kind = 0; kind < 5; kind++) {
+        bool rollback = kind == 2;
+        const char* label = kind >= 3 ? "replacement" : "description";
+        bool old = kind != 0;
+        if (rollback) leave_pending(); else begin(old);
+        if (kind == 4) add_older_label();
+        armed = snapshot = true;
+        restoring_without_barrier = false;
+        flushes = directories = 0;
+        no_dir_sync = kind == 0;
+        CHECK(rollback ? save_transaction_recover() : save_transaction_commit(slot_name, label));
+        int limit = events;
+        reset_faults();
+        no_dir_sync = snapshot = false;
+        CHECK(flushes >= 2 && flushes <= 4);
+        CHECK(directories > 0);
+        CHECK(!restoring_without_barrier);
+        if (flushes) {
+            power_loss(false, old, rollback);
+            check_generation(!rollback, old);
+        }
+        end();
+        for (int point = 1; point <= limit; point++) {
+            if (rollback) leave_pending(); else begin(old);
+            if (kind == 4) add_older_label();
+            mirror(LIVE, STABLE);
+            fflush(NULL);
+            pid_t child = fork();
+            if (child == 0) {
+                armed = snapshot = true;
+                kill_at = point;
+                if (rollback) save_transaction_recover(); else save_transaction_commit(slot_name, label);
+                _exit(98);
+            }
+            int status;
+            CHECK(child > 0 && waitpid(child, &status, 0) == child
+                && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+            mirror(LIVE, REPO "/cut");
+            power_loss(true, old, rollback);
+            erase(LIVE);
+            mirror(REPO "/cut", LIVE);
+            power_loss(false, old, rollback);
+            end();
+        }
+        printf("power cut: %s, %d I/O boundaries, two loss orders\n",
+            kind == 4 ? "two labels" : kind == 3 ? "relabel" : rollback ? "rollback" : old ? "overwrite" : "first save", limit);
+    }
+}
+#endif
+
+TEST(changing_a_slot_label_never_leaves_two_metadata_files)
+{
+    char name[64];
+    for (int interrupted = 0; interrupted <= 1; interrupted++) {
+        begin(true);
+        fail_publish = fail_restore = interrupted;
+        CHECK(save_transaction_commit(slot_name, "replacement") == !interrupted);
+        reset_faults();
+        CHECK(gamelib_save_name_resolve(slot_name, name, sizeof(name)));
+        CHECK_STR(name, interrupted ? "Slot0001description" : "Slot0001replacement");
+        if (interrupted) check_generation(false, true);
+        end();
+    }
+}
+
+TEST(rollback_does_not_need_another_archive_worth_of_free_space)
+{
+    leave_pending();
+    no_restore_space = true;
+    CHECK(gamelib_slot_recover());
+    check_generation(false, true);
+    end();
+}
+
+#ifdef __linux__
+TEST(lookup_errors_preserve_the_pending_generation)
+{
+    leave_pending();
+    unreadable = "pending";
+    CHECK(!save_transaction_recover());
+    unreadable = NULL;
+    CHECK(access(TXN "/old.tfai", F_OK) == 0);
+    CHECK(access(TXN "/old.tfaf", F_OK) == 0);
+    CHECK(save_transaction_recover());
+    check_generation(false, true);
+    end();
+
+    begin(true);
+    unreadable = "directory";
+    CHECK(!save_transaction_commit(slot_name, "description"));
+    unreadable = "Slot0001.tfai";
+    CHECK(!save_transaction_commit(slot_name, "description"));
+    CHECK(access(TXN "/pending", F_OK) != 0);
+    unreadable = NULL;
+    reset_faults();
+    CHECK(save_transaction_recover());
+    check_generation(false, true);
+    end();
+}
+#endif
+
+TEST(a_torn_marker_rename_with_both_names_still_recovers)
+{
+    leave_pending();
+    // A non-journalled directory can retain the old entry as well as
+    // the new one. Pending still has all its rollback files.
+    CHECK(tig_file_copy(SAVE_TRANSACTION_DIR "\\pending", SAVE_TRANSACTION_DIR "\\settled"));
+    CHECK(gamelib_slot_recover());
+    check_generation(false, true);
+    end();
+}
+
+TEST(overwriting_an_imported_slot_retires_every_old_valid_label)
+{
+    begin(true);
+    add_older_label();
+#ifndef _WIN32
+    write_text(REPO "/Save/Slot0001bad:label.gsi", "leave alone");
+#endif
+    CHECK(save_transaction_commit(slot_name, "description"));
+    CHECK(access(REPO "/Save/Slot0001another.gsi", F_OK) != 0);
+#ifndef _WIN32
+    check_text(REPO "/Save/Slot0001bad:label.gsi", "leave alone");
+#endif
+    check_generation(true, true);
+    end();
+}
+
 void test_save_slot_suite(void)
 {
+#ifdef __linux__
+    RUN(power_cuts_lose_dirty_writes_during_commit_and_recovery);
+    RUN(lookup_errors_preserve_the_pending_generation);
+#endif
+    RUN(changing_a_slot_label_never_leaves_two_metadata_files);
+    RUN(rollback_does_not_need_another_archive_worth_of_free_space);
+    RUN(a_torn_marker_rename_with_both_names_still_recovers);
+    RUN(overwriting_an_imported_slot_retires_every_old_valid_label);
     RUN(clean_commit_preserves_slot_names_and_loadable_archives);
-    RUN(exact_slot_resolution_never_uses_timestamp_or_directory_order);
+    RUN(exact_slot_resolution_uses_the_newest_label_within_the_requested_slot);
     RUN(partial_cleanup_never_rolls_back_a_committed_generation);
     RUN(failed_restore_retains_all_backups_and_blocks_readers);
     RUN(metadata_and_thumbnail_failures_do_not_touch_the_old_slot);

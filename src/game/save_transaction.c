@@ -1,4 +1,15 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "game/save_transaction.h"
+
+#include <errno.h>
+#ifdef __linux__
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <stdint.h>
 #include <stdio.h>
@@ -6,9 +17,10 @@
 
 #include "tig/debug.h"
 #include "tig/file.h"
+#include "tig/strcase.h"
 
-// CE: process-interruption atomicity for a four-file save; no fsync/durability
-// guarantee. The game has one save writer. Do not run recovery concurrently
+// CE: recover a four-file save after interruption. On Linux use
+// Linux writeback barriers. One writer; do not run recovery concurrently
 // with it. The live file layout and serialized game bytes stay unchanged.
 //
 // Maintainer/LLM invariants (read before changing the ordering):
@@ -32,6 +44,7 @@ typedef struct SaveTransaction {
 } SaveTransaction;
 
 #define TRANSACTION_MAGIC 0x31545343u
+#define RELABEL_MAGIC 0x32545343u
 static const char* const extensions[] = { "tfai", "tfaf", "bmp", "gsi" };
 
 static bool component_valid(const char* value)
@@ -45,28 +58,72 @@ static bool component_valid(const char* value)
     return true;
 }
 
-static bool record_valid(const SaveTransaction* record)
+static bool metadata_valid(const char* metadata, const char* slot)
 {
-    size_t length;
-    if (record->magic != TRANSACTION_MAGIC || record->existed > 15
-        || record->name[8] != 0 || strlen(record->name) != 8
-        || !component_valid(record->name)
-        || memchr(record->metadata, 0, sizeof(record->metadata)) == NULL) {
-        return false;
+    if (!memchr(metadata, 0, TIG_MAX_PATH)) return false;
+    size_t length = strlen(metadata);
+    return component_valid(metadata) && length >= 12 && length + 6 < TIG_MAX_PATH
+        && (slot == NULL || tig_strncasecmp(metadata, slot, 8) == 0)
+        && tig_strcasecmp(metadata + length - 4, ".gsi") == 0;
+}
+
+// The original can leave multiple descriptions for one archive.
+// TIG lists files in name order, so slots are contiguous and the first
+// name wins equal timestamps. Keep non-metadata files for the importer.
+void save_transaction_select_labels(TigFileList* list)
+{
+    TigFileInfo* best = NULL;
+    unsigned int count = 0;
+    for (unsigned int i = 0; i < list->count; i++) {
+        TigFileInfo* entry = &list->entries[i];
+        const char* ext = strrchr(entry->path, '.');
+        if (ext && tig_strcasecmp(ext, ".gsi") == 0) {
+            if ((entry->attributes & TIG_FILE_ATTRIBUTE_SUBDIR)
+                || !metadata_valid(entry->path, NULL)) continue;
+            if (best && tig_strncasecmp(best->path, entry->path, 8) == 0) {
+                if (entry->modify_time > best->modify_time) *best = *entry;
+                continue;
+            }
+            best = &list->entries[count];
+        }
+        list->entries[count++] = *entry;
     }
-    length = strlen(record->metadata);
-    return component_valid(record->metadata) && length >= 12
-        && length + 6 < TIG_MAX_PATH
-        && strncmp(record->metadata, record->name, 8) == 0
-        && strcmp(record->metadata + length - 4, ".gsi") == 0;
+    list->count = count;
+}
+
+static void find_previous_label(SaveTransaction* record, char* previous)
+{
+    TigFileList list;
+    char pattern[TIG_MAX_PATH];
+    snprintf(pattern, sizeof(pattern), "save\\%s*.gsi", record->name);
+    tig_file_list_create(&list, pattern);
+    save_transaction_select_labels(&list);
+    if (list.count && tig_strcasecmp(list.entries[0].path, record->metadata) != 0) {
+        record->magic = RELABEL_MAGIC;
+        strcpy(previous, list.entries[0].path);
+    }
+    tig_file_list_destroy(&list);
+}
+
+static bool record_valid(const SaveTransaction* record, const char* previous)
+{
+    return record->existed <= 15 && record->name[8] == 0 && strlen(record->name) == 8
+        && component_valid(record->name) && metadata_valid(record->metadata, record->name)
+        && (record->magic == TRANSACTION_MAGIC
+            || (record->magic == RELABEL_MAGIC && metadata_valid(previous, record->name)));
+}
+
+static void metadata_path(const char* label, char* path)
+{
+    // record_valid/commit bound the basename before any path is used.
+    strcpy(path, "save\\");
+    strcat(path, label);
 }
 
 static void live_path(const SaveTransaction* record, int index, char* path)
 {
     if (index == 3) {
-        // record_valid/commit bound this basename before any path is used.
-        strcpy(path, "save\\");
-        strcat(path, record->metadata);
+        metadata_path(record->metadata, path);
     } else {
         snprintf(path, TIG_MAX_PATH, "save\\%s.%s", record->name, extensions[index]);
     }
@@ -77,9 +134,56 @@ static void backup_path(int index, char* path)
     snprintf(path, TIG_MAX_PATH, SAVE_TRANSACTION_DIR "\\old.%s", extensions[index]);
 }
 
+// TIG also reports a failed directory read or stat as "not found".
+// Before treating a miss as permission to discard a backup, confirm it in
+// the actual save directory. A name TIG couldn't read is not a safe miss.
+typedef enum { LOOKUP_FAILED, ABSENT, PRESENT } Presence;
+
+static Presence lookup(const char* path)
+{
+    if (tig_file_exists(path, NULL)) return PRESENT;
+#ifdef __linux__
+    const char* name = strrchr(path, '\\') + 1;
+    const char* parent = name == path + strlen("save\\") ? "save" : SAVE_TRANSACTION_DIR;
+    char directory[TIG_MAX_PATH];
+    if (!tig_file_extract(parent, directory)) return LOOKUP_FAILED;
+    DIR* dir = opendir(directory);
+    if (!dir) return LOOKUP_FAILED;
+    struct dirent* entry;
+    do {
+        errno = 0;
+        entry = readdir(dir);
+    } while (entry && tig_strcasecmp(entry->d_name, name) != 0);
+    bool missing = !entry && !errno;
+    if (closedir(dir) || !missing) return LOOKUP_FAILED;
+#endif
+    return ABSENT;
+}
+
 static bool remove_if_present(const char* path)
 {
-    return !tig_file_exists(path, NULL) || tig_file_remove(path) == 0;
+    Presence found = lookup(path);
+    return found == ABSENT || (found == PRESENT && tig_file_remove(path) == 0);
+}
+
+// During a journaled overwrite the old label is backed up for rollback.
+static bool remove_other_labels(const SaveTransaction* record, const char* keep)
+{
+    TigFileList list;
+    char path[TIG_MAX_PATH];
+    snprintf(path, sizeof(path), "save\\%s*.gsi", record->name);
+    tig_file_list_create(&list, path);
+    bool ok = true;
+    for (unsigned int i = 0; i < list.count; i++) {
+        const TigFileInfo* entry = &list.entries[i];
+        if ((entry->attributes & TIG_FILE_ATTRIBUTE_SUBDIR)
+            || !metadata_valid(entry->path, record->name)
+            || tig_strcasecmp(entry->path, keep) == 0) continue;
+        metadata_path(entry->path, path);
+        if (!remove_if_present(path)) ok = false;
+    }
+    tig_file_list_destroy(&list);
+    return ok;
 }
 
 // tig_file_copy's contract does not check both buffered closes. Recovery must
@@ -96,7 +200,9 @@ static bool checked_copy(const char* src, const char* dst)
     }
     output = tig_file_fopen(dst, "wb");
     if (output == NULL) {
+        int error = errno;
         tig_file_fclose(input);
+        errno = error;
         return false;
     }
     while ((count = tig_file_fread(buffer, 1, sizeof(buffer), input)) != 0) {
@@ -115,6 +221,32 @@ static bool checked_copy(const char* src, const char* dst)
         ok = false;
     }
     return ok;
+}
+
+// FAT/exFAT also have allocation tables and directory chains. On
+// Linux 5.10 syncfs groups every closed file and both sides of the rename,
+// including a newly created SaveCE directory, and reports writeback errors.
+// fsync the decision file/directory for the device flush. Some drivers
+// reject directory fsync; only then rely on the completed filesystem sync.
+static bool save_barrier(const char* path, bool directory)
+{
+#ifdef __linux__
+    char native[TIG_MAX_PATH];
+    if (!tig_file_extract(path, native)) return false;
+    int fd = open(native, O_RDONLY | O_CLOEXEC | (directory ? O_DIRECTORY : 0));
+    if (fd < 0) return false;
+    bool ok = syncfs(fd) == 0;
+    if (ok && fsync(fd) != 0) {
+        ok = directory && (errno == EINVAL || errno == EOPNOTSUPP);
+    }
+    if (close(fd) != 0) ok = false;
+    if (!ok) tig_debug_printf("save transaction: cannot sync %s\n", path);
+    return ok;
+#else
+    (void)path;
+    (void)directory;
+    return true;
+#endif
 }
 
 static bool cleanup(void)
@@ -147,6 +279,7 @@ static bool cleanup(void)
 bool save_transaction_recover(void)
 {
     SaveTransaction record;
+    char previous[TIG_MAX_PATH] = { 0 };
     TigFile* stream;
     char live[TIG_MAX_PATH];
     char backup[TIG_MAX_PATH];
@@ -168,31 +301,52 @@ bool save_transaction_recover(void)
         }
     }
 
-    if (tig_file_exists(PENDING, NULL)) {
-        if (tig_file_exists(SETTLED, NULL)) {
-            return false;
-        }
+    Presence directory = lookup(SAVE_TRANSACTION_DIR);
+    if (directory != PRESENT) return directory == ABSENT;
+    Presence pending = lookup(PENDING);
+    if (pending == LOOKUP_FAILED) return false;
+    if (pending == PRESENT) {
+        // A cut during a FAT rename can leave both names. Pending
+        // takes precedence; keep both until restoration has been synced.
         stream = tig_file_fopen(PENDING, "rb");
         if (stream == NULL) {
             return false;
         }
         ok = tig_file_fread(&record, sizeof(record), 1, stream) == 1;
-        if (tig_file_filelength(stream) != sizeof(record)) {
+        if (ok && record.magic == RELABEL_MAGIC) {
+            ok = tig_file_fread(previous, sizeof(previous), 1, stream) == 1
+                && tig_file_filelength(stream) == sizeof(record) + sizeof(previous);
+        } else if (tig_file_filelength(stream) != sizeof(record)) {
             ok = false;
         }
         if (tig_file_fclose(stream) != 0) {
             ok = false;
         }
-        if (!ok || !record_valid(&record)) {
+        if (!ok || !record_valid(&record, previous)) {
             tig_debug_printf("save recovery: invalid transaction record; retained for inspection\n");
             return false;
         }
+        // A process can die just after publishing pending but before
+        // syncing it. Don't start a second set of writes until it sticks.
+        if (!save_barrier(SAVE_TRANSACTION_DIR, true)) return false;
+        // Older journals may not have backed up a differently named label.
+        if ((record.existed & (1u << 3)) != 0
+            && !remove_other_labels(&record, previous[0] ? previous : record.metadata)) return false;
         for (index = 0; index < 4; index++) {
             live_path(&record, index, live);
+            if (index == 3 && previous[0]) {
+                if (!remove_if_present(live)) return false;
+                metadata_path(previous, live);
+            }
             backup_path(index, backup);
             if ((record.existed & (1u << index)) != 0) {
-                if (!checked_copy(backup, RESTORE_TMP)
-                    || tig_file_rename(RESTORE_TMP, live) != 0) {
+                errno = 0;
+                if (!checked_copy(backup, RESTORE_TMP)) {
+                    // On a full card reuse the live file's space. A second
+                    // cut is safe: pending and its backups are immutable.
+                    if (errno != ENOSPC || !remove_if_present(RESTORE_TMP)
+                        || !checked_copy(backup, live)) return false;
+                } else if (tig_file_rename(RESTORE_TMP, live) != 0) {
                     return false;
                 }
             } else if (!remove_if_present(live)) {
@@ -201,10 +355,13 @@ bool save_transaction_recover(void)
         }
         // Rollback is complete. Cleanup may now discard backups without
         // making another recovery attempt depend on any of them.
-        if (tig_file_rename(PENDING, SETTLED) != 0) {
+        if (!save_barrier("save", true) || tig_file_rename(PENDING, SETTLED) != 0) {
             return false;
         }
     }
+    // Even a previous failed final sync must be retried before deleting backups.
+    Presence settled = lookup(SETTLED);
+    if (settled == LOOKUP_FAILED || (settled == PRESENT && !save_barrier(SAVE_TRANSACTION_DIR, true))) return false;
     return cleanup();
 }
 
@@ -225,6 +382,7 @@ bool save_transaction_begin(void)
 bool save_transaction_commit(const char* name, const char* description)
 {
     SaveTransaction record = { 0 };
+    char previous[TIG_MAX_PATH] = { 0 };
     char live[TIG_MAX_PATH];
     char backup[TIG_MAX_PATH];
     char staged[TIG_MAX_PATH];
@@ -234,20 +392,24 @@ bool save_transaction_commit(const char* name, const char* description)
 
     if (strlen(name) != 8 || !component_valid(name) || !component_valid(description)
         || strlen(name) + strlen(description) + 10 >= TIG_MAX_PATH
-        || tig_file_exists(PENDING, NULL) || tig_file_exists(SETTLED, NULL)) {
+        || lookup(PENDING) != ABSENT || lookup(SETTLED) != ABSENT) {
         return false;
     }
     record.magic = TRANSACTION_MAGIC;
     strcpy(record.name, name);
     snprintf(record.metadata, sizeof(record.metadata), "%s%s.gsi", name, description);
+    find_previous_label(&record, previous);
     for (index = 0; index < 4; index++) {
         snprintf(staged, sizeof(staged), SAVE_TRANSACTION_STAGE ".%s", extensions[index]);
         if (!tig_file_exists(staged, NULL)) {
             return false;
         }
         live_path(&record, index, live);
+        if (index == 3 && previous[0]) metadata_path(previous, live);
         backup_path(index, backup);
-        if (tig_file_exists(live, NULL)) {
+        Presence found = lookup(live);
+        if (found == LOOKUP_FAILED) return false;
+        if (found == PRESENT) {
             record.existed |= 1u << index;
             if (!checked_copy(live, backup)) {
                 return false;
@@ -259,10 +421,15 @@ bool save_transaction_commit(const char* name, const char* description)
         return false;
     }
     ok = tig_file_fwrite(&record, sizeof(record), 1, stream) == 1;
+    if (ok && previous[0]) ok = tig_file_fwrite(previous, sizeof(previous), 1, stream) == 1;
     if (tig_file_fclose(stream) != 0) {
         ok = false;
     }
-    if (!ok || tig_file_rename(RECORD_TMP, PENDING) != 0) {
+    // A premature pending entry must never refer to partial backups. Once
+    // live files can change, even the oldest on-card view must have pending.
+    if (!ok || !save_barrier(RECORD_TMP, false)
+        || tig_file_rename(RECORD_TMP, PENDING) != 0
+        || !save_barrier(SAVE_TRANSACTION_DIR, true)) {
         return false;
     }
 
@@ -274,10 +441,14 @@ bool save_transaction_commit(const char* name, const char* description)
             return false;
         }
     }
-    if (tig_file_rename(PENDING, SETTLED) != 0) {
+    // Only retire pending after the whole live generation is durable.
+    if (!remove_other_labels(&record, record.metadata)
+        || !save_barrier("save", true) || tig_file_rename(PENDING, SETTLED) != 0) {
         save_transaction_recover();
         return false;
     }
+    // A failure here leaves the complete new slot and all recovery evidence.
+    if (!save_barrier(SAVE_TRANSACTION_DIR, true)) return false;
     // Success is already committed. Failed cleanup is retried on the next
     // save/list/load, and MUST NOT turn a committed generation into rollback.
     if (!cleanup()) {

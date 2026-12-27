@@ -1290,6 +1290,10 @@ add_test(NAME arcanum-script-tests COMMAND arcanum-script-tests)
 # Inject I/O faults at the real save transaction's boundaries. The wrappers
 # forward unchanged outside test_save_slot's explicitly armed fault windows.
 target_link_options(arcanum-tests PRIVATE
+    "$<$<PLATFORM_ID:Linux>:-Wl,--wrap=syncfs>"
+    "$<$<PLATFORM_ID:Linux>:-Wl,--wrap=fsync>"
+    "$<$<PLATFORM_ID:Linux>:-Wl,--wrap=tig_file_exists>"
+    "$<$<PLATFORM_ID:Linux>:-Wl,--wrap=opendir>"
     "-Wl,--wrap=tig_file_rename"
     "-Wl,--wrap=tig_file_remove"
     "-Wl,--wrap=tig_file_fopen"

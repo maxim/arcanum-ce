@@ -779,6 +779,8 @@ static void gamelib_save_import(void)
 
     snprintf(pattern, sizeof(pattern), "%s\\save\\slot*.*", gamelib_mod_dir_path);
     tig_file_list_create(&file_list, pattern);
+    // Choose before copying: the new files won't retain the original dates.
+    save_transaction_select_labels(&file_list);
     for (index = 0; index < file_list.count; index++) {
         if ((file_list.entries[index].attributes & TIG_FILE_ATTRIBUTE_SUBDIR) != 0) {
             continue;
@@ -816,6 +818,8 @@ bool gamelib_mod_load(const char* path)
     gamelib_mod_guid_valid = true;
 
     gamelib_save_import();
+    // Repair interrupted saves at startup, not just on the load screen.
+    if (!gamelib_init_info.editor) gamelib_slot_recover();
 
     if (tig_file_is_directory("Save\\Current")) {
         if (!tig_file_is_empty_directory("Save\\Current")) {
@@ -1509,8 +1513,7 @@ const char* gamelib_last_save_name(void)
 // pair itself uses only those eight. Selecting by slot therefore has to find
 // the .gsi name without falling back to the newest file's timestamp.
 //
-// Refuse an ambiguous directory rather than letting its iteration order pick
-// one of two descriptions for the same archive pair.
+// The list already chose the newest valid label within each slot.
 bool gamelib_save_name_resolve(const char* slot, char* name, size_t size)
 {
     GameSaveList save_list;
@@ -1600,6 +1603,7 @@ void gamelib_savelist_create(GameSaveList* save_list)
     }
 
     tig_file_list_create(&file_list, "save\\slot*.*");
+    save_transaction_select_labels(&file_list);
 
     for (index = 0; index < file_list.count; index++) {
         compat_splitpath(file_list.entries[index].path, NULL, NULL, fname, ext);
@@ -1629,6 +1633,7 @@ void gamelib_savelist_create_module(const char* module, GameSaveList* save_list)
     // leaves it alone; it names the save folder itself.
     snprintf(path, sizeof(path), ".\\Modules\\%s\\%s\\slot*.*", module, gamelib_save_dir_name());
     tig_file_list_create(&file_list, path);
+    save_transaction_select_labels(&file_list);
 
     for (index = 0; index < file_list.count; index++) {
         compat_splitpath(file_list.entries[index].path, NULL, NULL, fname, ext);

@@ -3,6 +3,9 @@
 
 #include <stdbool.h>
 
+struct TigFileList;
+void save_transaction_select_labels(struct TigFileList* list);
+
 // Private save staging, in the same repository/filesystem as the live slots.
 #define SAVE_TRANSACTION_DIR "save\\ce-save-transaction"
 #define SAVE_TRANSACTION_STAGE SAVE_TRANSACTION_DIR "\\new"
