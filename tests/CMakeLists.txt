@@ -1303,6 +1303,8 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=tile_art_id_at"
     # test_compare_fixes: no slot dump from the null asserts (#388, #389).
     "-Wl,--wrap=anim_stats"
+    "-Wl,--wrap=timeevent_add_delay"
+    "-Wl,--wrap=anim_play_blood_splotch_fx"
 )
 endif() # ARCANUM_TESTS_GNU_LINK
 

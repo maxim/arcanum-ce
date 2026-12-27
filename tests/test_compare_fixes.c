@@ -51,6 +51,7 @@
 //   which in CE only log. QA1 phase 3.
 
 #include <string.h>
+#include "game/timeevent.h"
 #include "tig/file.h"
 #include "game/map.h"
 #include <utime.h>
@@ -785,8 +786,62 @@ TEST(map_cache_tracks_patches_and_loose_objects)
     memset(&gamelib_mod_guid, 0, sizeof(gamelib_mod_guid));
 }
 
+static bool testing_poison;
+static int blood_effects;
+static int poison_events;
+
+bool __real_timeevent_add_delay(TimeEvent* event, DateTime* delay);
+bool __wrap_timeevent_add_delay(TimeEvent* event, DateTime* delay)
+{
+    if (testing_poison && event->type == TIMEEVENT_TYPE_POISON) {
+        poison_events++;
+        return true;
+    }
+    return __real_timeevent_add_delay(event, delay);
+}
+
+void __real_anim_play_blood_splotch_fx(int64_t obj, int type, int damage, CombatContext* combat);
+void __wrap_anim_play_blood_splotch_fx(int64_t obj, int type, int damage, CombatContext* combat)
+{
+    if (testing_poison) {
+        blood_effects++;
+        return;
+    }
+    __real_anim_play_blood_splotch_fx(obj, type, damage, combat);
+}
+
+// Leave nonzero bytes where the damage context will go. A switched-off
+// victim doesn't get a damage roll, so those bytes must never be consulted.
+static __attribute__((noinline)) void dirty_stack(void)
+{
+    volatile unsigned char bytes[8192];
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        bytes[i] = 0xFF;
+    }
+}
+
+TEST(poison_reschedules_without_blood_on_a_switched_off_victim)
+{
+    int64_t obj = obj_harness_create_proto(OBJ_TYPE_NPC);
+    TimeEvent event = { 0 };
+    event.type = TIMEEVENT_TYPE_POISON;
+    event.params[1].object_value = obj;
+    obj_field_int32_set(obj, OBJ_F_FLAGS, OF_OFF);
+    obj_arrayfield_int32_set(obj, OBJ_F_CRITTER_STAT_BASE_IDX, STAT_POISON_LEVEL, 200);
+
+    testing_poison = true;
+    dirty_stack();
+    stat_poison_timeevent_process(&event);
+    testing_poison = false;
+
+    CHECK_INT(poison_events, 1);
+    CHECK_INT(blood_effects, 0);
+    obj_harness_destroy(obj);
+}
+
 void test_compare_fixes_suite(void)
 {
+    RUN(poison_reschedules_without_blood_on_a_switched_off_victim);
     RUN(map_cache_tracks_patches_and_loose_objects);
     RUN(recovered_destroyed_objects_do_not_keep_animations_alive);
     RUN(a_locked_door_can_be_left_from_inside);

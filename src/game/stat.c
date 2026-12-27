@@ -1338,11 +1338,11 @@ bool stat_poison_timeevent_process(TimeEvent* timeevent)
                     }
                     stat_base_set(obj, STAT_POISON_LEVEL, poison);
                 }
-            }
 
-            // Add blood splotch effect if applicable.
-            if ((combat.dam_flags & CDF_HAVE_DAMAGE) != 0) {
-                anim_play_blood_splotch_fx(combat.target_obj, BLOOD_SPLOTCH_TYPE_POISON, DAMAGE_TYPE_POISON, &combat);
+                // An OF_OFF victim has no damage context.
+                if ((combat.dam_flags & CDF_HAVE_DAMAGE) != 0) {
+                    anim_play_blood_splotch_fx(combat.target_obj, BLOOD_SPLOTCH_TYPE_POISON, DAMAGE_TYPE_POISON, &combat);
+                }
             }
 
             // Schedule next poison event.
