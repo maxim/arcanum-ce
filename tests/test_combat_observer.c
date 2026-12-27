@@ -637,6 +637,10 @@ TEST(observation_does_not_advance_the_combat_rng)
 
 #include "game/combat.h"
 #include "game/mes.h"
+#include "game/obj_id.h"
+#include "game/obj_pool.h"
+#include "game/object.h"
+#include "ui/schematic_ui.h"
 #include "game/obj.h"
 #include "game/skill.h"
 #include "game/stat.h"
@@ -1639,8 +1643,13 @@ extern unsigned long long __real_combat_observer_attack_started(const char* atta
     const char* target, int skill, int hit_location,
     int requested_hit_location, bool aimed);
 
+static const char* const* test_recipe;
 void __wrap_mes_get_msg(mes_file_handle_t handle, MesFileEntry* entry)
 {
+    if (test_recipe != NULL && entry->num >= 0 && entry->num < 7) {
+        entry->str = (char*)test_recipe[entry->num];
+        return;
+    }
     static char text[] = "combat";
     if (stub_environment) {
         entry->str = text;
@@ -2172,8 +2181,73 @@ TEST(one_extra_observer_rng_draw_is_detected)
     CHECK(differs);
 }
 
+bool __real_object_create(int64_t proto_obj, int64_t loc, int64_t* obj_ptr);
+bool __wrap_object_create(int64_t proto_obj, int64_t loc, int64_t* obj_ptr)
+{
+    if (test_recipe != NULL) {
+        *obj_ptr = OBJ_HANDLE_NULL;
+        return false;
+    }
+    return __real_object_create(proto_obj, loc, obj_ptr);
+}
+
+// One of a kind that a recipe can ask for by its description.
+static int64_t ingredient(int64_t hero_obj, int index, int description, ObjectID* id)
+{
+    extern bool test_obj_find_move_off;
+    int64_t proto_obj = obj_harness_create_proto(OBJ_TYPE_GENERIC);
+    int64_t item_obj;
+
+    *id = objid_create_a(description + 20);
+    obj_pool_perm_oid_set(*id, proto_obj);
+    obj_field_int32_set(proto_obj, OBJ_F_DESCRIPTION, description);
+    test_obj_find_move_off = true;
+    obj_create_inst(proto_obj, 1, &item_obj);
+    test_obj_find_move_off = false;
+    obj_field_int32_set(item_obj, OBJ_F_FLAGS, OF_INVENTORY);
+    obj_field_handle_set(item_obj, OBJ_F_ITEM_PARENT, hero_obj);
+    obj_arrayfield_obj_set(hero_obj, OBJ_F_CRITTER_INVENTORY_LIST_IDX, index, item_obj);
+
+    return item_obj;
+}
+
+static bool is_used_up(int64_t item_obj)
+{
+    return (obj_field_int32_get(item_obj, OBJ_F_FLAGS) & OF_DESTROYED) != 0;
+}
+
+// The original used up both parts before it knew whether anything came of them.
+TEST(parts_are_kept_when_nothing_can_be_made_of_them)
+{
+    // Name, text, picture, two parts with their substitutes, product, how many.
+    static const char* const recipe[] = {
+        "0", "0", "0", "10093 10093 10093", "10094 10094 10094", "10095 10095 10095", "2",
+    };
+    ObjectID ids[2];
+    int64_t first_obj;
+    int64_t second_obj;
+
+    int64_t hero_obj = obj_harness_create_proto(OBJ_TYPE_PC);
+    int64_t merchant_obj = obj_harness_create_proto(OBJ_TYPE_NPC);
+    obj_field_int32_set(hero_obj, OBJ_F_CRITTER_INVENTORY_NUM, 2);
+    first_obj = ingredient(hero_obj, 0, 10093, &(ids[0]));
+    second_obj = ingredient(hero_obj, 1, 10094, &(ids[1]));
+
+    test_recipe = recipe;
+    CHECK(!schematic_ui_process(0, hero_obj, merchant_obj));
+    test_recipe = NULL;
+    CHECK(!is_used_up(first_obj));
+    CHECK(!is_used_up(second_obj));
+
+    obj_pool_perm_oid_remove(ids[0]);
+    obj_pool_perm_oid_remove(ids[1]);
+    obj_harness_destroy(merchant_obj);
+    obj_harness_destroy(hero_obj);
+}
+
 void test_combat_observer_suite(void)
 {
+    RUN(parts_are_kept_when_nothing_can_be_made_of_them);
     RUN(absent_switch_does_no_output_work);
     RUN(observing_an_aimed_attack_changes_neither_its_outcome_nor_the_rng);
     RUN(the_aimed_path_does_not_draw_for_a_limb_and_the_unaimed_one_does);

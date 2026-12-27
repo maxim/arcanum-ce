@@ -1303,6 +1303,7 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=tig_video_buffer_save_to_bmp"
     "-Wl,--wrap=tig_video_buffer_load_from_bmp"
     "-Wl,--wrap=light_obj_grayscale_get"
+    "-Wl,--wrap=object_create"
     "-Wl,--wrap=mes_get_msg"
     "-Wl,--wrap=tf_add"
     "-Wl,--wrap=combat_observer_attack_started"

@@ -24,6 +24,9 @@
 #define SCHEMATIC_F_PROD 5
 #define SCHEMATIC_F_QTY 6
 
+// Bound the temporary list of products until the whole batch exists.
+#define SCHEMATIC_UI_MOST_PRODUCTS 100
+
 typedef enum SchematicUiButton {
     SCHEMATIC_UI_BUTTON_PREV,
     SCHEMATIC_UI_BUTTON_NEXT,
@@ -1415,6 +1418,27 @@ void schematic_ui_draw_component(int ingr, SchematicInfo* schematic_info, bool* 
     }
 }
 
+// All of them, or none.
+static bool schematic_ui_create_products(int64_t proto_obj, int64_t loc, int count, int64_t* prod_objs)
+{
+    int index;
+
+    if (count <= 0 || count > SCHEMATIC_UI_MOST_PRODUCTS) {
+        return false;
+    }
+
+    for (index = 0; index < count; index++) {
+        if (!object_create(proto_obj, loc, &(prod_objs[index]))) {
+            while (index > 0) {
+                object_destroy(prod_objs[--index]);
+            }
+            return false;
+        }
+    }
+
+    return true;
+}
+
 /**
  * Processes a schematic combination.
  *
@@ -1431,7 +1455,7 @@ bool schematic_ui_process(int schematic, int64_t primary_obj, int64_t secondary_
     int prod;
     int64_t loc;
     int qty;
-    int64_t prod_obj;
+    int64_t prod_objs[SCHEMATIC_UI_MOST_PRODUCTS];
 
     // Check for title page.
     if (schematic == -1) {
@@ -1473,6 +1497,12 @@ bool schematic_ui_process(int schematic, int64_t primary_obj, int64_t secondary_
 
     loc = obj_field_int64_get(primary_obj, OBJ_F_LOCATION);
 
+    // The products first. The original used up the components before it
+    // knew whether anything would come of them.
+    if (!schematic_ui_create_products(proto_get_by_description(prod), loc, info.qty, prod_objs)) {
+        return false;
+    }
+
     // Consume component 1 item.
     if (obj_field_int32_get(ingridient1_obj, OBJ_F_TYPE) == OBJ_TYPE_AMMO) {
         item_ammo_transfer(primary_obj,
@@ -1499,13 +1529,9 @@ bool schematic_ui_process(int schematic, int64_t primary_obj, int64_t secondary_
         object_destroy(ingridient2_obj);
     }
 
-    // Create final product items.
+    // Hand over the product items.
     for (qty = 0; qty < info.qty; qty++) {
-        if (!object_create(proto_get_by_description(prod), loc, &prod_obj)) {
-            return false;
-        }
-
-        item_transfer(prod_obj, primary_obj);
+        item_transfer(prod_objs[qty], primary_obj);
     }
 
     ui_schematic_feedback(true, primary_obj, secondary_obj);
