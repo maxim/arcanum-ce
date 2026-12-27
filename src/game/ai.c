@@ -4775,6 +4775,12 @@ bool ai_standpoints_process(int64_t obj, bool a2)
 
     wandering_range = (npc_flags & (ONF_WANDERS_IN_DARK | ONF_WANDERS)) != 0 ? 4 : 1;
     if (dist <= wandering_range) {
+        // The night bed may be in wandering range of a bedless day post.
+        if (is_sleeping && ai_find_nearest_bed(standpoint_loc) == OBJ_HANDLE_NULL) {
+            ai_wake_up(obj);
+            return true;
+        }
+
         if ((npc_flags & ONF_WAYPOINTS_BED) == 0) {
             npc_flags |= ONF_WAYPOINTS_BED;
             obj_field_int32_set(obj, OBJ_F_NPC_FLAGS, npc_flags);

@@ -744,6 +744,7 @@ add_dependencies(arcanum-tests arcanum-dialog-test-obj)
 # the combat observer reads by name inside the engine; and the spell check
 # (2026-10-30), for its second ask on a likely-to-fail estimate.
 set(AI_TEST_STATICS
+    ai_standpoints_process
     ai_desperate_now
     ai_desperation_rolled
     ai_check_use_spell
@@ -1202,7 +1203,7 @@ add_dependencies(arcanum-tests arcanum-tc-test-obj)
 # without the case itself overrunning. `area.c`'s flags likewise, for
 # test_area.c.
 # The map-cache fixture supplies a module and patch without booting the game.
-foreach(_oor reputation:reputations rumor:rumor_qstate area:area_flags
+foreach(_oor reputation:reputations rumor:rumor_qstate area:area_flags timeevent:timeevent_time
         gamelib:gamelib_mod_guid:gamelib_mod_guid_valid:gamelib_mod_dir_path:gamelib_mod_patch_paths)
     string(REPLACE ":" ";" _oor "${_oor}")
     list(POP_FRONT _oor _oor_src)
@@ -1303,6 +1304,8 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=tile_art_id_at"
     # test_compare_fixes: no slot dump from the null asserts (#388, #389).
     "-Wl,--wrap=anim_stats"
+    "-Wl,--wrap=object_list_location"
+    "-Wl,--wrap=critter_leave_bed"
     "-Wl,--wrap=timeevent_add_delay"
     "-Wl,--wrap=anim_play_blood_splotch_fx"
 )

@@ -51,6 +51,7 @@
 //   which in CE only log. QA1 phase 3.
 
 #include <string.h>
+#include "game/object_node.h"
 #include "game/timeevent.h"
 #include "tig/file.h"
 #include "game/map.h"
@@ -839,8 +840,75 @@ TEST(poison_reschedules_without_blood_on_a_switched_off_victim)
     obj_harness_destroy(obj);
 }
 
+extern DateTime timeevent_time[TIME_TYPE_COUNT];
+bool ai_standpoints_process(int64_t obj, bool force);
+
+static int64_t sleeper;
+static int64_t bed;
+static int wake_calls;
+
+void __real_object_list_location(int64_t loc, unsigned int flags, ObjectList* list);
+void __wrap_object_list_location(int64_t loc, unsigned int flags, ObjectList* list)
+{
+    if (sleeper == OBJ_HANDLE_NULL || flags != OBJ_TM_SCENERY) {
+        __real_object_list_location(loc, flags, list);
+        return;
+    }
+
+    // Start with an empty counted list, then put the bed at the night spot.
+    object_list_followers(sleeper, list);
+    if (loc == obj_field_int64_get(sleeper, OBJ_F_NPC_STANDPOINT_NIGHT)) {
+        list->head = object_node_create();
+        list->head->obj = bed;
+        list->head->next = NULL;
+    }
+}
+
+void __real_critter_leave_bed(int64_t obj, int64_t bed_obj);
+void __wrap_critter_leave_bed(int64_t obj, int64_t bed_obj)
+{
+    if (sleeper != OBJ_HANDLE_NULL && obj == sleeper && bed_obj == bed) {
+        wake_calls++;
+        return;
+    }
+    __real_critter_leave_bed(obj, bed_obj);
+}
+
+TEST(a_sleeping_wanderer_gets_up_near_the_day_standpoint)
+{
+    DateTime saved = timeevent_current_datetime();
+    tig_art_id_t art;
+    int64_t night = location_make(100, 100);
+
+    sleeper = obj_harness_create_proto(OBJ_TYPE_NPC);
+    bed = obj_harness_create_proto(OBJ_TYPE_SCENERY);
+    CHECK_INT(tig_art_scenery_id_create(1, TIG_ART_SCENERY_TYPE_BEDS, 0, 0, 0, &art), TIG_OK);
+    obj_field_int32_set(bed, OBJ_F_CURRENT_AID, art);
+    obj_field_handle_set(bed, OBJ_F_SCENERY_WHOS_IN_ME, sleeper);
+    test_obj_find_move_off = true;
+    obj_field_int64_set(sleeper, OBJ_F_LOCATION, night);
+    test_obj_find_move_off = false;
+    obj_field_int64_set(sleeper, OBJ_F_NPC_STANDPOINT_NIGHT, night);
+    obj_field_int64_set(sleeper, OBJ_F_NPC_STANDPOINT_DAY, location_make(103, 100));
+    obj_field_int32_set(sleeper, OBJ_F_CRITTER_FLAGS, OCF_SLEEPING);
+    obj_field_int32_set(sleeper, OBJ_F_NPC_FLAGS, ONF_WANDERS | ONF_WAYPOINTS_BED);
+
+    timeevent_time[TIME_TYPE_GAME_TIME].milliseconds = 0;
+    CHECK(ai_standpoints_process(sleeper, true));
+    CHECK_INT(wake_calls, 0);
+    timeevent_time[TIME_TYPE_GAME_TIME].milliseconds = 12 * 3600000;
+    CHECK(ai_standpoints_process(sleeper, true));
+    CHECK_INT(wake_calls, 1);
+
+    timeevent_time[TIME_TYPE_GAME_TIME] = saved;
+    obj_harness_destroy(bed);
+    obj_harness_destroy(sleeper);
+    sleeper = OBJ_HANDLE_NULL;
+}
+
 void test_compare_fixes_suite(void)
 {
+    RUN(a_sleeping_wanderer_gets_up_near_the_day_standpoint);
     RUN(poison_reschedules_without_blood_on_a_switched_off_victim);
     RUN(map_cache_tracks_patches_and_loose_objects);
     RUN(recovered_destroyed_objects_do_not_keep_animations_alive);
