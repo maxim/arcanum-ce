@@ -883,6 +883,63 @@ bool gamelib_mod_guid_get(TigGuid* guid_ptr)
     return true;
 }
 
+// The module GUID alone misses patch and loose object changes.
+// Fold file names and sizes into the cache key (FNV-1a), not the module ID written to saves.
+// Not their times: a memory card reports others after copying or in another time zone, and
+// then the engine would unpack every map again.
+static uint64_t map_stamp_file(uint64_t stamp, const TigFileInfo* info)
+{
+    const uint64_t prime = 1099511628211ULL;
+    const char* p;
+
+    for (p = info->path; *p != '\0'; p++) {
+        stamp = (stamp ^ (unsigned char)*p) * prime;
+    }
+    return (stamp ^ info->size) * prime;
+}
+
+bool gamelib_mod_map_guid_get(const char* map_name, TigGuid* guid)
+{
+    const TigGuid unversioned = { 0 };
+    uint64_t stamp = 14695981039346656037ULL;
+    TigFileInfo info;
+    TigFileList files;
+    char path[TIG_MAX_PATH];
+
+    if (!gamelib_mod_guid_get(guid)) {
+        return false;
+    }
+    // Keep the zero ID that tells the engine never to reuse a cache.
+    if (tig_guid_is_equal(guid, &unversioned)) {
+        return true;
+    }
+
+    if (gamelib_mod_dat_path[0] != '\0' && tig_file_exists(gamelib_mod_dat_path, &info)) {
+        stamp = map_stamp_file(stamp, &info);
+    }
+    for (int i = 0; i < GAMELIB_MAX_PATCH_COUNT; i++) {
+        if (gamelib_mod_patch_paths[i][0] != '\0' && tig_file_exists(gamelib_mod_patch_paths[i], &info)) {
+            stamp = map_stamp_file(stamp, &info);
+        }
+    }
+
+    int length = snprintf(path, sizeof(path), "%s\\maps\\%s\\*.mob", gamelib_mod_dir_path, map_name);
+    if (length < 0 || (size_t)length >= sizeof(path)) {
+        *guid = unversioned;
+        return true;
+    }
+    tig_file_list_create(&files, path);
+    for (unsigned int i = 0; i < files.count; i++) {
+        stamp = map_stamp_file(stamp, &files.entries[i]);
+    }
+    tig_file_list_destroy(&files);
+
+    for (size_t i = 0; i < sizeof(stamp); i++) {
+        guid->data[i] ^= (uint8_t)(stamp >> (8 * i));
+    }
+    return true;
+}
+
 // 0x402C60
 void gamelib_mod_unload(void)
 {

@@ -51,6 +51,9 @@
 //   which in CE only log. QA1 phase 3.
 
 #include <string.h>
+#include "tig/file.h"
+#include "game/map.h"
+#include <utime.h>
 #include "game/obj_pool.h"
 
 #include "game/anim_private.h"
@@ -707,8 +710,84 @@ TEST(recovered_destroyed_objects_do_not_keep_animations_alive)
     obj_harness_destroy(obj);
 }
 
+extern bool gamelib_mod_guid_valid;
+extern TigGuid gamelib_mod_guid;
+extern char gamelib_mod_patch_paths[][TIG_MAX_PATH];
+extern char gamelib_mod_dir_path[TIG_MAX_PATH];
+
+static TigGuid map_cache_stamp(void)
+{
+    TigGuid stamp = { 0 };
+
+    CHECK(map_preprocess_mobile("aaa"));
+    // Map cache names are reversed ROT13.
+    FILE* cache = fopen("maps/nnn", "rb");
+    CHECK(cache != NULL);
+    if (cache != NULL) {
+        CHECK_INT(fread(&stamp, sizeof(stamp), 1, cache), 1);
+        fclose(cache);
+    }
+    return stamp;
+}
+
+TEST(map_cache_tracks_patches_and_loose_objects)
+{
+    // Keep the loose fixture outside the search path: only the stamp should
+    // see it, not the .mob reader, which needs the rest of the game.
+    CHECK(obj_harness_init());
+    tig_file_mkdir("./fixture");
+    tig_file_mkdir("./fixture/maps");
+    tig_file_mkdir("./fixture/maps/aaa");
+    strcpy(gamelib_mod_dir_path, "./fixture");
+    gamelib_mod_guid_valid = true;
+    tig_guid_create(&gamelib_mod_guid);
+    TigGuid original = map_cache_stamp();
+
+    strcpy(gamelib_mod_patch_paths[0], "./fixture/test.patch0");
+    FILE* patch = fopen(gamelib_mod_patch_paths[0], "wb");
+    CHECK(patch != NULL);
+    if (patch != NULL) {
+        fclose(patch);
+    }
+    TigGuid patched = map_cache_stamp();
+    CHECK(!tig_guid_is_equal(&original, &patched));
+
+    FILE* loose = fopen("./fixture/maps/aaa/test.mob", "wb");
+    CHECK(loose != NULL);
+    if (loose != NULL) {
+        fclose(loose);
+    }
+    TigGuid changed = map_cache_stamp();
+    CHECK(!tig_guid_is_equal(&patched, &changed));
+
+    // Another file time alone, as after copying, leaves the cache valid.
+    struct utimbuf copied = { 1000000000, 1000000000 };
+    CHECK_INT(utime("./fixture/maps/aaa/test.mob", &copied), 0);
+    TigGuid warm = map_cache_stamp();
+    CHECK(tig_guid_is_equal(&changed, &warm));
+
+    // No archive ID means the cache must still be rebuilt every time.
+    TigGuid empty = { 0 };
+    gamelib_mod_guid = empty;
+    TigGuid unversioned = map_cache_stamp();
+    CHECK(tig_guid_is_equal(&unversioned, &empty));
+
+    remove("./fixture/maps/aaa/test.mob");
+    remove("./fixture/maps/aaa");
+    remove("./fixture/maps");
+    remove(gamelib_mod_patch_paths[0]);
+    remove("./fixture");
+    remove("maps/nnn");
+    remove("maps");
+    gamelib_mod_patch_paths[0][0] = '\0';
+    gamelib_mod_dir_path[0] = '\0';
+    gamelib_mod_guid_valid = false;
+    memset(&gamelib_mod_guid, 0, sizeof(gamelib_mod_guid));
+}
+
 void test_compare_fixes_suite(void)
 {
+    RUN(map_cache_tracks_patches_and_loose_objects);
     RUN(recovered_destroyed_objects_do_not_keep_animations_alive);
     RUN(a_locked_door_can_be_left_from_inside);
     RUN(scaled_rects_round_to_the_nearest);

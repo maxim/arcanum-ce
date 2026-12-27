@@ -1201,26 +1201,31 @@ add_dependencies(arcanum-tests arcanum-tc-test-obj)
 # a buffer it owns, so a shipped line's out-of-range index (QA1) is pinned
 # without the case itself overrunning. `area.c`'s flags likewise, for
 # test_area.c.
-foreach(_oor reputation:reputations rumor:rumor_qstate area:area_flags)
+# The map-cache fixture supplies a module and patch without booting the game.
+foreach(_oor reputation:reputations rumor:rumor_qstate area:area_flags
+        gamelib:gamelib_mod_guid:gamelib_mod_guid_valid:gamelib_mod_dir_path:gamelib_mod_patch_paths)
     string(REPLACE ":" ";" _oor "${_oor}")
-    list(GET _oor 0 _oor_src)
-    list(GET _oor 1 _oor_sym)
+    list(POP_FRONT _oor _oor_src)
+    set(_oor_args "")
+    foreach(sym IN LISTS _oor)
+        list(APPEND _oor_args "--globalize-symbol=${sym}")
+    endforeach()
     set(_oor_obj "${CMAKE_CURRENT_BINARY_DIR}/${_oor_src}_globalized.o")
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${_oor_src}obj")
     add_custom_command(
         OUTPUT "${_oor_obj}"
         COMMAND "${CMAKE_AR}" x "$<TARGET_FILE:arcanum-game>" ${_oor_src}.c${CMAKE_C_OUTPUT_EXTENSION}
-        COMMAND "${CMAKE_OBJCOPY}" "--globalize-symbol=${_oor_sym}" ${_oor_src}.c${CMAKE_C_OUTPUT_EXTENSION} "${_oor_obj}"
+        COMMAND "${CMAKE_OBJCOPY}" ${_oor_args} ${_oor_src}.c${CMAKE_C_OUTPUT_EXTENSION} "${_oor_obj}"
         COMMAND "${CMAKE_COMMAND}" -E rm -f ${_oor_src}.c${CMAKE_C_OUTPUT_EXTENSION}
         COMMAND "${CMAKE_COMMAND}"
             "-DOBJ=${_oor_obj}"
             "-DSYMS="
-            "-DDATA_SYMS=${_oor_sym}"
+            "-DDATA_SYMS=${_oor}"
             "-DNM=${CMAKE_NM}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/verify_globalized.cmake"
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${_oor_src}obj"
         DEPENDS arcanum-game
-        COMMENT "tests: globalizing ${_oor_src}.c's ${_oor_sym} (no source change)"
+        COMMENT "tests: globalizing ${_oor_src}.c data (no source change)"
         VERBATIM
     )
     add_custom_target(arcanum-${_oor_src}-test-obj DEPENDS "${_oor_obj}")

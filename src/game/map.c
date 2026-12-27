@@ -1183,7 +1183,8 @@ bool map_preprocess_mobile(const char* name)
     char signature[CE_MODS_SIGNATURE_MAX];
     char recorded[CE_MODS_SIGNATURE_MAX];
 
-    if (!gamelib_mod_guid_get(&guid)) {
+    // Saves can refer to objects missing from an old map cache.
+    if (!gamelib_mod_map_guid_get(name, &guid)) {
         tig_debug_printf("Attempt to retrieve mod GUID when no mod is loaded\n");
         // FIX (porting bug #154): no module, no preprocessing - the original
         // returns 0 here (0x4102F0, after the print). CE returned true.
