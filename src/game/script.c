@@ -49,8 +49,6 @@
 // quitting when every entry is in use (`cache_find`).
 #define SCRIPT_CACHE_INITIAL_CAPACITY 1024
 #define SCRIPT_CACHE_GROW 256
-#define MAX_GLOBAL_VARS 2000
-#define MAX_GLOBAL_FLAGS 100
 
 #define NEXT -1
 #define RETURN_AND_SKIP_DEFAULT -2

@@ -1518,6 +1518,32 @@ int dialog_collect_pc_options(DialogState* a1, int* a2)
     return cnt;
 }
 
+// Check bounds before narrowing or indexing. Missing operands mean zero.
+static bool dialog_operand(const char* code, const char* str, int* value)
+{
+    char* end;
+    long long first = strtoll(str, &end, 10);
+    long long second = strtoll(end, NULL, 10);
+    if (first < INT_MIN || first > INT_MAX || second <= INT_MIN || second > INT_MAX) {
+        return false;
+    }
+    *value = (int)first;
+    if (first == INT_MIN) return tig_strcasecmp(code, "$$") == 0;
+    // Raven uses lc4 and Thorvald uses lf61: the original wraps positive
+    // local indices at the width of the field (script.c, #378).
+    if (tig_strcasecmp(code, "lf") == 0 || tig_strcasecmp(code, "lc") == 0) return first >= 0;
+    if (tig_strcasecmp(code, "gv") == 0) return first >= 0 && first < MAX_GLOBAL_VARS;
+    if (tig_strcasecmp(code, "gf") == 0) return first >= 0 && first < MAX_GLOBAL_FLAGS * 32;
+    // A script's PC operand reserves the upper half for the object.
+    if (tig_strcasecmp(code, "pv") == 0 || tig_strcasecmp(code, "pf") == 0) {
+        return first >= 0 && first <= UINT16_MAX;
+    }
+    if (tig_strcasecmp(code, "tr") == 0 || tig_strcasecmp(code, "sk") == 0) {
+        return first >= 0 && first < SKILL_COUNT;
+    }
+    return true;
+}
+
 // 0x4150D0
 bool dialog_check_conditions(DialogState* a1, char* a2)
 {
@@ -1563,7 +1589,9 @@ bool dialog_check_conditions(DialogState* a1, char* a2)
 
         code[1] = *pch++;
 
-        value = atoi(pch);
+        if (!dialog_operand(code, pch, &value)) {
+            return false;
+        }
         for (cond = 0; cond < DIALOG_COND_COUNT; cond++) {
             if (tig_strcasecmp(dialog_cond_codes[cond], code) == 0) {
                 break;
@@ -2143,7 +2171,9 @@ bool dialog_perform_actions(DialogState* a1, char* a2, int a3)
 
         code[1] = *pch++;
 
-        value = atoi(pch);
+        if (!dialog_operand(code, pch, &value)) {
+            return v57;
+        }
         for (act = 0; act < DIALOG_ACTION_COUNT; act++) {
             if (tig_strcasecmp(dialog_action_codes[act], code) == 0) {
                 break;
@@ -3232,8 +3262,8 @@ int dialog_parse_params(int* values, char* str)
     int cnt = 0;
     char* comma;
     char* dash;
-    int start;
-    int end;
+    long long start;
+    long long end;
 
     while (cnt < 100) {
         comma = strchr(str, ',');
@@ -3244,8 +3274,8 @@ int dialog_parse_params(int* values, char* str)
         dash = strchr(str, '-');
         if (dash != NULL) {
             *dash = '\0';
-            start = atoi(str);
-            end = atoi(dash + 1);
+            start = strtoll(str, NULL, 10);
+            end = strtoll(dash + 1, NULL, 10);
             // FIX (porting bug #68): put the dash back, as the comma is put
             // back below. The original restores it (0x417FD9
             // `movb $0x2d,(%esi)`); CE left the NUL in the cached dialog
@@ -3253,12 +3283,16 @@ int dialog_parse_params(int* values, char* str)
             // first number for the rest of the session - an NPC offered only
             // the first rumour of each range (366 shipped lines).
             *dash = '-';
-            while (start <= end && cnt < 100) {
-                values[cnt++] = start;
-                start++;
-            }
         } else {
-            values[cnt++] = atoi(str);
+            start = end = strtoll(str, NULL, 10);
+        }
+
+        // Skip overflowing numbers, including either end of a range.
+        // A wide counter can also advance past a valid INT_MAX endpoint.
+        if (start >= INT_MIN && end <= INT_MAX) {
+            while (start <= end && cnt < 100) {
+                values[cnt++] = (int)start++;
+            }
         }
 
         if (comma == NULL) {

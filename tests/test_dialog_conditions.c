@@ -393,8 +393,54 @@ TEST(a_lone_code_letter_ends_the_actions_before_the_attack)
     direct_teardown();
 }
 
+TEST(bad_numbers_do_not_change_an_unrelated_flag_or_wrap_a_limit)
+{
+    CHECK(direct_setup());
+    Script scr = { 0 };
+    scr.num = 1620;
+    obj_arrayfield_script_set(direct.npc_obj, OBJ_F_SCRIPTS_IDX, SAP_DIALOG, &scr);
+    // Extra cells stand in for memory just beyond the save's arrays.
+    extern int* script_global_vars;
+    extern int* script_global_flags;
+    int* old_vars = script_global_vars;
+    int* old_flags = script_global_flags;
+    int vars[2001] = { 0 };
+    int flags[101] = { 0 };
+    script_global_vars = vars;
+    script_global_flags = flags;
+    act("gv 2000 1");
+    act("gf 3200 1");
+    CHECK_INT(vars[2000], 0);
+    CHECK_INT(flags[100], 0);
+    CHECK(!cond("gv 2000 0"));
+    CHECK(!cond("gf 3200 0"));
+    CHECK(!cond("pv 65536 0"));
+    CHECK(!cond("pf 65536 0"));
+    script_global_vars = old_vars;
+    script_global_flags = old_flags;
+    CHECK(cond("$$ -2147483648"));
+    CHECK(!cond("$$ -2147483649"));
+    CHECK(!cond("le -999999999999999999999999"));
+    CHECK(!cond("lf -32 0"));
+    CHECK(!cond("lc -1 0"));
+    act("lf -32 1");
+    act("lc -4 17");
+    act("lc 1 4294967297");
+    CHECK(cond("lf 0 0"));
+    CHECK(cond("lc 0 0"));
+    CHECK(cond("lc 1 0"));
+    int values[100];
+    char last[] = "2147483646-2147483647";
+    CHECK_INT(dialog_parse_params(values, last), 2);
+    char overflow[] = "4294967297,1-4294967299,4";
+    CHECK_INT(dialog_parse_params(values, overflow), 1);
+    CHECK_INT(values[0], 4);
+    direct_teardown();
+}
+
 void test_dialog_conditions_suite(void)
 {
+    RUN(bad_numbers_do_not_change_an_unrelated_flag_or_wrap_a_limit);
     RUN(at_most_n_gold_passes_for_a_party_short_of_money);
     RUN(dialogue_only_charges_the_party_for_a_complete_payment);
     RUN(failed_transfers_neither_create_nor_consume_gold);

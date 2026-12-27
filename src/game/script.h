@@ -1,6 +1,10 @@
 #ifndef ARCANUM_GAME_SCRIPT_H_
 #define ARCANUM_GAME_SCRIPT_H_
 
+// Shared by script and dialogue operands. Flags are packed into 32-bit words.
+#define MAX_GLOBAL_VARS 2000
+#define MAX_GLOBAL_FLAGS 100
+
 #include "game/context.h"
 #include "game/timeevent.h"
 
