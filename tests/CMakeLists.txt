@@ -152,6 +152,7 @@ target_sources(arcanum-tests PRIVATE
     "test_body_spell_turn_end.c"
     "test_aptitude_balance.c"
     "test_proto.c"
+    "test_services.c"
     "test_script.c"
     "test_text_filter.c"
     "test_video.c"

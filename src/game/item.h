@@ -185,7 +185,7 @@ void item_remove(int64_t item_obj);
 void item_drop_at_loc(int64_t obj, int64_t loc);
 void item_arrange_inventory(int64_t parent_obj, bool vertical);
 void item_error_msg(int64_t obj, int reason);
-void item_perform_identify_service(int64_t item_obj, int64_t npc_obj, int64_t pc_obj, int cost);
+bool item_perform_identify_service(int64_t item_obj, int64_t npc_obj, int64_t pc_obj, int cost);
 void item_drop_hotkeyed_items(int64_t obj);
 bool item_decay_timeevent_process(TimeEvent* timeevent);
 bool item_can_decay(int64_t obj);

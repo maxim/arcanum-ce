@@ -130,6 +130,7 @@ void test_combat_order_suite(void);
 void test_group_turn_suite(void);
 void test_turn_reached_suite(void);
 void test_proto_suite(void);
+void test_services_suite(void);
 void test_text_filter_suite(void);
 #endif
 void test_fatigue_suite(void);
@@ -264,6 +265,7 @@ int main(void)
     test_group_turn_suite();
     test_turn_reached_suite();
     test_proto_suite();
+    test_services_suite();
     test_text_filter_suite();
 #endif
     test_fatigue_suite();

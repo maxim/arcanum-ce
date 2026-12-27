@@ -4850,7 +4850,8 @@ void item_error_msg(int64_t obj, int reason)
 }
 
 // 0x467440
-void item_perform_identify_service(int64_t item_obj, int64_t npc_obj, int64_t pc_obj, int cost)
+// Returns false if they couldn't be paid.
+bool item_perform_identify_service(int64_t item_obj, int64_t npc_obj, int64_t pc_obj, int cost)
 {
     unsigned int flags;
 
@@ -4863,16 +4864,19 @@ void item_perform_identify_service(int64_t item_obj, int64_t npc_obj, int64_t pc
         mp_obj_to_oid(pc_obj, &(pkt.pc_oid));
         pkt.cost = cost;
         tig_net_send_app_all(&pkt, sizeof(pkt));
-        return;
+        return true;
+    }
+
+    if (!item_gold_transfer(pc_obj, npc_obj, cost, OBJ_HANDLE_NULL)) {
+        return false;
     }
 
     flags = obj_field_int32_get(item_obj, OBJ_F_ITEM_FLAGS);
     flags |= OIF_IDENTIFIED;
     obj_field_int32_set(item_obj, OBJ_F_ITEM_FLAGS, flags);
 
-    item_gold_transfer(pc_obj, npc_obj, cost, OBJ_HANDLE_NULL);
-
     mp_ui_examine_object(pc_obj, item_obj);
+    return true;
 }
 
 // 0x467520

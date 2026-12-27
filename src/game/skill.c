@@ -2945,10 +2945,16 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
  * invocation and payment.
  *
  * 0x4C8E60
+ * Returns false if they couldn't be paid.
  */
-void skill_perform_repair_service(int64_t item_obj, int64_t npc_obj, int64_t pc_obj, int cost)
+bool skill_perform_repair_service(int64_t item_obj, int64_t npc_obj, int64_t pc_obj, int cost)
 {
     SkillInvocation skill_invocation;
+
+    // Paid first, or there's no service.
+    if (!item_gold_transfer(pc_obj, npc_obj, cost, OBJ_HANDLE_NULL)) {
+        return false;
+    }
 
     // Set up and run repair skill invocation with force success flag set.
     skill_invocation_init(&skill_invocation);
@@ -2958,12 +2964,9 @@ void skill_perform_repair_service(int64_t item_obj, int64_t npc_obj, int64_t pc_
     object_ref_init(item_obj, &(skill_invocation.target));
     skill_invocation_run(&skill_invocation);
 
-    // Transfer the specified amount of money from the PC to the NPC as payment
-    // for the service.
-    item_gold_transfer(pc_obj, npc_obj, cost, OBJ_HANDLE_NULL);
-
     // Update examine item UI.
     mp_ui_examine_object(pc_obj, item_obj);
+    return true;
 }
 
 /**
