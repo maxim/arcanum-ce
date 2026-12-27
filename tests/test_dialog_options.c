@@ -394,6 +394,13 @@ TEST(a_greeting_override_ends_at_its_string)
 
     armed_speak = true;
     dialog_build_greeting(&state, greeting);
+    CHECK_INT(state.status, DIALOG_STATUS_FLOAT_AND_END);
+    CHECK_INT(state.num, 10);
+
+    // A bad status must stop the overrides before writing past flags[9].
+    state.status = 0;
+    state.num = 0;
+    dialog_build_greeting(&state, "0 fl10,10 fl30,0 fl20");
     armed_speak = false;
     CHECK_INT(state.status, DIALOG_STATUS_FLOAT_AND_END);
     CHECK_INT(state.num, 10);

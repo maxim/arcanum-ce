@@ -1,6 +1,9 @@
 #include "game/dialog.h"
 
+#include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "game/ai.h"
 #include "game/anim.h"
@@ -3876,7 +3879,12 @@ void dialog_build_greeting(DialogState* a1, const char* str)
                 break;
             }
 
-            index = atoi(str);
+            // A bad greeting status wrote past both tables.
+            long status = strtol(str, NULL, 10);
+            if (status < 0 || status >= (long)SDL_arraysize(flags)) {
+                break;
+            }
+            index = (int)status;
 
             while (*str != '\0' && *str != ' ') {
                 str++;
