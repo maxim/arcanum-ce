@@ -971,6 +971,7 @@ bool __real_teleport_do(TeleportData* teleport_data);
 static bool armed_displacement;
 static int displacement_calls;
 static bool armed_create;
+bool test_reject_object_creation;
 static int64_t created_at;
 static int64_t created_obj;
 static bool armed_teleport;
@@ -992,6 +993,10 @@ bool __wrap_target_find_displacement_loc(int64_t obj, int distance, int64_t* loc
 
 bool __wrap_mp_object_create(int name, int64_t loc, int64_t* obj_ptr)
 {
+    if (test_reject_object_creation) {
+        *obj_ptr = OBJ_HANDLE_NULL;
+        return false;
+    }
     if (!armed_create) {
         return __real_mp_object_create(name, loc, obj_ptr);
     }

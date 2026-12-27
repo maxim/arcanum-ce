@@ -1,5 +1,7 @@
 #include "game/item.h"
 
+#include <limits.h>
+
 #include "game/anim.h"
 #include "game/background.h"
 #include "game/combat.h"
@@ -2810,54 +2812,72 @@ int64_t item_gold_obj(int64_t obj)
 // 0x464830
 bool item_gold_transfer(int64_t from_obj, int64_t to_obj, int qty, int64_t gold_obj)
 {
-    int from_qty;
-    int to_qty;
-    int64_t loc;
+    int from_qty = 0;
+    int64_t destination = OBJ_HANDLE_NULL;
 
-    if (qty != 0) {
-        if (tig_net_is_active()
-            && !tig_net_is_host()) {
-            return false;
-        }
-
-        if (from_obj != OBJ_HANDLE_NULL) {
-            if (gold_obj == OBJ_HANDLE_NULL) {
-                gold_obj = item_gold_obj(from_obj);
-            }
-
-            if (gold_obj != OBJ_HANDLE_NULL) {
-                from_qty = obj_field_int32_get(gold_obj, OBJ_F_GOLD_QUANTITY);
-                if (from_qty < qty) {
-                    return false;
-                }
-
-                if (to_obj != OBJ_HANDLE_NULL) {
-                    object_script_execute(to_obj, gold_obj, OBJ_HANDLE_NULL, SAP_INSERT_ITEM, 0);
-                }
-
-                if (from_qty == qty) {
-                    object_destroy(gold_obj);
-                } else {
-                    obj_field_int32_set(gold_obj, OBJ_F_GOLD_QUANTITY, from_qty - qty);
-                }
-            }
-        }
-
-        if (to_obj != OBJ_HANDLE_NULL) {
-            gold_obj = item_gold_obj(to_obj);
-            if (gold_obj != OBJ_HANDLE_NULL) {
-                to_qty = obj_field_int32_get(gold_obj, OBJ_F_GOLD_QUANTITY);
-                obj_field_int32_set(gold_obj, OBJ_F_GOLD_QUANTITY, to_qty + qty);
-            } else {
-                loc = obj_field_int64_get(to_obj, OBJ_F_LOCATION);
-                gold_obj = item_gold_create(qty, loc);
-                item_transfer(gold_obj, to_obj);
-            }
-        }
-
-        ui_refresh_counters();
+    if (qty == 0) {
+        return true;
+    }
+    if (qty < 0 || (tig_net_is_active() && !tig_net_is_host())) {
+        return false;
     }
 
+    // A null source creates coins. A missing purse must not.
+    if (from_obj != OBJ_HANDLE_NULL) {
+        if (gold_obj == OBJ_HANDLE_NULL) {
+            gold_obj = item_gold_obj(from_obj);
+        }
+        if (gold_obj == OBJ_HANDLE_NULL) {
+            return false;
+        }
+        from_qty = obj_field_int32_get(gold_obj, OBJ_F_GOLD_QUANTITY);
+        if (from_qty < qty) {
+            return false;
+        }
+    }
+
+    if (to_obj != OBJ_HANDLE_NULL) {
+        destination = item_gold_obj(to_obj);
+        // A payment to the same purse must not destroy it before the credit.
+        if (destination != OBJ_HANDLE_NULL && destination == gold_obj) {
+            return true;
+        }
+        if (destination != OBJ_HANDLE_NULL
+            && obj_field_int32_get(destination, OBJ_F_GOLD_QUANTITY) > INT_MAX - qty) {
+            return false;
+        }
+        if (from_obj != OBJ_HANDLE_NULL) {
+            object_script_execute(to_obj, gold_obj, OBJ_HANDLE_NULL, SAP_INSERT_ITEM, 0);
+        }
+
+        // Don't debit the payer if the recipient's first stack can't be made.
+        if (destination == OBJ_HANDLE_NULL) {
+            int64_t created = item_gold_create(qty, obj_field_int64_get(to_obj, OBJ_F_LOCATION));
+            if (created == OBJ_HANDLE_NULL) {
+                return false;
+            }
+            if (from_obj == OBJ_HANDLE_NULL) {
+                item_transfer(created, to_obj);
+            } else if (!item_transfer(created, to_obj)) {
+                object_destroy(created);
+                return false;
+            }
+        }
+    }
+
+    if (from_obj != OBJ_HANDLE_NULL) {
+        if (from_qty == qty) {
+            object_destroy(gold_obj);
+        } else {
+            obj_field_int32_set(gold_obj, OBJ_F_GOLD_QUANTITY, from_qty - qty);
+        }
+    }
+
+    if (destination != OBJ_HANDLE_NULL) {
+        int to_qty = obj_field_int32_get(destination, OBJ_F_GOLD_QUANTITY);
+        obj_field_int32_set(destination, OBJ_F_GOLD_QUANTITY, to_qty + qty);
+    }
+    ui_refresh_counters();
     return true;
 }
 
@@ -2866,10 +2886,12 @@ int64_t item_gold_create(int amount, int64_t loc)
 {
     int64_t gold_obj;
 
-    if (mp_object_create(BP_GOLD, loc, &gold_obj)) {
-        obj_field_int32_set(gold_obj, OBJ_F_GOLD_QUANTITY, amount);
+    // A failed spawn left the new stack handle uninitialized.
+    if (!mp_object_create(BP_GOLD, loc, &gold_obj)) {
+        return OBJ_HANDLE_NULL;
     }
 
+    obj_field_int32_set(gold_obj, OBJ_F_GOLD_QUANTITY, amount);
     return gold_obj;
 }
 

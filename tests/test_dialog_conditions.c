@@ -23,6 +23,7 @@
 
 #include "game/critter.h"
 #include "game/dialog.h"
+#include "game/item.h"
 #include "game/obj.h"
 #include "game/script.h"
 #include "game/stat.h"
@@ -202,6 +203,40 @@ static bool act(const char* line)
     return dialog_perform_actions(&direct, buf, 0);
 }
 
+static int64_t purse(int64_t owner, int amount)
+{
+    int64_t gold = obj_harness_create_proto(OBJ_TYPE_GOLD);
+    obj_field_int32_set(gold, OBJ_F_GOLD_QUANTITY, amount);
+    obj_field_handle_set(owner, OBJ_F_CRITTER_GOLD, gold);
+    return gold;
+}
+
+extern bool test_reject_object_creation;
+
+TEST(failed_transfers_neither_create_nor_consume_gold)
+{
+    CHECK(direct_setup());
+    int64_t wallet = purse(direct.pc_obj, 30);
+    CHECK(!item_gold_transfer(direct.npc_obj, direct.pc_obj, 10, OBJ_HANDLE_NULL));
+    CHECK_INT(item_gold_get(direct.pc_obj), 30);
+
+    test_reject_object_creation = true;
+    CHECK(!item_gold_transfer(direct.pc_obj, direct.npc_obj, 10, OBJ_HANDLE_NULL));
+    test_reject_object_creation = false;
+    CHECK_INT(item_gold_get(direct.pc_obj), 30);
+    CHECK_INT(item_gold_get(direct.npc_obj), 0);
+
+    // Reject a credit that cannot fit without taking the payer's gold.
+    int64_t full = purse(direct.npc_obj, INT32_MAX);
+    CHECK(!item_gold_transfer(direct.pc_obj, direct.npc_obj, 1, OBJ_HANDLE_NULL));
+    CHECK_INT(item_gold_get(direct.pc_obj), 30);
+    CHECK_INT(item_gold_get(direct.npc_obj), INT32_MAX);
+    obj_harness_destroy(full);
+
+    obj_harness_destroy(wallet);
+    direct_teardown();
+}
+
 TEST(fo_one_passes_for_a_follower_of_the_pc)
 {
     int64_t other;
@@ -277,6 +312,7 @@ TEST(a_lone_code_letter_ends_the_actions_before_the_attack)
 void test_dialog_conditions_suite(void)
 {
     RUN(at_most_n_gold_passes_for_a_party_short_of_money);
+    RUN(failed_transfers_neither_create_nor_consume_gold);
     RUN(le_reads_the_level_itself);
     RUN(a_range_reads_the_same_the_second_time);
     RUN(a_list_with_a_range_is_left_as_it_was);
