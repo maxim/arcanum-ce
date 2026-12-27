@@ -404,7 +404,15 @@ int item_weight(int64_t item_obj, int64_t owner_obj)
         // product, `(weight * qty) / 4` (0x4613ED `imul`, then the signed
         // shift by 2); CE divided the quantity first. Equal for stock ammo,
         // which weighs 1.
-        weight = weight * obj_field_int32_get(item_obj, quantity_fld) / 4;
+        // Large stacks overflowed before the division.
+        int64_t total = (int64_t)weight * obj_field_int32_get(item_obj, quantity_fld) / 4;
+        if (total > INT_MAX) {
+            return INT_MAX;
+        }
+        if (total < INT_MIN) {
+            return INT_MIN;
+        }
+        weight = (int)total;
     }
 
     return weight;

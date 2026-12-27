@@ -51,6 +51,7 @@
 //   which in CE only log. QA1 phase 3.
 
 #include <string.h>
+#include <limits.h>
 #include "game/object_node.h"
 #include "game/timeevent.h"
 #include "tig/file.h"
@@ -906,8 +907,21 @@ TEST(a_sleeping_wanderer_gets_up_near_the_day_standpoint)
     sleeper = OBJ_HANDLE_NULL;
 }
 
+TEST(a_large_ammo_stack_is_weighed_before_narrowing)
+{
+    int64_t ammo = obj_harness_create_proto(OBJ_TYPE_AMMO);
+    obj_field_int32_set(ammo, OBJ_F_AMMO_TYPE, 0);
+    obj_field_int32_set(ammo, OBJ_F_ITEM_WEIGHT, 3);
+    obj_field_int32_set(ammo, OBJ_F_AMMO_QUANTITY, 1000000000);
+    CHECK_INT(item_weight(ammo, OBJ_HANDLE_NULL), 750000000);
+    obj_field_int32_set(ammo, OBJ_F_ITEM_WEIGHT, 12);
+    CHECK_INT(item_weight(ammo, OBJ_HANDLE_NULL), INT_MAX);
+    obj_harness_destroy(ammo);
+}
+
 void test_compare_fixes_suite(void)
 {
+    RUN(a_large_ammo_stack_is_weighed_before_narrowing);
     RUN(a_sleeping_wanderer_gets_up_near_the_day_standpoint);
     RUN(poison_reschedules_without_blood_on_a_switched_off_victim);
     RUN(map_cache_tracks_patches_and_loose_objects);
