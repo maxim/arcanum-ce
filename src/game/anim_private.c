@@ -535,6 +535,24 @@ bool anim_allocate_this_run_index(AnimID* anim_id)
     return true;
 }
 
+// How many doors stand open until nobody's in the way.
+static int anim_doors_waiting_to_close(void)
+{
+    int waiting = 0;
+
+    for (int index = 0; index < anim_run_info_high_water; index++) {
+        AnimRunInfo* run_info = &(anim_run_info[index]);
+
+        if ((run_info->flags & 0x1) != 0
+            && run_info->current_goal == 0
+            && run_info->goals[0].type == AG_PEND_CLOSING_DOOR) {
+            waiting++;
+        }
+    }
+
+    return waiting;
+}
+
 // 0x44CF20
 bool mp_deallocate_run_index(AnimID* anim_id)
 {
@@ -574,7 +592,8 @@ bool mp_deallocate_run_index(AnimID* anim_id)
         anim_num_allocated_run_indices--;
         anim_validate_active_goals("Free Run Index");
 
-        if (animNumActiveGoals == 0) {
+        // Doors can wait for combat to end, so don't let them hold up a turn.
+        if (animNumActiveGoals == anim_doors_waiting_to_close()) {
             if (anim_all_goals_finished_callback != NULL) {
                 anim_all_goals_finished_callback();
             }
