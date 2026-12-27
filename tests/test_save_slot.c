@@ -659,6 +659,60 @@ TEST(recovery_itself_survives_every_io_failure_and_interruption)
     }
 }
 
+#ifdef __linux__
+// Which save is the newest goes by these times.
+static time_t time_of(const char* path)
+{
+    struct stat st;
+
+    CHECK_INT(stat(path, &st), 0);
+    return st.st_mtime;
+}
+
+static void set_time_of(const char* path, time_t seconds)
+{
+    CHECK_INT(utime(path, &(struct utimbuf) { seconds, seconds }), 0);
+}
+
+TEST(a_new_label_is_later_than_all_others)
+{
+    time_t ahead = time(NULL) + 3600;
+
+    // The clock was set back since this one was made.
+    begin(true);
+    write_text(REPO "/Save/SlotAutoAuto-Save.gsi", "from the future");
+    set_time_of(REPO "/Save/SlotAutoAuto-Save.gsi", ahead);
+    CHECK(save_transaction_commit(slot_name, "description"));
+    CHECK_INT(time_of(REPO "/Save/Slot0001description.gsi") - ahead, 2);
+    check_generation(true, true);
+    end();
+
+    // Within the same two seconds, which is all that FAT knows.
+    begin(true);
+    ahead = time(NULL);
+    write_text(REPO "/Save/SlotAutoAuto-Save.gsi", "just now");
+    set_time_of(REPO "/Save/SlotAutoAuto-Save.gsi", ahead);
+    CHECK(save_transaction_commit(slot_name, "description"));
+    CHECK(time_of(REPO "/Save/Slot0001description.gsi") >= ahead + 2);
+    end();
+}
+
+TEST(a_restored_label_keeps_its_time)
+{
+    begin(true);
+    set_time_of(REPO "/Save/Slot0001description.gsi", 1100000000);
+    fail_publish = fail_restore = true;
+    CHECK(!save_transaction_commit(slot_name, "description"));
+    reset_faults();
+    CHECK(access(TXN "/pending", F_OK) == 0);
+    CHECK(save_transaction_recover());
+    CHECK_INT(time_of(REPO "/Save/Slot0001description.gsi"), 1100000000);
+    check_generation(false, true);
+    end();
+}
+
+#endif
+
 TEST(legacy_backups_and_corrupt_records_are_preserved_not_guessed_at)
 {
     begin(true);
@@ -967,6 +1021,10 @@ void test_save_slot_suite(void)
     RUN(changing_a_slot_label_never_leaves_two_metadata_files);
     RUN(rollback_does_not_need_another_archive_worth_of_free_space);
     RUN(a_torn_marker_rename_with_both_names_still_recovers);
+#ifdef __linux__
+    RUN(a_new_label_is_later_than_all_others);
+    RUN(a_restored_label_keeps_its_time);
+#endif
     RUN(overwriting_an_imported_slot_retires_every_old_valid_label);
     RUN(clean_commit_preserves_slot_names_and_loadable_archives);
     RUN(exact_slot_resolution_uses_the_newest_label_within_the_requested_slot);

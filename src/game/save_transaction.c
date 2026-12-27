@@ -235,6 +235,43 @@ static bool remove_other_labels(const SaveTransaction* record, const char* keep)
     return ok;
 }
 
+// Last Save compares label times. Try to stay one FAT timestamp step ahead
+// even if the clock went back. A failed timestamp change doesn't fail the save.
+#define LABEL_STEP 2
+
+static bool set_time(const char* path, time_t seconds)
+{
+#ifdef __linux__
+    char native[TIG_MAX_PATH];
+    struct timespec times[2] = { { .tv_sec = seconds }, { .tv_sec = seconds } };
+    if (tig_file_extract(path, native) && utimensat(AT_FDCWD, native, times, 0) == 0) return true;
+#endif
+    tig_debug_printf("save transaction: cannot set the time of %s\n", path);
+    return false;
+}
+
+static void put_last(const char* staged_label)
+{
+    TigFileInfo staged;
+    TigFileList list;
+    time_t newest = 0;
+    tig_file_list_create(&list, "save\\slot*.gsi");
+    for (unsigned int i = 0; i < list.count; i++) {
+        if (list.entries[i].modify_time > newest) newest = list.entries[i].modify_time;
+    }
+    tig_file_list_destroy(&list);
+    if (newest != 0 && tig_file_exists(staged_label, &staged) && staged.modify_time < newest + LABEL_STEP) {
+        set_time(staged_label, newest + LABEL_STEP);
+    }
+}
+
+// Try to preserve the original timestamp when copying a label.
+static void keep_time(const char* src, const char* dst)
+{
+    TigFileInfo info;
+    if (tig_file_exists(src, &info)) set_time(dst, info.modify_time);
+}
+
 // tig_file_copy's contract does not check both buffered closes. Recovery must
 // never replace a live file with a copy whose final flush failed.
 static bool checked_copy(const char* src, const char* dst)
@@ -269,6 +306,7 @@ static bool checked_copy(const char* src, const char* dst)
     if (tig_file_fclose(output) != 0) {
         ok = false;
     }
+    if (ok) keep_time(src, dst);
     return ok;
 }
 
@@ -488,6 +526,7 @@ bool save_transaction_commit(const char* name, const char* description)
             }
         }
     }
+    put_last(SAVE_TRANSACTION_STAGE ".gsi");
     stream = tig_file_fopen(RECORD_TMP, "wb");
     if (stream == NULL) {
         return false;
