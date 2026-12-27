@@ -301,8 +301,67 @@ TEST(a_separated_follower_is_hidden_until_its_map_returns)
     obj_harness_destroy(pc_proto);
 }
 
+static int64_t trap;
+static int64_t tile;
+bool anim_check_next_step(AnimRunInfo* run, int64_t obj, int64_t loc);
+
+bool test_trap_tile(int64_t loc, ObjectList* list)
+{
+    if (!trap) return false;
+    object_list_followers(actor, list);
+    if (loc == tile) {
+        list->head = object_node_create();
+        list->head->obj = trap;
+        list->head->next = NULL;
+    }
+    return true;
+}
+
+TEST(the_party_stops_before_a_known_trap_even_on_a_fallback_path)
+{
+    int64_t x, y;
+    location_limits_get(&x, &y);
+    location_limits_set(100, 100);
+    actor = living(OBJ_TYPE_PC);
+    int64_t follower = living(OBJ_TYPE_NPC);
+    critter_leader_set(follower, actor);
+    trap = obj_harness_create_proto(OBJ_TYPE_TRAP);
+    int8_t steps[64];
+    int64_t start = location_make(50, 50);
+    CHECK(location_in_dir(start, 3, &tile));
+    PathCreateInfo path = { actor, start, tile, 64, steps, PATH_FLAG_0x0040 | PATH_FLAG_0x0020, 0 };
+    CHECK_INT(path_make(&path), 1); // the trap is still hidden
+    obj_field_int32_set(trap, OBJ_F_FLAGS, OF_TRAP_SPOTTED);
+    AnimRunInfo run = { 0 };
+    run.path.max = 2;
+    run.path.rotations[0] = 3;
+    feature_override(FEATURE_TRAP_SPOTTING, false);
+    for (int i = 0; i < 2; i++) {
+        path.obj = i ? follower : actor;
+        CHECK(anim_check_next_step(&run, path.obj, start));
+        path.flags = PATH_FLAG_0x0040 | PATH_FLAG_0x0020;
+        CHECK_INT(path_make(&path), 0);
+        path.flags = PATH_FLAG_0x0040;
+        CHECK_INT(path_make(&path), 0); // A* cannot buy its way through
+        int64_t beyond;
+        CHECK(location_in_dir(tile, 3, &beyond));
+        path.to = beyond;
+        CHECK(path_make(&path) > 0);
+        CHECK(steps[0] != 3);
+        path.to = tile;
+    }
+    feature_clear_overrides();
+    obj_harness_destroy(trap);
+    trap = 0;
+    obj_harness_destroy(follower);
+    obj_harness_destroy(actor);
+    actor = 0;
+    location_limits_set(x, y);
+}
+
 void test_imports_suite(void)
 {
+    RUN(the_party_stops_before_a_known_trap_even_on_a_fallback_path);
     RUN(a_separated_follower_is_hidden_until_its_map_returns);
     RUN(dismissing_a_stale_familiar_keeps_the_last_companion);
     RUN(an_empty_ammo_stack_is_not_an_ingredient);

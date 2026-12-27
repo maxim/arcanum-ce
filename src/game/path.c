@@ -263,7 +263,7 @@ int path_make_direct(PathCreateInfo* path_create_info)
     int rot;
     int64_t adjacent_loc;
     bool is_window;
-    int64_t trap_obj;
+    bool party = trap_party_mover(path_create_info->obj);
 
     if (location_dist(path_create_info->from, path_create_info->to) > 32) {
         return 0;
@@ -285,6 +285,13 @@ int path_make_direct(PathCreateInfo* path_create_info)
         path_create_info->rotations[idx] = (int8_t)rot;
         location_in_dir(loc, rot, &adjacent_loc);
 
+        // Even the fallback through
+        // blockers must stop. An adjacent interaction omits its last step.
+        if ((path_create_info->flags & PATH_FLAG_0x0040) != 0 && party
+            && (adjacent_loc != path_create_info->to || !(path_create_info->flags & PATH_FLAG_0x0001))
+            && trap_known_at(path_create_info->obj, adjacent_loc)) {
+            break;
+        }
         if ((path_create_info->flags & PATH_FLAG_0x0040) == 0) {
             if (adjacent_loc != path_create_info->to
                 || (path_create_info->flags & PATH_FLAG_0x0001) == 0) {
@@ -301,9 +308,7 @@ int path_make_direct(PathCreateInfo* path_create_info)
                     break;
                 }
 
-                trap_obj = get_trap_at_location(adjacent_loc);
-                if (trap_obj != OBJ_HANDLE_NULL
-                    && trap_is_spotted(path_create_info->obj, trap_obj)) {
+                if (trap_known_at(path_create_info->obj, adjacent_loc)) {
                     break;
                 }
 
@@ -336,6 +341,7 @@ int path_make_direct(PathCreateInfo* path_create_info)
 // 0x41F9F0
 int path_make_astar(PathCreateInfo* path_create_info)
 {
+    bool party = trap_party_mover(path_create_info->obj);
     tig_timestamp_t timestamp;
     bool v1 = false;
     unsigned int flags;
@@ -516,12 +522,12 @@ int path_make_astar(PathCreateInfo* path_create_info)
             // Base movement cost.
             int cost = 10;
 
-            // Evade spotted traps.
-            int64_t trap_obj = get_trap_at_location(adjacent_loc);
-            if (trap_obj != OBJ_HANDLE_NULL) {
-                if (trap_is_spotted(path_create_info->obj, trap_obj)) {
-                    cost += 80;
+            if (trap_known_at(path_create_info->obj, adjacent_loc)) {
+                if (party && (adjacent_loc != path_create_info->to || !(path_create_info->flags & PATH_FLAG_0x0001))) {
+                    path_cost_tbl[neighbor_index] = -32768;
+                    continue;
                 }
+                cost += 80;
             }
 
             if (is_window) {

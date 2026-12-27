@@ -23,6 +23,8 @@ bool trap_timeevent_process(TimeEvent* timeevent);
 int trap_type(int64_t obj);
 bool trap_attempt_spot(int64_t pc_obj, int64_t trap_obj);
 bool trap_is_spotted(int64_t pc_obj, int64_t trap_obj);
+bool trap_party_mover(int64_t obj);
+bool trap_known_at(int64_t obj, int64_t loc);
 void trap_mark_known(int64_t pc_obj, int64_t trap_obj, int reason);
 bool trap_use_on_obj(int64_t pc_obj, int64_t item_obj, int64_t target_obj);
 bool trap_use_at_loc(int64_t pc_obj, int64_t item_obj, int64_t target_loc);

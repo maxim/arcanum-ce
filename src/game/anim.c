@@ -5529,6 +5529,7 @@ bool anim_path_create(int64_t obj, int64_t from, int64_t to, AnimPath* path, uns
         }
 
         if (!tile_is_blocking(adjacent_loc, false)
+            && !(trap_party_mover(obj) && trap_known_at(obj, adjacent_loc))
             && !object_traversal_is_blocked(obj, from, rot, path_translate_flags(flags), NULL)) {
             from = adjacent_loc;
         } else {
@@ -5943,6 +5944,12 @@ bool anim_check_next_step(AnimRunInfo* run_info, int64_t obj, int64_t loc)
 
     if (!location_in_dir(loc, rot, &adjacent_loc)) {
         return false;
+    }
+
+    // The party may have spotted it
+    // since this route was computed.
+    if (trap_party_mover(obj) && trap_known_at(obj, adjacent_loc)) {
+        return true;
     }
 
     if (run_info->path.curr > run_info->path.max - 2) {
@@ -11131,7 +11138,8 @@ bool AGbeginAnimMove(AnimRunInfo* run_info)
     object_set_current_aid(obj, art_id);
 
     loc = obj_field_int64_get(obj, OBJ_F_LOCATION);
-    if (!location_in_dir(loc, run_info->path.rotations[0], &next_loc)) {
+    if (!location_in_dir(loc, run_info->path.rotations[0], &next_loc)
+        || (trap_party_mover(obj) && trap_known_at(obj, next_loc))) {
         return false;
     }
 

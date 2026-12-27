@@ -630,6 +630,7 @@ set(ANIM_TEST_STATICS
     # test_compare_fixes: the null returns (porting bugs #388, #389).
     anim_cannot_open_portal
     anim_can_jump_window
+    anim_check_next_step
 )
 set(ANIM_TEST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/anim_globalized.o")
 set(_anim_globalize_args "")

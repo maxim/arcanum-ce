@@ -382,6 +382,29 @@ int trap_spot_difficulty(int64_t trap_obj)
         : 0;
 }
 
+// Party routes avoid spotted traps. Other critters still weigh the risk.
+bool trap_party_mover(int64_t obj)
+{
+    return obj != OBJ_HANDLE_NULL
+        && (obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_PC
+            || critter_pc_leader_get(obj) != OBJ_HANDLE_NULL);
+}
+
+bool trap_known_at(int64_t obj, int64_t loc)
+{
+    ObjectList traps;
+    object_list_location(loc, OBJ_TM_TRAP, &traps);
+    bool found = false;
+    for (ObjectNode* node = traps.head; node != NULL; node = node->next) {
+        if (trap_is_spotted(obj, node->obj)) {
+            found = true;
+            break;
+        }
+    }
+    object_list_destroy(&traps);
+    return found;
+}
+
 static bool trap_in_party(int64_t obj)
 {
     int64_t pc_obj = player_get_local_pc_obj();
