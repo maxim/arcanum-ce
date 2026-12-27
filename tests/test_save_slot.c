@@ -257,6 +257,66 @@ static void check_generation(bool is_new, bool old_exists)
     check_text(path, is_new ? "new metadata" : "old metadata");
 }
 
+#include "game/sector.h"
+
+static bool sector_fixture;
+static int loads;
+extern unsigned int sector_cache_capacity;
+extern unsigned int sector_cache_size;
+extern bool (*sector_save_func)(Sector*);
+extern bool (*sector_load_func)(int64_t, Sector*);
+
+bool __real_map_is_valid(void);
+bool __wrap_map_is_valid(void)
+{
+    return sector_fixture || __real_map_is_valid();
+}
+static bool fake_sector_load(int64_t id, Sector* sector)
+{
+    loads++;
+    return true;
+}
+static bool reject_sector_write(Sector* sector)
+{
+    return false;
+}
+
+TEST(sector_failures_retain_the_dirty_copy_for_retry)
+{
+    begin(false);
+    GameInitInfo init = { 0 };
+    Sector* sector;
+    CHECK(sector_init(&init));
+    sector_fixture = true;
+    sector_map_name_set("source", "source");
+    sector_block_set(1, true);
+    fail_open = "map.sbf";
+    CHECK(!sector_flush(1));
+    fail_open = NULL;
+    fail_close = "map.sbf";
+    CHECK(!sector_flush(1));
+    fail_close = NULL;
+    CHECK(sector_flush(1));
+    CHECK(tig_file_exists("source\\map.sbf", NULL));
+    sector_block_init();
+
+    sector_load_func = fake_sector_load;
+    sector_save_func = reject_sector_write;
+    loads = 0;
+    unsigned int capacity = sector_cache_capacity;
+    sector_cache_capacity = 1;
+    CHECK(sector_lock(1, &sector));
+    CHECK(sector_unlock(1));
+    if (sector_lock(2, &sector)) sector_unlock(2);
+    CHECK_INT(loads, 1);
+    CHECK(!sector_flush(0));
+    CHECK_INT(sector_cache_size, 1);
+    sector_cache_capacity = capacity;
+    sector_fixture = false;
+    sector_exit();
+    end();
+}
+
 TEST(clean_commit_preserves_slot_names_and_loadable_archives)
 {
     const char* names[] = { "Slot0001", "SlotAuto", "Slot0000" };
@@ -554,6 +614,7 @@ void test_save_slot_suite(void)
     printf("save slot: not run on Windows - the kill cases need fork and SIGKILL\n");
 #endif
     RUN(recovery_itself_survives_every_io_failure_and_interruption);
+    RUN(sector_failures_retain_the_dirty_copy_for_retry);
     RUN(legacy_backups_and_corrupt_records_are_preserved_not_guessed_at);
     RUN(a_blocked_recovery_is_still_reportable_after_the_list_is_refused);
 }

@@ -1205,7 +1205,7 @@ add_dependencies(arcanum-tests arcanum-tc-test-obj)
 # without the case itself overrunning. `area.c`'s flags likewise, for
 # test_area.c.
 # The map-cache fixture supplies a module and patch without booting the game.
-foreach(_oor reputation:reputations rumor:rumor_qstate area:area_flags timeevent:timeevent_time
+foreach(_oor reputation:reputations rumor:rumor_qstate area:area_flags sector:sector_cache_size:sector_cache_capacity:sector_save_func:sector_load_func timeevent:timeevent_time
         gamelib:gamelib_mod_guid:gamelib_mod_guid_valid:gamelib_mod_dir_path:gamelib_mod_patch_paths)
     string(REPLACE ":" ";" _oor "${_oor}")
     list(POP_FRONT _oor _oor_src)
@@ -1306,6 +1306,7 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=tile_art_id_at"
     # test_compare_fixes: no slot dump from the null asserts (#388, #389).
     "-Wl,--wrap=anim_stats"
+    "-Wl,--wrap=map_is_valid"
     "-Wl,--wrap=object_script_execute"
     "-Wl,--wrap=item_remove"
     "-Wl,--wrap=item_transfer"

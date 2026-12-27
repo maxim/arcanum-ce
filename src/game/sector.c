@@ -971,7 +971,12 @@ bool sector_lock(int64_t id, Sector** sector_ptr)
             tig_debug_printf("Sector cache full, removing oldest (%llu)...\n",
                 (unsigned long long)sector_cache_entries[sector_cache_indexes[oldest]].sector.id);
 
-            sector_save_func(&(sector_cache_entries[sector_cache_indexes[oldest]].sector));
+            // Never evict the only
+            // dirty copy when its write fails. Let the next save retry.
+            if (!sector_save_func(&(sector_cache_entries[sector_cache_indexes[oldest]].sector))) {
+                in_sector_lock = false;
+                return false;
+            }
             sector_cache_evict(&(sector_cache_entries[sector_cache_indexes[oldest]].sector));
             sector_cache_entries[sector_cache_indexes[oldest]].used = false;
 
@@ -1076,6 +1081,7 @@ bool sector_flush(unsigned int flags)
         if (cache_entry->refcount == 0) {
             if (!sector_save_func(&(cache_entry->sector))) {
                 ok = false;
+                continue;
             }
             if ((flags & 0x1) == 0) {
                 sector_cache_evict(&(cache_entry->sector));
@@ -1093,8 +1099,9 @@ bool sector_flush(unsigned int flags)
         }
     }
 
-    sector_block_save_internal();
-    return ok;
+    // A partial sector snapshot
+    // must not be archived as a successful save.
+    return sector_block_save_internal() && ok;
 }
 
 // 0x4D0DE0
@@ -2418,7 +2425,7 @@ bool sector_block_save_internal(void)
                 return false;
             }
 
-            tig_file_fclose(stream);
+            if (tig_file_fclose(stream) != 0) return false;
         } else {
             snprintf(path, sizeof(path), "%s\\null.sbf", sector_save_path);
 
@@ -2427,8 +2434,8 @@ bool sector_block_save_internal(void)
                 return false;
             }
 
-            tig_file_fputc(1, stream);
-            tig_file_fclose(stream);
+            bool written = tig_file_fputc(1, stream) != EOF;
+            if (tig_file_fclose(stream) != 0 || !written) return false;
         }
 
         sector_blocked_sectors_changed = false;
