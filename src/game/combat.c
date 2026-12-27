@@ -1667,8 +1667,20 @@ bool combat_can_exit_combat_mode(int64_t obj)
         return true;
     }
 
-    if (anim_is_current_goal_type(obj, AG_ATTEMPT_ATTACK, NULL)) {
-        return false;
+    // A companion may kill our pending
+    // target before our own blow lands. Keep blocking live attacks.
+    AnimID attack;
+    AnimRunInfo* run;
+    if (anim_is_current_goal_type(obj, AG_ATTEMPT_ATTACK, &attack)) {
+        if (!anim_id_to_run_info(&attack, &run)) {
+            return false;
+        }
+        int64_t target = run->goals[0].params[AGDATA_TARGET_OBJ].obj;
+        if (target == OBJ_HANDLE_NULL || !obj_handle_is_valid(target)
+            || !obj_type_is_critter(obj_field_int32_get(target, OBJ_F_TYPE))
+            || !critter_is_dead(target)) {
+            return false;
+        }
     }
 
     object_list_all_followers(obj, &pcs);
@@ -1676,6 +1688,14 @@ bool combat_can_exit_combat_mode(int64_t obj)
 
     npc_node = npcs.head;
     while (npc_node != NULL && ret) {
+        // A stale focus on our own party is not an enemy.
+        for (pc_node = pcs.head; pc_node != NULL; pc_node = pc_node->next) {
+            if (pc_node->obj == npc_node->obj) break;
+        }
+        if (pc_node != NULL) {
+            npc_node = npc_node->next;
+            continue;
+        }
         combat_focus_obj = obj_field_handle_get(npc_node->obj, OBJ_F_NPC_COMBAT_FOCUS);
         if (combat_focus_obj == obj) {
             if (critter_is_active(npc_node->obj) && ai_is_fighting(npc_node->obj)) {

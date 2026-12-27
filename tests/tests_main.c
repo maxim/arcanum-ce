@@ -110,6 +110,7 @@ void test_out_of_range_lines_suite(void);
 void test_rules_fixes_suite(void);
 #if ARCANUM_TESTS_GNU_LINK
 void test_compare_fixes_suite(void);
+void test_imports_suite(void);
 #endif
 void test_compat_suite(void);
 void test_magitech_suite(void);
@@ -241,6 +242,7 @@ int main(void)
     test_rules_fixes_suite();
 #if ARCANUM_TESTS_GNU_LINK
     test_compare_fixes_suite();
+    test_imports_suite();
 #endif
     test_compat_suite();
     test_magitech_suite();

@@ -141,6 +141,7 @@ target_sources(arcanum-tests PRIVATE
     "test_group_turn.c"
     "test_turn_reached.c"
     "test_compare_fixes.c"
+    "test_imports.c"
     "test_dialog_conditions.c"
     "test_dialog_options.c"
     "test_out_of_range_lines.c"
@@ -1304,6 +1305,8 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=tile_art_id_at"
     # test_compare_fixes: no slot dump from the null asserts (#388, #389).
     "-Wl,--wrap=anim_stats"
+    "-Wl,--wrap=object_list_vicinity"
+    "-Wl,--wrap=ai_is_fighting"
     "-Wl,--wrap=item_gold_transfer"
     "-Wl,--wrap=object_destroy"
     "-Wl,--wrap=map_get_area"
