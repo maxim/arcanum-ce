@@ -4381,13 +4381,21 @@ bool inven_ui_process_transfer_packet(Packet81* pkt)
         } else if (item_type == OBJ_TYPE_AMMO) {
             ammo_type = obj_field_int32_get(v2, OBJ_F_AMMO_TYPE);
             if (!tig_net_is_active() || tig_net_is_host()) {
+                // A failed drop must leave the original stack intact.
+                int64_t loc = obj_field_int64_get(v1, OBJ_F_LOCATION);
+                int64_t ammo_obj = (flags & 0x06) != 0 ? item_ammo_create(qty, ammo_type, loc) : OBJ_HANDLE_NULL;
+
+                if ((flags & 0x06) != 0 && ammo_obj == OBJ_HANDLE_NULL) {
+                    return true;
+                }
                 if (!item_ammo_transfer(v1, v3, qty, ammo_type, v2)) {
+                    if (ammo_obj != OBJ_HANDLE_NULL) {
+                        object_destroy(ammo_obj);
+                    }
                     return true;
                 }
 
                 if ((flags & 0x06) != 0) {
-                    int64_t loc = obj_field_int64_get(v1, OBJ_F_LOCATION);
-                    int64_t ammo_obj = item_ammo_create(qty, ammo_type, loc);
                     if (v6 != OBJ_HANDLE_NULL) {
                         int sound_id = sfx_item_sound(ammo_obj, v1, OBJ_HANDLE_NULL, ITEM_SOUND_PICKUP);
                         mp_gsound_play_sfx_for_obj(v6, sound_id);

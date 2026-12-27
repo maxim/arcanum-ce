@@ -140,6 +140,7 @@ target_sources(arcanum-tests PRIVATE
     "test_save_bounds.c"
     "test_ai_memo.c"
     "test_combat_order.c"
+    "test_chest.c"
     "test_group_turn.c"
     "test_turn_reached.c"
     "test_compare_fixes.c"

@@ -1002,7 +1002,14 @@ bool __wrap_mp_object_create(int name, int64_t loc, int64_t* obj_ptr)
     }
     created_at = loc;
     *obj_ptr = created_obj;
-    return true;
+    return created_obj != OBJ_HANDLE_NULL;
+}
+
+// Use the existing create stub to simulate a stack that could not spawn.
+void test_fail_stack_creation(bool fail)
+{
+    armed_create = fail;
+    created_obj = OBJ_HANDLE_NULL;
 }
 
 void __wrap_obj_find_move(int64_t obj)

@@ -44,6 +44,7 @@ void test_backstab_rules_suite(void);
 void test_followers_suite(void);
 #if ARCANUM_TESTS_GNU_LINK
 void test_interrupted_cast_suite(void);
+void test_chest_suite(void);
 void test_body_spell_turn_end_suite(void);
 void test_aptitude_balance_suite(void);
 #endif
@@ -175,6 +176,7 @@ int main(void)
     test_followers_suite();
 #if ARCANUM_TESTS_GNU_LINK
     test_interrupted_cast_suite();
+    test_chest_suite();
     test_body_spell_turn_end_suite();
     test_aptitude_balance_suite();
 #endif

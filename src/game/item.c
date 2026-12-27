@@ -2820,7 +2820,8 @@ int64_t item_gold_obj(int64_t obj)
         return obj_field_handle_get(obj, OBJ_F_CRITTER_GOLD);
     }
     if (type == OBJ_TYPE_CONTAINER) {
-        return item_find_by_proto(obj, 9056, 0);
+        // The chest lookup needs a prototype handle, not a description.
+        return item_find_by_proto(obj, proto_get_by_description(BP_GOLD), 0);
     }
 
     return OBJ_HANDLE_NULL;
@@ -3820,7 +3821,7 @@ int64_t item_ammo_obj(int64_t obj, int ammo_type)
     case OBJ_TYPE_NPC:
         return obj_field_handle_get(obj, item_ammo_type_to_field_tbl[ammo_type]);
     case OBJ_TYPE_CONTAINER:
-        return item_find_by_proto(obj, item_ammo_type_to_proto_tbl[ammo_type], 0);
+        return item_find_by_proto(obj, proto_get_by_description(item_ammo_type_to_proto_tbl[ammo_type]), 0);
     default:
         return OBJ_HANDLE_NULL;
     }
@@ -3829,57 +3830,53 @@ int64_t item_ammo_obj(int64_t obj, int ammo_type)
 // 0x4658E0
 bool item_ammo_transfer(int64_t from_obj, int64_t to_obj, int qty, int ammo_type, int64_t ammo_obj)
 {
-    int remaining_qty;
-    int64_t to_ammo_obj;
-
-    if (qty == 0) {
-        return true;
-    }
-
-    if (tig_net_is_active()
-        && !tig_net_is_host()) {
+    // Check both stacks first so a missing source can't create ammunition.
+    int from_qty = 0;
+    int64_t destination = OBJ_HANDLE_NULL;
+    if (qty == 0) return true;
+    if (qty < 0 || ammo_type < 0 || ammo_type >= TIG_ART_AMMO_TYPE_COUNT
+        || (tig_net_is_active() && !tig_net_is_host())) {
         return false;
     }
-
     if (from_obj != OBJ_HANDLE_NULL) {
-        if (ammo_obj == OBJ_HANDLE_NULL) {
-            ammo_obj = item_ammo_obj(from_obj, ammo_type);
+        if (ammo_obj == OBJ_HANDLE_NULL) ammo_obj = item_ammo_obj(from_obj, ammo_type);
+        if (ammo_obj == OBJ_HANDLE_NULL) return false;
+        from_qty = obj_field_int32_get(ammo_obj, OBJ_F_AMMO_QUANTITY);
+        if (from_qty < qty) return false;
+    }
+    if (to_obj != OBJ_HANDLE_NULL) {
+        destination = item_ammo_obj(to_obj, ammo_type);
+        if (destination != OBJ_HANDLE_NULL && destination == ammo_obj) return true;
+        if (destination != OBJ_HANDLE_NULL
+            && obj_field_int32_get(destination, OBJ_F_AMMO_QUANTITY) > INT32_MAX - qty) {
+            return false;
         }
-
-        if (ammo_obj != OBJ_HANDLE_NULL) {
-            remaining_qty = obj_field_int32_get(ammo_obj, OBJ_F_AMMO_QUANTITY);
-            if (remaining_qty < qty) {
+        if (from_obj != OBJ_HANDLE_NULL) {
+            object_script_execute(to_obj, ammo_obj, OBJ_HANDLE_NULL, SAP_INSERT_ITEM, 0);
+        }
+        if (destination == OBJ_HANDLE_NULL) {
+            int64_t created = item_ammo_create(qty, ammo_type, obj_field_int64_get(to_obj, OBJ_F_LOCATION));
+            if (created == OBJ_HANDLE_NULL) return false;
+            if (!item_transfer(created, to_obj)) {
+                object_destroy(created);
                 return false;
-            }
-
-            if (to_obj != OBJ_HANDLE_NULL) {
-                object_script_execute(to_obj, ammo_obj, OBJ_HANDLE_NULL, SAP_INSERT_ITEM, 0);
-            }
-
-            if (remaining_qty == qty) {
-                object_destroy(ammo_obj);
-            } else {
-                obj_field_int32_set(ammo_obj, OBJ_F_AMMO_QUANTITY, remaining_qty - qty);
             }
         }
     }
-
-    if (to_obj != OBJ_HANDLE_NULL) {
-        to_ammo_obj = item_ammo_obj(to_obj, ammo_type);
-        if (to_ammo_obj != OBJ_HANDLE_NULL) {
-            remaining_qty = obj_field_int32_get(to_ammo_obj, OBJ_F_AMMO_QUANTITY);
-            obj_field_int32_set(to_ammo_obj, OBJ_F_AMMO_QUANTITY, remaining_qty + qty);
+    if (from_obj != OBJ_HANDLE_NULL) {
+        if (from_qty == qty) {
+            object_destroy(ammo_obj);
         } else {
-            to_ammo_obj = item_ammo_create(qty,
-                ammo_type,
-                obj_field_int64_get(to_obj, OBJ_F_LOCATION));
-            item_transfer(to_ammo_obj, to_obj);
+            obj_field_int32_set(ammo_obj, OBJ_F_AMMO_QUANTITY, from_qty - qty);
         }
+    }
+    if (destination != OBJ_HANDLE_NULL) {
+        int to_qty = obj_field_int32_get(destination, OBJ_F_AMMO_QUANTITY);
+        obj_field_int32_set(destination, OBJ_F_AMMO_QUANTITY, to_qty + qty);
     }
 
     item_notify_inventory_changed(from_obj);
     item_notify_inventory_changed(to_obj);
-
     return true;
 }
 
@@ -3888,9 +3885,10 @@ int64_t item_ammo_create(int quantity, int ammo_type, int64_t loc)
 {
     int64_t ammo_obj;
 
-    if (mp_object_create(item_ammo_type_to_proto_tbl[ammo_type], loc, &ammo_obj)) {
-        obj_field_int32_set(ammo_obj, OBJ_F_AMMO_QUANTITY, quantity);
+    if (!mp_object_create(item_ammo_type_to_proto_tbl[ammo_type], loc, &ammo_obj)) {
+        return OBJ_HANDLE_NULL;
     }
+    obj_field_int32_set(ammo_obj, OBJ_F_AMMO_QUANTITY, quantity);
 
     return ammo_obj;
 }
