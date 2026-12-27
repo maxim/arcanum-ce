@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __linux__
+#include <unistd.h>
+#endif
+
 #include "game/obj_private.h"
 
 static SettingsEntry* settings_find(Settings* settings, const char* key);
@@ -93,6 +97,37 @@ void settings_load(Settings* settings)
     fclose(stream);
 }
 
+static bool settings_write(const Settings* settings, const char* path)
+{
+    const SettingsEntry* curr;
+    FILE* stream = fopen(path, "wt");
+    bool ok = true;
+
+    if (stream == NULL) {
+        return false;
+    }
+
+    for (curr = settings->entries; curr != NULL; curr = curr->next) {
+        if (fprintf(stream, "%s=%s\n", curr->key, curr->value) < 0) {
+            ok = false;
+        }
+    }
+
+    if (fflush(stream) != 0) {
+        ok = false;
+    }
+#ifdef __linux__
+    if (fsync(fileno(stream)) != 0) {
+        ok = false;
+    }
+#endif
+    if (fclose(stream) != 0) {
+        ok = false;
+    }
+
+    return ok;
+}
+
 /**
  * Saves settings to the associated file.
  *
@@ -100,8 +135,7 @@ void settings_load(Settings* settings)
  */
 void settings_save(Settings* settings)
 {
-    FILE* stream;
-    SettingsEntry* curr;
+    char path[TIG_MAX_PATH];
 
     // Ensure there is something worth saving.
     if (settings->entries == NULL) {
@@ -113,19 +147,16 @@ void settings_save(Settings* settings)
         return;
     }
 
-    stream = fopen(settings->path, "wt");
-    if (stream == NULL) {
-        // Something's wrong, this should not normally happen.
+    // Keep the last good settings until the new file closes successfully.
+    // Leave the dirty flag set on failure so a later save can retry.
+    if (snprintf(path, sizeof(path), "%s.tmp", settings->path) >= (int)sizeof(path)) {
         return;
     }
-
-    curr = settings->entries;
-    while (curr != NULL) {
-        fprintf(stream, "%s=%s\n", curr->key, curr->value);
-        curr = curr->next;
+    if (!settings_write(settings, path) || !SDL_RenamePath(path, settings->path)) {
+        tig_debug_printf("settings: couldn't write %s\n", settings->path);
+        remove(path);
+        return;
     }
-
-    fclose(stream);
 
     // FIX: Settings synchronized to disk, unset `SETTINGS_CHANGED`.
     settings->flags &= ~SETTINGS_CHANGED;

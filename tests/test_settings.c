@@ -13,6 +13,13 @@
 #include "game/obj_id.h"
 #include "game/settings.h"
 
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include "test_harness.h"
 
 static int settings_callback_count;
@@ -121,8 +128,55 @@ TEST(objectid_view_round_trips)
     settings_exit(&settings);
 }
 
+#ifdef __linux__
+#define FILE_NAME "./arcanum_test_settings.cfg"
+
+static void check_file(const char* text)
+{
+    char buffer[100] = { 0 };
+    FILE* stream = fopen(FILE_NAME, "rt");
+
+    CHECK(stream != NULL);
+    if (stream != NULL) {
+        fread(buffer, 1, sizeof(buffer) - 1, stream);
+        fclose(stream);
+    }
+    CHECK_STR(buffer, text);
+}
+
+TEST(a_failed_write_leaves_the_old_file_and_is_tried_again)
+{
+    Settings settings = { 0 };
+
+    remove(FILE_NAME);
+    settings_init(&settings, FILE_NAME);
+    settings_set_value(&settings, "brightness", 5);
+    settings_save(&settings);
+    check_file("brightness=5\n");
+    CHECK((settings.flags & SETTINGS_CHANGED) == 0);
+    CHECK(access(FILE_NAME ".tmp", F_OK) != 0);
+
+    // As on a full card: it opens, but nothing fits.
+    settings_set_value(&settings, "brightness", 9);
+    CHECK_INT(symlink("/dev/full", FILE_NAME ".tmp"), 0);
+    settings_save(&settings);
+    check_file("brightness=5\n");
+    CHECK((settings.flags & SETTINGS_CHANGED) != 0);
+
+    settings_save(&settings);
+    check_file("brightness=9\n");
+    CHECK((settings.flags & SETTINGS_CHANGED) == 0);
+
+    settings_exit(&settings);
+    remove(FILE_NAME);
+}
+#endif
+
 void test_settings_suite(void)
 {
+#ifdef __linux__
+    RUN(a_failed_write_leaves_the_old_file_and_is_tried_again);
+#endif
     RUN(registered_defaults_are_visible);
     RUN(keys_are_case_insensitive);
     RUN(integer_view_round_trips_positive_and_negative_values);
