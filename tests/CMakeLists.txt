@@ -1305,6 +1305,13 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=tile_art_id_at"
     # test_compare_fixes: no slot dump from the null asserts (#388, #389).
     "-Wl,--wrap=anim_stats"
+    "-Wl,--wrap=object_script_execute"
+    "-Wl,--wrap=item_remove"
+    "-Wl,--wrap=item_transfer"
+    "-Wl,--wrap=object_drop"
+    "-Wl,--wrap=object_set_current_aid"
+    "-Wl,--wrap=object_set_offset"
+    "-Wl,--wrap=item_find_free_inv_loc_for_insertion"
     "-Wl,--wrap=object_list_vicinity"
     "-Wl,--wrap=ai_is_fighting"
     "-Wl,--wrap=item_gold_transfer"

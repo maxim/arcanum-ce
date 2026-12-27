@@ -111,7 +111,7 @@ void combat_observer_snapshot_obj(int64_t obj);
 bool combat_projectile_arrive(int64_t attacker_obj, int64_t target_obj, int64_t target_loc, int64_t projectile_obj, int range, int64_t cur_loc, int64_t a7);
 int combat_attack(CombatContext* combat);
 void combat_attack_weapon_wear(int64_t attacker_obj, int64_t target_obj, int hit_loc);
-void combat_throw(int64_t attacker_obj, int64_t weapon_obj, int64_t target_obj, int64_t target_loc, int hit_loc);
+bool combat_throw(int64_t attacker_obj, int64_t weapon_obj, int64_t target_obj, int64_t target_loc, int hit_loc);
 bool combat_critter_is_combat_mode_active(int64_t obj);
 bool combat_can_exit_combat_mode(int64_t obj);
 void combat_critter_deactivate_combat_mode(int64_t obj);

@@ -21,6 +21,7 @@
 #include "game/mt_item.h"
 #include "game/multiplayer.h"
 #include "game/object.h"
+#include "game/obj_pool.h"
 #include "game/path.h"
 #include "game/player.h"
 #include "game/portal.h"
@@ -8432,23 +8433,32 @@ bool anim_throw_item(AnimRunInfo* run_info)
         return false;
     }
 
-    if (target_obj != OBJ_HANDLE_NULL) {
-        if (target_obj == -1) {
-            target_obj = OBJ_HANDLE_NULL;
-        }
-    } else {
-        if (target_loc == 0) {
-            return false;
-        }
-    }
-
-    if ((obj_field_int32_get(item_obj, OBJ_F_FLAGS) & (OF_DESTROYED | OF_OFF)) != 0) {
+    // A stale target must not turn into a throw at the ground.
+    if ((target_obj == OBJ_HANDLE_NULL && target_loc == 0)
+        || !obj_handle_is_valid(target_obj)
+        || (target_obj != OBJ_HANDLE_NULL
+            && (obj_field_int32_get(target_obj, OBJ_F_FLAGS) & (OF_DESTROYED | OF_OFF)) != 0)) {
         return false;
     }
 
-    combat_throw(source_obj, item_obj, target_obj, target_loc, hit_loc);
+    if (item_obj == OBJ_HANDLE_NULL || !obj_handle_is_valid(item_obj)
+        || (obj_field_int32_get(item_obj, OBJ_F_FLAGS) & (OF_DESTROYED | OF_OFF)) != 0) {
+        return false;
+    }
+
+    // The throw may no longer be allowed by the release frame.
+    if (combat_throw_refused(source_obj)
+        || !combat_throw(source_obj, item_obj, target_obj, target_loc, hit_loc)) {
+        return false;
+    }
 
     run_info->cur_stack_data->params[AGDATA_SCRATCH_OBJ].obj = OBJ_HANDLE_NULL;
+
+    // Charge at release. Movement or another click can cut the animation short.
+    int cost = combat_throw_cost_for(player_is_local_pc_obj(run_info->anim_obj));
+    if (cost != 0) {
+        combat_consume_action_points(source_obj, cost);
+    }
 
     return true;
 }
@@ -8752,14 +8762,34 @@ bool anim_cleanup_stunned(AnimRunInfo* run_info)
     return true;
 }
 
+// Only recover a detached item. Throws
+// from a menu may never have left their slot, and scripts can move them.
+static void anim_return_throw(int64_t obj, int64_t item)
+{
+    int64_t owner;
+    if (obj == OBJ_HANDLE_NULL || item == OBJ_HANDLE_NULL
+        || (tig_net_is_active() && !tig_net_is_host())
+        || !obj_handle_is_valid(item)
+        || (obj_field_int32_get(item, OBJ_F_FLAGS) & OF_DESTROYED) != 0
+        || !item_parent(item, &owner) || owner != obj
+        || item_inventory_location_get(item) != -1) {
+        return;
+    }
+
+    int slot = item_find_free_inv_loc_for_insertion(item, obj);
+    if (slot != -1) {
+        item_insert(item, obj, slot);
+    } else {
+        item_drop_at_loc(item, obj_field_int64_get(obj, OBJ_F_LOCATION));
+    }
+}
+
 // 0x42B440
 bool anim_cleanup_throw_item(AnimRunInfo* run_info)
 {
     int64_t obj;
     int obj_type;
     tig_art_id_t art_id;
-    int64_t item_obj;
-    int inventory_location;
 
     if (map_is_clearing_objects()) {
         return true;
@@ -8795,20 +8825,7 @@ bool anim_cleanup_throw_item(AnimRunInfo* run_info)
 
         anim_set_obj_offset(obj, 0, 0);
 
-        if (obj_type == OBJ_TYPE_PC) {
-            item_obj = run_info->cur_stack_data->params[AGDATA_SCRATCH_OBJ].obj;
-            if (item_obj != OBJ_HANDLE_NULL) {
-                if (!tig_net_is_active()
-                    || tig_net_is_host()) {
-                    inventory_location = item_find_free_inv_loc_for_insertion(item_obj, obj);
-                    if (inventory_location != -1) {
-                        item_insert(item_obj, obj, inventory_location);
-                    } else {
-                        item_drop_at_loc(item_obj, obj_field_int64_get(obj, OBJ_F_LOCATION));
-                    }
-                }
-            }
-        }
+        anim_return_throw(obj, run_info->cur_stack_data->params[AGDATA_SCRATCH_OBJ].obj);
     }
 
     if (tig_net_is_active()
@@ -14066,13 +14083,11 @@ bool anim_spend_action_points(AnimRunInfo* run_info)
         return false;
     }
 
-    // CE (real-time session C): a throw pays through `combat_throw_cost_for`,
-    // which the real-time budget reads too. The same numbers as below, and the
-    // same test of who is exempt - the run's own object, as the original asks.
+    // A throw has paid already, in `anim_throw_item`. One that was called
+    // off costs nothing.
     if (run_info->cur_stack_data != NULL
         && run_info->cur_stack_data->type == AG_THROW_ITEM) {
-        int cost = combat_throw_cost_for(player_is_local_pc_obj(run_info->anim_obj));
-        return cost == 0 || combat_consume_action_points(obj, cost);
+        return true;
     }
 
     // UAP (0x4332C0, 0x4332C2): the local PC stops being exempt, and the cost
@@ -15065,7 +15080,8 @@ bool anim_goal_throw_item_aimed(int64_t obj, int64_t item_obj, int64_t target_lo
 // target slot and hands it to `combat_throw`.
 bool anim_goal_throw_item_at_obj(int64_t obj, int64_t item_obj, int64_t target_obj, int hit_loc)
 {
-    if (target_obj == OBJ_HANDLE_NULL) {
+    if (target_obj == OBJ_HANDLE_NULL || !obj_handle_is_valid(target_obj)) {
+        anim_return_throw(obj, item_obj);
         return false;
     }
 
@@ -15079,15 +15095,10 @@ static bool anim_goal_throw_item_build(int64_t obj, int64_t item_obj, int64_t ta
 
     ASSERT(item_obj != OBJ_HANDLE_NULL); // itemObj != OBJ_HANDLE_NULL
 
-    if (!anim_can_start_goal(obj, 0)) {
-        return false;
-    }
-
-    if (item_obj == OBJ_HANDLE_NULL) {
-        return false;
-    }
-
-    if (!anim_goal_data_init_no_interrupt(&goal_data, obj, AG_THROW_ITEM)) {
+    if (!anim_can_start_goal(obj, 0) || item_obj == OBJ_HANDLE_NULL
+        || combat_throw_refused(obj)
+        || !anim_goal_data_init_no_interrupt(&goal_data, obj, AG_THROW_ITEM)) {
+        anim_return_throw(obj, item_obj);
         return false;
     }
 
@@ -15106,15 +15117,10 @@ static bool anim_goal_throw_item_build(int64_t obj, int64_t item_obj, int64_t ta
         goal_data.params[AGDATA_SCRATCH_VAL3].data = hit_loc;
     }
 
-    if (anim_is_current_goal(obj, &goal_data)) {
-        return false;
-    }
-
-    if (!anim_interrupt_all_goals_of_obj(obj, 3, false, false)) {
-        return false;
-    }
-
-    if (!anim_goal_add(&goal_data, &anim_scratch_goal_id)) {
+    if (anim_is_current_goal(obj, &goal_data)
+        || !anim_interrupt_all_goals_of_obj(obj, 3, false, false)
+        || !anim_goal_add(&goal_data, &anim_scratch_goal_id)) {
+        anim_return_throw(obj, item_obj);
         return false;
     }
 

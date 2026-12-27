@@ -101,7 +101,128 @@ TEST(a_dead_target_and_our_own_follower_do_not_lock_combat)
     actor = 0;
 }
 
+void __real_object_set_current_aid(int64_t obj, tig_art_id_t aid);
+void __wrap_object_set_current_aid(int64_t obj, tig_art_id_t aid)
+{
+    if (!actor || actor != obj) __real_object_set_current_aid(obj, aid);
+}
+
+void __real_object_set_offset(int64_t obj, int x, int y);
+void __wrap_object_set_offset(int64_t obj, int x, int y)
+{
+    if (!actor || actor != obj) __real_object_set_offset(obj, x, y);
+}
+
+int __real_item_find_free_inv_loc_for_insertion(int64_t item, int64_t owner);
+int __wrap_item_find_free_inv_loc_for_insertion(int64_t item, int64_t owner)
+{
+    return actor && actor == owner ? 0 : __real_item_find_free_inv_loc_for_insertion(item, owner);
+}
+
+static int64_t vetoed;
+static int removals;
+static int scripts;
+
+bool __real_object_script_execute(int64_t source, int64_t obj, int64_t target, int event, int arg);
+bool __wrap_object_script_execute(int64_t source, int64_t obj, int64_t target, int event, int arg)
+{
+    if (vetoed && obj == vetoed && event == SAP_THROW) {
+        scripts++;
+        return false;
+    }
+    return __real_object_script_execute(source, obj, target, event, arg);
+}
+
+void __real_item_remove(int64_t item);
+void __wrap_item_remove(int64_t item)
+{
+    if (vetoed && item == vetoed) removals++;
+    else __real_item_remove(item);
+}
+
+void __real_object_drop(int64_t item, int64_t loc);
+void __wrap_object_drop(int64_t item, int64_t loc)
+{
+    if (!vetoed || item != vetoed) __real_object_drop(item, loc);
+}
+
+bool __real_item_transfer(int64_t item, int64_t owner);
+bool __wrap_item_transfer(int64_t item, int64_t owner)
+{
+    return (vetoed && item == vetoed) || __real_item_transfer(item, owner);
+}
+
+TEST(a_cancelled_throw_returns_one_item_without_spending_ap)
+{
+    feature_override(FEATURE_UAP_FIXES, true);
+    feature_override(FEATURE_EXERTION, true);
+    AnimGoalNode* goal = anim_goal_nodes[AG_THROW_ITEM];
+    for (int i = 0; i < 2; i++) {
+        actor = living(i ? OBJ_TYPE_NPC : OBJ_TYPE_PC);
+        int64_t item = obj_harness_create_proto(OBJ_TYPE_WEAPON);
+        obj_field_int32_set(item, OBJ_F_FLAGS, OF_INVENTORY);
+        obj_field_handle_set(item, OBJ_F_ITEM_PARENT, actor);
+        obj_field_int32_set(item, OBJ_F_ITEM_INV_LOCATION, -1);
+        AnimRunInfo run = { 0 };
+        run.anim_obj = actor;
+        run.params[0].obj = actor;
+        run.cur_stack_data = run.goals;
+        run.goals[0].type = AG_THROW_ITEM;
+        run.goals[0].params[AGDATA_SCRATCH_OBJ].obj = item;
+        ObjectNode node = { 0 };
+        node.obj = actor;
+        combat_whos_turn_node = &node;
+        combat_turn_based_active = true;
+        combat_action_points = 10;
+        goal->subnodes[8].func(&run);
+        CHECK_INT(combat_action_points, 10);
+        // `anim_throw_item` was paid as it let go, so the end is free.
+        run.goals[0].params[AGDATA_SCRATCH_OBJ].obj = OBJ_HANDLE_NULL;
+        goal->subnodes[8].func(&run);
+        CHECK_INT(combat_action_points, 10);
+        run.goals[0].params[AGDATA_SCRATCH_OBJ].obj = item;
+        run.params[1].obj = item;
+        run.goals[0].params[AGDATA_TARGET_TILE].loc = 1;
+        vetoed = item;
+        scripts = removals = 0;
+        combat_action_points = 0;
+        CHECK(!goal->subnodes[6].func(&run));
+        CHECK(run.goals[0].params[AGDATA_SCRATCH_OBJ].obj == item);
+        CHECK_INT(scripts, 0);
+        combat_action_points = 10;
+        run.goals[0].params[AGDATA_SCRATCH_OBJ].obj = item;
+        run.goals[0].params[AGDATA_TARGET_OBJ].obj = -1;
+        CHECK(!goal->subnodes[6].func(&run));
+        CHECK_INT(scripts, 0);
+        run.goals[0].params[AGDATA_TARGET_OBJ].obj = OBJ_HANDLE_NULL;
+        CHECK(!goal->subnodes[6].func(&run));
+        CHECK(run.goals[0].params[AGDATA_SCRATCH_OBJ].obj == item);
+        CHECK_INT(removals, 0);
+        CHECK_INT(scripts, 1);
+        CHECK_INT(combat_action_points, 10);
+        vetoed = 0;
+        run.goals[0].params[AGDATA_SCRATCH_OBJ].obj = item;
+        combat_turn_based_active = false;
+        combat_whos_turn_node = NULL;
+        combat_action_points = 0;
+        obj_field_int32_set(actor, OBJ_F_CRITTER_FLAGS, OCF_STUNNED);
+        CHECK(!anim_goal_throw_item_at_obj(actor, item, OBJ_HANDLE_NULL, 0));
+        CHECK_INT(obj_field_int32_get(actor, OBJ_F_CRITTER_INVENTORY_NUM), 1);
+        CHECK(!anim_goal_throw_item(actor, item, 1));
+        CHECK_INT(obj_field_int32_get(actor, OBJ_F_CRITTER_INVENTORY_NUM), 1);
+        goal->subnodes[14].func(&run);
+        CHECK_INT(obj_field_int32_get(actor, OBJ_F_CRITTER_INVENTORY_NUM), 1);
+        goal->subnodes[14].func(&run);
+        CHECK_INT(obj_field_int32_get(actor, OBJ_F_CRITTER_INVENTORY_NUM), 1);
+        obj_harness_destroy(item);
+        obj_harness_destroy(actor);
+        actor = 0;
+    }
+    feature_clear_overrides();
+}
+
 void test_imports_suite(void)
 {
+    RUN(a_cancelled_throw_returns_one_item_without_spending_ap);
     RUN(a_dead_target_and_our_own_follower_do_not_lock_combat);
 }

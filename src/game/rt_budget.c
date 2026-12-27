@@ -243,7 +243,7 @@ static int rt_budget_action_points(int64_t obj, RtBudgetCategory category, int s
     int skill, int64_t spell_source_obj)
 {
     // The costs turn-based charges: `combat_attack_cost` in AGbeginAnimAttack,
-    // `combat_throw_cost` in the throw goal's last node (session C, zsogg's
+    // `combat_throw_cost` where the throw goal lets go (session C, zsogg's
     // option 1: whatever turn-based charges, so a change there moves both),
     // `combat_skill_cost` in `anim_run_skill_invocation`, and `combat_cast_cost`
     // in `anim_pay_spell_cost`.

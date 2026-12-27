@@ -1608,14 +1608,22 @@ void combat_attack_weapon_wear(int64_t attacker_obj, int64_t target_obj, int hit
 }
 
 // 0x4B3C00
-void combat_throw(int64_t attacker_obj, int64_t weapon_obj, int64_t target_obj, int64_t target_loc, int hit_loc)
+bool combat_throw(int64_t attacker_obj, int64_t weapon_obj, int64_t target_obj, int64_t target_loc, int hit_loc)
 {
     int64_t attacker_loc;
     CombatContext combat;
 
     attacker_loc = obj_field_int64_get(attacker_obj, OBJ_F_LOCATION);
-    if (obj_field_int32_get(attacker_obj, OBJ_F_TYPE) != OBJ_TYPE_PC) {
+    // Check ownership even if the throw already took the weapon out of its slot.
+    int64_t owner;
+    if (!item_parent(weapon_obj, &owner) || owner != attacker_obj) {
+        return false;
+    }
+    if (item_inventory_location_get(weapon_obj) != -1) {
         item_remove(weapon_obj);
+        if (item_inventory_location_get(weapon_obj) != -1) {
+            return false;
+        }
     }
 
     if (object_script_execute(attacker_obj, weapon_obj, target_obj, SAP_THROW, 0)) {
@@ -1633,10 +1641,11 @@ void combat_throw(int64_t attacker_obj, int64_t weapon_obj, int64_t target_obj, 
         object_flags_set(weapon_obj, OF_OFF);
         object_drop(weapon_obj, attacker_loc);
         combat_attack(&combat);
-    } else {
-        object_drop(weapon_obj, attacker_loc);
-        item_transfer(weapon_obj, attacker_obj);
+        return true;
     }
+
+    // A script veto leaves the item for normal throw cleanup, with no AP due.
+    return false;
 }
 
 // 0x4B3D50
