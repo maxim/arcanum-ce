@@ -3663,7 +3663,9 @@ void object_list_rect(LocRect* loc_rect, unsigned int flags, ObjectList* objects
             for (row = 0; row < v2->num_cols; row++) {
                 indexes[row] = v2->tile_ids[row];
                 widths[row] = 64 - v2->num_hor_tiles[row];
-                locks[row] = sector_lock(v2->sector_ids[row], &(sectors[row]));
+                // A large search can span more sectors than the list can unlock.
+                locks[row] = objects->num_sectors < (int)SDL_arraysize(objects->sectors)
+                    && sector_lock(v2->sector_ids[row], &(sectors[row]));
 
                 if (locks[row]) {
                     objects->sectors[objects->num_sectors++] = v2->sector_ids[row];
