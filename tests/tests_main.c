@@ -120,6 +120,7 @@ void test_determinism_suite(void);
 #if ARCANUM_TESTS_GNU_LINK
 void test_script_suite(void);
 void test_save_slot_suite(void);
+void test_pending_suite(void);
 void test_save_bounds_suite(void);
 #endif
 void test_mod_format_bounds_suite(void);
@@ -255,6 +256,7 @@ int main(void)
 #if ARCANUM_TESTS_GNU_LINK
     test_script_suite();
     test_save_slot_suite();
+    test_pending_suite();
     test_save_bounds_suite();
 #endif
     test_mod_format_bounds_suite();

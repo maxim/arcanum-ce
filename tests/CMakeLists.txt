@@ -136,6 +136,7 @@ target_compile_definitions(arcanum-tests PRIVATE ARCANUM_TESTS_GNU_LINK=1)
 target_sources(arcanum-tests PRIVATE
     "test_combat_observer.c"
     "test_save_slot.c"
+    "test_pending.c"
     "test_save_bounds.c"
     "test_ai_memo.c"
     "test_combat_order.c"
@@ -1080,6 +1081,10 @@ set(INVEN_UI_TEST_DATA
 )
 set(INVEN_UI_TEST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/inven_ui_globalized.o")
 set(_inven_ui_globalize_args "")
+list(APPEND INVEN_UI_TEST_DATA inven_ui_pending_item_obj inven_ui_pending_source_obj
+    inven_ui_pending_target_obj inven_ui_pending_inventory_location inven_ui_pending_cost
+    inven_ui_pending_flags)
+list(REMOVE_DUPLICATES INVEN_UI_TEST_DATA)
 foreach(sym ${INVEN_UI_TEST_STATICS} ${INVEN_UI_TEST_DATA})
     list(APPEND _inven_ui_globalize_args "--globalize-symbol=${sym}")
 endforeach()

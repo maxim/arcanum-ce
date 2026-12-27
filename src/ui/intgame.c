@@ -5736,7 +5736,10 @@ bool intgame_mode_set(IntgameMode mode)
         case INTGAME_MODE_QUANTITY:
             iso_interface_window_set(ROTWIN_TYPE_MSG);
             obj = inven_ui_pending_item_obj_get();
-            item_flags_unset(obj, OIF_NO_DISPLAY);
+            // It may be gone by now.
+            if (obj_handle_is_valid(obj)) {
+                item_flags_unset(obj, OIF_NO_DISPLAY);
+            }
 
             inven_ui_update(OBJ_HANDLE_NULL);
             break;

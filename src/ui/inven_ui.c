@@ -87,6 +87,7 @@ static void inven_ui_barter_cost_update(int64_t a1, int64_t a2);
 static void inven_ui_identify_cost_update(int64_t obj);
 static void inven_ui_repair_cost_update(int64_t obj);
 static void inven_ui_transfer_item(int64_t a1, int64_t a2, int a3, int a4);
+static bool inven_ui_pending_has(int quantity);
 static void inven_ui_transfer_all_items(int64_t from_obj, int64_t to_obj);
 static bool inven_ui_gamble_check(int64_t obj, bool a2);
 static void inven_ui_gamble_item(int64_t obj);
@@ -4143,10 +4144,46 @@ void inven_ui_transfer_item(int64_t item_obj, int64_t target_obj, int new_invent
     }
 }
 
+static bool inven_ui_is_there(int64_t obj)
+{
+    return obj_handle_is_valid(obj) && (obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_DESTROYED) == 0;
+}
+
+// How many of it are still where they were, or 0. Whoever gets them, if anybody
+// does, must be there too.
+static int inven_ui_pending_quantity(void)
+{
+    int64_t owner_obj;
+    int quantity_fld;
+
+    if (!inven_ui_is_there(inven_ui_pending_item_obj)
+        || (inven_ui_pending_target_obj != OBJ_HANDLE_NULL && !inven_ui_is_there(inven_ui_pending_target_obj))
+        || !item_parent(inven_ui_pending_item_obj, &owner_obj)
+        || owner_obj != inven_ui_pending_source_obj) {
+        return 0;
+    }
+
+    return item_stack_fields_get(inven_ui_pending_item_obj, &quantity_fld) != -1
+        ? obj_field_int32_get(inven_ui_pending_item_obj, quantity_fld)
+        : 1;
+}
+
+// Only coins and bullets are asked about, and only a question takes time.
+static bool inven_ui_pending_has(int quantity)
+{
+    return obj_handle_is_valid(inven_ui_pending_item_obj)
+        && (item_stack_fields_get(inven_ui_pending_item_obj, NULL) == -1 || inven_ui_pending_quantity() >= quantity);
+}
+
 // 0x578B80
 void inven_ui_send_transfer_packet(int a1)
 {
     Packet81* pkt;
+
+    // A shop can restock while the player chooses a quantity.
+    if (a1 > 0 && !inven_ui_pending_has(a1)) {
+        return;
+    }
 
     pkt = (Packet81*)MALLOC(sizeof(*pkt));
     pkt->type = 81;
