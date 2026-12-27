@@ -16,6 +16,7 @@
 #include "game/obj.h"
 #include "game/object.h"
 #include "game/reputation.h"
+#include "game/stat.h"
 
 #include "obj_harness.h"
 #include "test_harness.h"
@@ -97,8 +98,29 @@ TEST(a_busted_trap_reads_as_busted)
     obj_harness_destroy(trap);
 }
 
+TEST(somebody_with_a_full_load_can_take_off_what_they_wear)
+{
+    int most;
+
+    int64_t hero_obj = obj_harness_create_proto(OBJ_TYPE_PC);
+    int64_t thing_obj = obj_harness_create_proto(OBJ_TYPE_GENERIC);
+    most = stat_level_get(hero_obj, STAT_CARRY_WEIGHT);
+    obj_field_int32_set(thing_obj, OBJ_F_ITEM_WEIGHT, most - item_total_weight(hero_obj) - 1);
+    obj_arrayfield_obj_set(hero_obj, OBJ_F_CRITTER_INVENTORY_LIST_IDX, 0, thing_obj);
+    obj_field_int32_set(hero_obj, OBJ_F_CRITTER_INVENTORY_NUM, 1);
+    obj_field_handle_set(thing_obj, OBJ_F_ITEM_PARENT, hero_obj);
+    obj_field_int32_set(thing_obj, OBJ_F_ITEM_INV_LOCATION, ITEM_INV_LOC_ARMOR);
+
+    // As something new it would be too heavy, but it's on the body already.
+    CHECK_INT(item_check_insert(thing_obj, hero_obj, NULL), ITEM_CANNOT_TOO_HEAVY);
+    CHECK_INT(item_check_unequip(thing_obj, hero_obj, NULL), ITEM_CANNOT_OK);
+    obj_harness_destroy(thing_obj);
+    obj_harness_destroy(hero_obj);
+}
+
 void test_rules_fixes_suite(void)
 {
+    RUN(somebody_with_a_full_load_can_take_off_what_they_wear);
     RUN(a_signed_reputation_effect_applies_to_any_origin);
     RUN(a_stack_weighs_a_quarter_of_the_product);
     RUN(a_busted_trap_reads_as_busted);

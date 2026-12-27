@@ -133,6 +133,7 @@ int64_t item_wield_get(int64_t obj, int inventory_location);
 bool item_wield_set(int64_t item_obj, int inventory_location);
 bool item_unequip_location(int64_t obj, int inventory_location);
 bool item_unequip(int64_t item_obj);
+int item_check_unequip(int64_t item_obj, int64_t owner_obj, int* inventory_location_ptr);
 int item_check_wield(int64_t a1, int a2, int64_t a3);
 tig_art_id_t item_wield_art_id(int64_t obj);
 void item_wield_best(int64_t critter_obj, int inventory_location, int64_t target_obj);

@@ -3023,6 +3023,29 @@ bool item_unequip_location(int64_t obj, int inventory_location)
     }
 }
 
+// Whether something worn can go into the pack. The original asked
+// `item_check_insert`, which counts its weight a second time, so somebody with a
+// heavy load couldn't take off their armor.
+int item_check_unequip(int64_t item_obj, int64_t owner_obj, int* inventory_location_ptr)
+{
+    int reason = item_check_insert(item_obj, owner_obj, inventory_location_ptr);
+    int inventory_location;
+
+    if (reason != ITEM_CANNOT_TOO_HEAVY) {
+        return reason;
+    }
+
+    inventory_location = item_find_free_inv_loc_for_insertion(item_obj, owner_obj);
+    if (inventory_location == -1) {
+        return ITEM_CANNOT_NO_ROOM;
+    }
+
+    if (inventory_location_ptr != NULL) {
+        *inventory_location_ptr = inventory_location;
+    }
+    return ITEM_CANNOT_OK;
+}
+
 // 0x464C80
 bool item_unequip(int64_t item_obj)
 {
@@ -3037,7 +3060,7 @@ bool item_unequip(int64_t item_obj)
         }
 
         item_parent(item_obj, &owner_obj);
-        if (item_check_insert(item_obj, owner_obj, &v1) != ITEM_CANNOT_OK) {
+        if (item_check_unequip(item_obj, owner_obj, &v1) != ITEM_CANNOT_OK) {
             return false;
         }
 
