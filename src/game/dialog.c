@@ -1526,7 +1526,8 @@ bool dialog_check_conditions(DialogState* a1, char* a2)
     int value;
     ObjectList followers;
     ObjectNode* node;
-    int gold;
+    // Several purses can exceed one signed balance.
+    int64_t gold;
     int training;
     int level;
     int v39;
@@ -1677,7 +1678,7 @@ bool dialog_check_conditions(DialogState* a1, char* a2)
             // value, so the test always failed and every "can't afford it" option
             // (1,097 shipped uses in 69 dialogs) stayed hidden.
             if (value < 0) {
-                if (gold > -value) {
+                if (gold > -(int64_t)value) {
                     return false;
                 }
             } else {
@@ -2038,6 +2039,71 @@ bool dialog_check_conditions(DialogState* a1, char* a2)
     return true;
 }
 
+typedef struct DialogPayment {
+    int64_t payer;
+    int amount;
+} DialogPayment;
+
+static bool dialog_transfer_payments(int64_t vendor, DialogPayment* shares, int count)
+{
+    for (int i = 0; i < count; i++) {
+        if (item_gold_transfer(shares[i].payer, vendor, shares[i].amount, OBJ_HANDLE_NULL)) {
+            continue;
+        }
+
+        // Try to refund earlier payments in reverse order.
+        for (int j = i - 1; j >= 0; j--) {
+            if (!item_gold_transfer(vendor, shares[j].payer, shares[j].amount, OBJ_HANDLE_NULL)) {
+                tig_debug_printf("Dialog: failed to refund %d gold\n", shares[j].amount);
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+// Asking for more than a purse holds can leave the vendor short.
+// Plan the whole payment first, starting with the leader.
+static bool dialog_pay(int64_t pc, int64_t vendor, int64_t price)
+{
+    if (price > INT_MAX || (vendor != OBJ_HANDLE_NULL && item_gold_get(vendor) > INT_MAX - price)) {
+        return false;
+    }
+    if (item_gold_get(pc) >= price) {
+        return item_gold_transfer(pc, vendor, (int)price, OBJ_HANDLE_NULL);
+    }
+
+    ObjectList followers;
+    object_list_followers(pc, &followers);
+    ObjectNode leader = { pc, followers.head };
+    int capacity = 0;
+    for (ObjectNode* node = &leader; node != NULL; node = node->next) {
+        capacity++;
+    }
+
+    DialogPayment* shares = CALLOC(capacity, sizeof(*shares));
+    if (shares == NULL) {
+        object_list_destroy(&followers);
+        return false;
+    }
+
+    int count = 0;
+    int due = (int)price;
+    for (ObjectNode* node = &leader; node != NULL && due > 0; node = node->next) {
+        int held = item_gold_get(node->obj);
+        if (held > 0) {
+            int amount = held < due ? held : due;
+            shares[count++] = (DialogPayment){ node->obj, amount };
+            due -= amount;
+        }
+    }
+    object_list_destroy(&followers);
+
+    bool paid = due == 0 && dialog_transfer_payments(vendor, shares, count);
+    FREE(shares);
+    return paid;
+}
+
 // 0x415BA0
 bool dialog_perform_actions(DialogState* a1, char* a2, int a3)
 {
@@ -2086,39 +2152,11 @@ bool dialog_perform_actions(DialogState* a1, char* a2, int a3)
 
         switch (act) {
         case DIALOG_ACTION_GOLD:
+            // A failed payment doesn't stop the rest of the dialogue.
             if (value > 0) {
                 item_gold_transfer(OBJ_HANDLE_NULL, a1->pc_obj, value, OBJ_HANDLE_NULL);
             } else if (value < 0) {
-                int total_gold;
-
-                value = -value;
-
-                total_gold = item_gold_get(a1->pc_obj);
-                item_gold_transfer(a1->pc_obj, a1->npc_obj, value, OBJ_HANDLE_NULL);
-
-                value -= total_gold;
-                if (value > 0) {
-                    object_list_followers(a1->pc_obj, &followers);
-                    node = followers.head;
-                    while (node != NULL) {
-                        if (value <= 0) {
-                            break;
-                        }
-
-                        total_gold = item_gold_get(node->obj);
-                        item_gold_transfer(node->obj, a1->npc_obj, value, OBJ_HANDLE_NULL);
-
-                        // FIX (porting bug #75): what this follower held comes
-                        // off the remainder before the next is asked, as the
-                        // original's loop does (`iVar7 -= iVar6` in its
-                        // increment); CE asked every follower for the full
-                        // remainder.
-                        value -= total_gold;
-
-                        node = node->next;
-                    }
-                    object_list_destroy(&followers);
-                }
+                dialog_pay(a1->pc_obj, a1->npc_obj, -(int64_t)value);
             }
             break;
         case DIALOG_ACTION_RE: {

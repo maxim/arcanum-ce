@@ -203,6 +203,32 @@ static bool act(const char* line)
     return dialog_perform_actions(&direct, buf, 0);
 }
 
+static int64_t rejected_payer;
+static bool testing_purses;
+static int emptied_purses;
+
+bool __real_item_gold_transfer(int64_t from, int64_t to, int qty, int64_t gold);
+bool __wrap_item_gold_transfer(int64_t from, int64_t to, int qty, int64_t gold)
+{
+    if (rejected_payer != OBJ_HANDLE_NULL && from == rejected_payer) {
+        return false;
+    }
+    return __real_item_gold_transfer(from, to, qty, gold);
+}
+
+void __real_object_destroy(int64_t obj);
+void __wrap_object_destroy(int64_t obj)
+{
+    // Keep empty purses on the harness objects instead of destroying a world
+    // item. The balance check, debit and credit all run in item_gold_transfer.
+    if (testing_purses && obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_GOLD) {
+        emptied_purses++;
+        obj_field_int32_set(obj, OBJ_F_GOLD_QUANTITY, 0);
+        return;
+    }
+    __real_object_destroy(obj);
+}
+
 static int64_t purse(int64_t owner, int amount)
 {
     int64_t gold = obj_harness_create_proto(OBJ_TYPE_GOLD);
@@ -234,6 +260,64 @@ TEST(failed_transfers_neither_create_nor_consume_gold)
     obj_harness_destroy(full);
 
     obj_harness_destroy(wallet);
+    direct_teardown();
+}
+
+TEST(dialogue_only_charges_the_party_for_a_complete_payment)
+{
+    CHECK(direct_setup());
+    int64_t first = obj_harness_create_proto(OBJ_TYPE_NPC);
+    int64_t last = obj_harness_create_proto(OBJ_TYPE_NPC);
+    obj_arrayfield_obj_set(direct.pc_obj, OBJ_F_CRITTER_FOLLOWER_IDX, 0, first);
+    obj_arrayfield_obj_set(direct.pc_obj, OBJ_F_CRITTER_FOLLOWER_IDX, 1, last);
+    int64_t hero_gold = purse(direct.pc_obj, 30);
+    int64_t first_gold = purse(first, 30);
+    int64_t last_gold = purse(last, 40);
+    int64_t vendor_gold = purse(direct.npc_obj, 0);
+    testing_purses = true;
+
+    // The recipient can also be a party member. Never destroy its stack
+    // and then try to credit that same handle.
+    CHECK(item_gold_transfer(first, first, 30, OBJ_HANDLE_NULL));
+    CHECK_INT(emptied_purses, 0);
+    CHECK(!cond("$$ 101"));
+    CHECK(act("$$ -101")); // The conversation goes on, but nobody pays.
+    CHECK_INT(item_gold_get(direct.npc_obj), 0);
+    CHECK(cond("$$ 100"));
+    rejected_payer = last;
+    CHECK(act("$$ -100"));
+    rejected_payer = OBJ_HANDLE_NULL;
+    CHECK_INT(item_gold_get(direct.pc_obj), 30);
+    CHECK_INT(item_gold_get(first), 30);
+    CHECK_INT(item_gold_get(last), 40);
+    CHECK_INT(item_gold_get(direct.npc_obj), 0);
+
+    CHECK(act("$$ -100"));
+    CHECK_INT(item_gold_get(direct.pc_obj), 0);
+    CHECK_INT(item_gold_get(first), 0);
+    CHECK_INT(item_gold_get(last), 0);
+    CHECK_INT(item_gold_get(direct.npc_obj), 100);
+
+    // All three purses are empty. Refill just the last and take only what's owed.
+    obj_field_int32_set(last_gold, OBJ_F_GOLD_QUANTITY, 75);
+    CHECK(act("$$ -50"));
+    CHECK_INT(item_gold_get(last), 25);
+    CHECK_INT(item_gold_get(direct.npc_obj), 150);
+
+    obj_field_int32_set(hero_gold, OBJ_F_GOLD_QUANTITY, 1500000000);
+    obj_field_int32_set(first_gold, OBJ_F_GOLD_QUANTITY, 1000000000);
+    CHECK(cond("$$ 2000000000"));
+    CHECK(!cond("$$ -2000000000"));
+    CHECK(act("$$ -2147483648"));
+    CHECK_INT(item_gold_get(direct.npc_obj), 150);
+
+    testing_purses = false;
+    obj_harness_destroy(vendor_gold);
+    obj_harness_destroy(last_gold);
+    obj_harness_destroy(first_gold);
+    obj_harness_destroy(hero_gold);
+    obj_harness_destroy(last);
+    obj_harness_destroy(first);
     direct_teardown();
 }
 
@@ -312,6 +396,7 @@ TEST(a_lone_code_letter_ends_the_actions_before_the_attack)
 void test_dialog_conditions_suite(void)
 {
     RUN(at_most_n_gold_passes_for_a_party_short_of_money);
+    RUN(dialogue_only_charges_the_party_for_a_complete_payment);
     RUN(failed_transfers_neither_create_nor_consume_gold);
     RUN(le_reads_the_level_itself);
     RUN(a_range_reads_the_same_the_second_time);
