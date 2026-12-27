@@ -938,6 +938,12 @@ bool anim_recover_handles(AnimRunInfo* run_info, AnimGoalSubNode* goal_subnode)
                     return false;
                 }
 
+                // A destroyed actor kept its sector pinned.
+                if (obj != OBJ_HANDLE_NULL && (obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_DESTROYED) != 0) {
+                    run_info->cur_stack_data->params[idx].obj = OBJ_HANDLE_NULL;
+                    return false;
+                }
+
                 run_info->cur_stack_data->params[idx].obj = obj;
             }
         }

@@ -51,6 +51,7 @@
 //   which in CE only log. QA1 phase 3.
 
 #include <string.h>
+#include "game/obj_pool.h"
 
 #include "game/anim_private.h"
 #include "game/animfx.h"
@@ -683,8 +684,32 @@ TEST(a_null_door_or_jumper_answers_no)
     obj_harness_destroy(critter);
 }
 
+TEST(recovered_destroyed_objects_do_not_keep_animations_alive)
+{
+    AnimRunInfo run = { 0 };
+    AnimGoalData goal = { 0 };
+    int64_t obj = obj_harness_create_proto(OBJ_TYPE_NPC);
+    ObjectID id;
+    objid_create_guid(&id);
+    obj_pool_perm_oid_set(id, obj);
+
+    run.cur_stack_data = &goal;
+    goal.field_B0[AGDATA_SELF_OBJ].objid = id;
+    for (int i = 0; i < 20; i++) {
+        // The old handle is invalid; the same permanent ID resolves again.
+        goal.params[AGDATA_SELF_OBJ].obj = -1;
+        obj_field_int32_set(obj, OBJ_F_FLAGS, i % 2 ? OF_DESTROYED : 0);
+        CHECK_INT(anim_recover_handles(&run, NULL), i % 2 == 0);
+        CHECK_INT(goal.params[AGDATA_SELF_OBJ].obj, i % 2 ? OBJ_HANDLE_NULL : obj);
+    }
+
+    obj_pool_perm_oid_remove(id);
+    obj_harness_destroy(obj);
+}
+
 void test_compare_fixes_suite(void)
 {
+    RUN(recovered_destroyed_objects_do_not_keep_animations_alive);
     RUN(a_locked_door_can_be_left_from_inside);
     RUN(scaled_rects_round_to_the_nearest);
     RUN(a_null_door_or_jumper_answers_no);
