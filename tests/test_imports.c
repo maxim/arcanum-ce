@@ -420,8 +420,40 @@ TEST(uap_uses_classic_plate_and_keeps_walking_shields)
     obj_harness_destroy(npc);
 }
 
+static int talks;
+void __real_ui_talk_to(int64_t pc, int64_t npc);
+void __wrap_ui_talk_to(int64_t pc, int64_t npc)
+{
+    if (actor && actor == pc) talks++;
+    else __real_ui_talk_to(pc, npc);
+}
+
+TEST(a_queued_conversation_stops_when_the_speaker_is_attacked)
+{
+    AnimRunInfo talk = { 0 };
+    actor = living(OBJ_TYPE_PC);
+    int64_t npc = living(OBJ_TYPE_NPC);
+    talk.params[0].obj = actor;
+    talk.params[1].obj = npc;
+    talks = 0;
+    AnimGoalNode* goal = anim_goal_nodes[AG_TALK];
+    goal->subnodes[4].func(&talk);
+    CHECK_INT(talks, 1);
+    obj_field_int32_set(npc, OBJ_F_NPC_FLAGS, ONF_FIGHTING);
+    obj_field_handle_set(npc, OBJ_F_NPC_COMBAT_FOCUS, actor);
+    goal->subnodes[4].func(&talk);
+    CHECK_INT(talks, 1);
+    obj_field_int32_set(npc, OBJ_F_CRITTER_FLAGS, OCF_SURRENDERED);
+    goal->subnodes[4].func(&talk);
+    CHECK_INT(talks, 2);
+    obj_harness_destroy(npc);
+    obj_harness_destroy(actor);
+    actor = 0;
+}
+
 void test_imports_suite(void)
 {
+    RUN(a_queued_conversation_stops_when_the_speaker_is_attacked);
     RUN(uap_uses_classic_plate_and_keeps_walking_shields);
     RUN(mastery_quotes_the_fatigue_that_the_spell_charges);
     RUN(the_party_stops_before_a_known_trap_even_on_a_fallback_path);

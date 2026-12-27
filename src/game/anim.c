@@ -8580,6 +8580,17 @@ bool anim_begin_dialog(AnimRunInfo* run_info)
 
     if (!tig_net_is_active()
         || tig_net_is_host()) {
+        // A neutral NPC can attack
+        // while we walk into range. Surrender still permits dialogue.
+        if (obj_field_int32_get(target_obj, OBJ_F_TYPE) == OBJ_TYPE_NPC
+            && !ai_surrendered(target_obj, NULL)) {
+            int64_t focus = obj_field_handle_get(target_obj, OBJ_F_NPC_COMBAT_FOCUS);
+            if (anim_is_attacking(target_obj, NULL, source_obj)
+                || (ai_is_fighting(target_obj) && focus != OBJ_HANDLE_NULL
+                    && obj_handle_is_valid(focus) && critter_party_same(focus, source_obj))) {
+                return false;
+            }
+        }
         ui_talk_to(source_obj, target_obj);
     }
 
