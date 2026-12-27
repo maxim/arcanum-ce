@@ -21,7 +21,7 @@ typedef uint8_t AreaFlags;
 #define AREA_KNOWN 0x1u
 
 static int get_nearest_area(int64_t obj);
-static int area_from_loc(int64_t loc);
+static int area_from_loc(int64_t loc, bool for_dialog);
 
 /**
  * The number of areas.
@@ -741,7 +741,7 @@ int area_get_nearest_area_in_range(int64_t loc, bool safe)
  *
  * 0x4CB630
  */
-int area_from_loc(int64_t loc)
+int area_from_loc(int64_t loc, bool for_dialog)
 {
     int loc_townmap;
     int area;
@@ -749,7 +749,7 @@ int area_from_loc(int64_t loc)
 
     // Retrieve the townmap for the sector containing the specified location.
     loc_townmap = townmap_get(sector_id_from_loc(loc));
-    if (loc_townmap == TOWNMAP_NONE) {
+    if (!for_dialog && loc_townmap == TOWNMAP_NONE) {
         return AREA_UNKNOWN;
     }
 
@@ -761,7 +761,12 @@ int area_from_loc(int64_t loc)
 
     // Retrieve the townmap from the sector containing area's origin location.
     area_townmap = townmap_get(sector_id_from_loc(area_get_location(area)));
-    if (area_townmap == TOWNMAP_NONE) {
+    // On the Isle of Despair either sector can lack a town map.
+    // Only dialogue gets this fallback, and only inside the area's own radius.
+    if (loc_townmap == TOWNMAP_NONE || area_townmap == TOWNMAP_NONE) {
+        if (for_dialog && location_dist(loc, area_get_location(area)) < area_radiuses[area]) {
+            return area;
+        }
         return AREA_UNKNOWN;
     }
 
@@ -780,7 +785,7 @@ int area_from_loc(int64_t loc)
  *
  * 0x4CB6A0
  */
-int area_of_object(int64_t obj)
+static int area_of_object_internal(int64_t obj, bool for_dialog)
 {
     int map;
     int area;
@@ -801,8 +806,18 @@ int area_of_object(int64_t obj)
     // In this case attempt to obtain area from PC's location.
     if (area == AREA_UNKNOWN
         && map == map_by_type(MAP_TYPE_START_MAP)) {
-        area = area_from_loc(obj_field_int64_get(obj, OBJ_F_LOCATION));
+        area = area_from_loc(obj_field_int64_get(obj, OBJ_F_LOCATION), for_dialog);
     }
 
     return area;
+}
+
+int area_of_object(int64_t obj)
+{
+    return area_of_object_internal(obj, false);
+}
+
+int area_of_object_for_dialog(int64_t obj)
+{
+    return area_of_object_internal(obj, true);
 }

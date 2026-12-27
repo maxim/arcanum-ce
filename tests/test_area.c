@@ -33,6 +33,11 @@
 #endif
 
 #include "game/area.h"
+#include "game/dialog.h"
+#include "game/location.h"
+#include "game/map.h"
+#include "game/sector.h"
+#include "game/townmap.h"
 #include "game/obj.h"
 #include "game/player.h"
 
@@ -669,6 +674,72 @@ TEST(an_area_past_the_table_is_not_marked_known)
     obj_harness_destroy(pc);
 }
 
+#if ARCANUM_TESTS_GNU_LINK
+extern bool test_obj_find_move_off;
+static bool testing_island;
+static int origin_town;
+static int pc_town;
+
+bool __real_map_get_area(int map, int* area);
+bool __wrap_map_get_area(int map, int* area)
+{
+    if (testing_island) {
+        *area = AREA_UNKNOWN;
+        return true;
+    }
+    return __real_map_get_area(map, area);
+}
+
+int __real_map_by_type(int type);
+int __wrap_map_by_type(int type)
+{
+    return testing_island && type == MAP_TYPE_START_MAP ? map_current_map() : __real_map_by_type(type);
+}
+
+int __real_townmap_get(int64_t sector);
+int __wrap_townmap_get(int64_t sector)
+{
+    if (testing_island) {
+        return sector == sector_id_from_loc(area_get_location(1)) ? origin_town : pc_town;
+    }
+    return __real_townmap_get(sector);
+}
+
+bool dialog_check_conditions(DialogState* state, char* conditions);
+
+TEST(island_dialogue_reaches_an_unmapped_shore_but_not_another_town)
+{
+    DialogState state = { 0 };
+    CHECK(write_contiguous_areas(2));
+    CHECK(reload_areas());
+    state.pc_obj = obj_harness_create_proto(OBJ_TYPE_PC);
+    testing_island = true;
+    test_obj_find_move_off = true;
+    obj_field_int64_set(state.pc_obj, OBJ_F_LOCATION, location_make(1128, 2064));
+
+    origin_town = 5;
+    pc_town = TOWNMAP_NONE;
+    CHECK(dialog_check_conditions(&state, "ia 1"));
+    CHECK(!dialog_check_conditions(&state, "ia -1"));
+    CHECK_INT(area_of_object(state.pc_obj), AREA_UNKNOWN);
+
+    origin_town = TOWNMAP_NONE;
+    pc_town = 5;
+    CHECK(dialog_check_conditions(&state, "ia 1"));
+    origin_town = 6;
+    CHECK(!dialog_check_conditions(&state, "ia 1"));
+    origin_town = 5;
+    CHECK(dialog_check_conditions(&state, "ia 1"));
+
+    pc_town = TOWNMAP_NONE;
+    obj_field_int64_set(state.pc_obj, OBJ_F_LOCATION, location_make(2000, 2064));
+    CHECK(!dialog_check_conditions(&state, "ia 1"));
+    testing_island = false;
+    test_obj_find_move_off = false;
+    obj_harness_destroy(state.pc_obj);
+}
+#endif
+
 void test_area_suite(void)
 {
     // The fixture lives beside the test binary and is found the way the game
@@ -689,6 +760,9 @@ void test_area_suite(void)
     RUN(an_original_layout_save_recovers_its_count);
     RUN(an_implausible_count_is_refused);
     RUN(an_area_past_the_table_is_not_marked_known);
+#if ARCANUM_TESTS_GNU_LINK
+    RUN(island_dialogue_reaches_an_unmapped_shore_but_not_another_town);
+#endif
 
     if (area_fixture_loaded) {
         area_mod_unload();

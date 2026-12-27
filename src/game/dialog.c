@@ -2008,17 +2008,14 @@ bool dialog_check_conditions(DialogState* a1, char* a2)
                 }
             }
             break;
-        case DIALOG_COND_IA:
-            if (value > 0) {
-                if (area_of_object(a1->pc_obj) != value) {
-                    return false;
-                }
-            } else {
-                if (area_of_object(a1->pc_obj) == -value) {
-                    return false;
-                }
+        case DIALOG_COND_IA: {
+            // Dialogue can reach an unmapped edge of town.
+            int area = area_of_object_for_dialog(a1->pc_obj);
+            if (value > 0 ? area != value : area == -(int64_t)value) {
+                return false;
             }
             break;
+        }
         case DIALOG_COND_SC:
             v39 = dialog_parse_second_number(pch);
             v40 = spell_college_level_get(a1->pc_obj, value);
