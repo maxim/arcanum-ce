@@ -2672,7 +2672,9 @@ void inven_ui_return_dragged_item(void)
         }
     }
 
-    if (!item_inventory_contains(inven_ui_drag_item_obj, inven_ui_drag_source_obj)) {
+    // Owner first, or returning a hidden
+    // item inserts a second reference to the same object.
+    if (!item_inventory_contains(inven_ui_drag_source_obj, inven_ui_drag_item_obj)) {
         if (IS_WEAR_INV_LOC(inven_ui_drag_source_location)
             && item_wield_get(inven_ui_drag_source_obj, inven_ui_drag_source_location) == OBJ_HANDLE_NULL) {
             item_insert(inven_ui_drag_item_obj, inven_ui_drag_source_obj, inven_ui_drag_source_location);
