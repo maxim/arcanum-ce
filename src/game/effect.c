@@ -810,7 +810,10 @@ int effect_adjust_func(int64_t obj, int id, int value, Effect* tbl, bool ignore_
                     mults *= meta->params[change];
                     break;
                 case EFFECT_OPERATOR_DIVIDE:
-                    divs *= meta->params[change];
+                    // Ignore just this divisor, not the other modifiers.
+                    if (meta->params[change] != 0) {
+                        divs *= meta->params[change];
+                    }
                     break;
                 case EFFECT_OPERATOR_MIN:
                     if (min == -1 || min < meta->params[change]) {
@@ -841,8 +844,8 @@ int effect_adjust_func(int64_t obj, int id, int value, Effect* tbl, bool ignore_
     }
 
     // 3. Divide.
-    if (divs != 1) {
-        value /= divs;
+    if (divs != 1 && divs != 0) {
+        value = (int)((int64_t)value / divs);
     }
 
     // 4. Sum.

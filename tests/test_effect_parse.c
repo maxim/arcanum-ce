@@ -54,7 +54,7 @@ TEST(multiply_and_divide_read_the_number_after_the_operator)
     CHECK(obj_harness_init());
     // The shapes rules/effect.mes ships: {214} Serpentine Necklace
     // `poisonrate *2`, {218} Flow Reaper `resistmagic /2`.
-    CHECK(load_effects("{50}{poisonrate *2}\n{51}{resistmagic /2}\n{52}{st *3, dx /4}\n"));
+    CHECK(load_effects("{50}{poisonrate *2}\n{51}{resistmagic /2}\n{52}{st *3, dx /4, cn /0}\n"));
 
     obj = obj_harness_create_proto(OBJ_TYPE_NPC);
     CHECK(obj != OBJ_HANDLE_NULL);
@@ -71,6 +71,7 @@ TEST(multiply_and_divide_read_the_number_after_the_operator)
     CHECK_INT(effect_adjust_resistance(obj, RESISTANCE_TYPE_MAGIC, 40), 20);
     CHECK_INT(effect_adjust_stat_level(obj, STAT_STRENGTH, 5), 15);
     CHECK_INT(effect_adjust_stat_level(obj, STAT_DEXTERITY, 16), 4);
+    CHECK_INT(effect_adjust_stat_level(obj, STAT_CONSTITUTION, 8), 8);
 
     obj_harness_destroy(obj);
 }
