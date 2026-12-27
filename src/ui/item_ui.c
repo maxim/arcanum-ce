@@ -237,6 +237,7 @@ void item_ui_apply(TargetDescriptor* td)
                 && range != -1
                 && (item_flags & OIF_NO_RANGED_USE) == 0)
             || ((item_flags & OIF_IS_MAGICAL) == 0
+                && spell_mana_store == 0
                 && range == -1
                 && (item_flags & OIF_NO_RANGED_USE) == 0)
             || ((item_flags & OIF_IS_MAGICAL) != 0
