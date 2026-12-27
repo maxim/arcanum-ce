@@ -2569,13 +2569,15 @@ void dialog_substitute_names(char* dst, char* src, DialogState* a3)
     char* start;
     char* end;
 
+    // Expanding @pcname@ can exceed a full dialogue slot.
+    const size_t capacity = sizeof(a3->reply);
     remainder = src;
     *dst = '\0';
 
     start = strchr(remainder, '@');
     while (start != NULL) {
         *start = '\0';
-        strcat(dst, remainder);
+        SDL_strlcat(dst, remainder, capacity);
         end = strchr(start + 1, '@');
         // FIX: a line with an odd number of `@` has no closing one; the rest
         // of the line is kept as written instead of dereferencing NULL
@@ -2586,14 +2588,15 @@ void dialog_substitute_names(char* dst, char* src, DialogState* a3)
             break;
         }
         *end = '\0';
+        size_t used = strlen(dst);
         if (tig_strcasecmp(start + 1, "pcname") == 0) {
-            object_examine(a3->pc_obj, OBJ_HANDLE_NULL, dst + strlen(dst));
+            object_examine_bounded(a3->pc_obj, OBJ_HANDLE_NULL, dst + used, capacity - used);
         } else if (tig_strcasecmp(start + 1, "npcname") == 0) {
             // FIX (porting bug #69): the NPC describes itself. The original
             // pushes the NPC handle for both arguments (0x416BB8-0x416BBC);
             // CE described the PC, so every `@npcname@` printed the player's
             // own name (125 shipped uses, gd_npc_*.mes among them).
-            object_examine(a3->npc_obj, a3->npc_obj, dst + strlen(dst));
+            object_examine_bounded(a3->npc_obj, a3->npc_obj, dst + used, capacity - used);
         }
 
         *start = '@';
@@ -2602,7 +2605,7 @@ void dialog_substitute_names(char* dst, char* src, DialogState* a3)
         start = strchr(remainder, '@');
     }
 
-    strcat(dst, remainder);
+    SDL_strlcat(dst, remainder, capacity);
 }
 
 /**

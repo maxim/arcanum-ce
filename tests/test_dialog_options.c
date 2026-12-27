@@ -453,8 +453,36 @@ TEST(the_first_of_twelve_dialogue_files_is_still_parsed)
     }
 }
 
+TEST(expanded_player_name_stays_in_its_option)
+{
+    DialogState state = { 0 };
+    char line[1100];
+    int dlg = -1;
+
+    // The field fits on disk, but the name takes more space than @pcname@.
+    snprintf(line, sizeof(line), "{101}{%0991d@pcname@}{}{1}{}{0}{}\r\n", 1);
+    dlg_write(line);
+    CHECK(dialog_load(dlg_path, &dlg));
+    if (dlg == -1) {
+        return;
+    }
+
+    state.dlg = dlg;
+    state.pc_obj = obj_harness_create_proto(OBJ_TYPE_PC);
+    obj_field_string_set(state.pc_obj, OBJ_F_PC_PLAYER_NAME, "Christopher");
+    strcpy(state.options[1], "Next line");
+    CHECK(dialog_build_pc_option(101, 0, &state));
+    CHECK_INT(state.options[0][999], '\0');
+    CHECK_STR(state.options[1], "Next line");
+
+    obj_harness_destroy(state.pc_obj);
+    dialog_unload(dlg);
+    dlg_remove();
+}
+
 void test_dialog_options_suite(void)
 {
+    RUN(expanded_player_name_stays_in_its_option);
     RUN(the_first_of_twelve_dialogue_files_is_still_parsed);
     RUN(adjacent_options_are_collected_in_order);
     RUN(the_next_npc_line_ends_the_block);
