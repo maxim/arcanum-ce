@@ -4290,6 +4290,9 @@ bool inven_ui_process_transfer_packet(Packet81* pkt)
     bool error;
     unsigned int item_type;
     int worth;
+    int64_t old_owner_obj;
+    int old_inventory_location;
+    bool unpaid;
 
     qty = pkt->field_60;
     flags = pkt->field_8;
@@ -4327,6 +4330,12 @@ bool inven_ui_process_transfer_packet(Packet81* pkt)
 
     error = false;
     item_type = obj_field_int32_get(v2, OBJ_F_TYPE);
+
+    // Where a thing goes back to if it can't be paid for.
+    old_owner_obj = OBJ_HANDLE_NULL;
+    item_parent(v2, &old_owner_obj);
+    old_inventory_location = item_inventory_location_get(v2);
+    unpaid = false;
 
     if ((flags & 0x10) == 0) {
         if (item_type == OBJ_TYPE_GOLD) {
@@ -4460,8 +4469,14 @@ bool inven_ui_process_transfer_packet(Packet81* pkt)
                             reaction_bargain_adj(v4, v6, gold_amt - worth);
                         }
                     } else {
-                        dialog_copy_npc_not_enough_money_msg(v4, v6, inven_ui_npc_msg);
+                        // With enough money, it's the seller's pack that's full.
+                        if (item_gold_get(v3) < gold_amt) {
+                            dialog_copy_npc_not_enough_money_msg(v4, v6, inven_ui_npc_msg);
+                        } else {
+                            item_error_msg(v6, ITEM_CANNOT_NO_ROOM);
+                        }
                         error = true;
+                        unpaid = true;
                     }
                 } else {
                     if (item_gold_transfer(v4, v1, gold_amt, OBJ_HANDLE_NULL)) {
@@ -4470,6 +4485,7 @@ bool inven_ui_process_transfer_packet(Packet81* pkt)
                         }
                     } else {
                         error = true;
+                        unpaid = true;
                     }
                 }
             }
@@ -4491,6 +4507,11 @@ bool inven_ui_process_transfer_packet(Packet81* pkt)
                     item_gold_transfer(v3, v1, qty, OBJ_HANDLE_NULL);
                 } else if (item_type == OBJ_TYPE_AMMO) {
                     item_ammo_transfer(v3, v1, qty, ammo_type, OBJ_HANDLE_NULL);
+                } else if (unpaid && old_owner_obj != OBJ_HANDLE_NULL && item_parent(v2, NULL)) {
+                    // The original left it with whoever hadn't paid. Its old
+                    // place is free, as nothing has come instead.
+                    item_remove(v2);
+                    item_insert(v2, old_owner_obj, old_inventory_location);
                 }
             }
         } else {

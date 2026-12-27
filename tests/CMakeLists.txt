@@ -149,6 +149,7 @@ target_sources(arcanum-tests PRIVATE
     "test_dialog_options.c"
     "test_out_of_range_lines.c"
     "test_eye_candy_sound.c"
+    "test_trade.c"
     "test_interrupted_cast.c"
     "test_body_spell_turn_end.c"
     "test_aptitude_balance.c"
@@ -1327,6 +1328,10 @@ target_link_options(arcanum-tests PRIVATE
     # test_script: a create-object with no room, a fade-and-teleport's movie
     # (porting bugs #382, #386); and a harness object given a location.
     "-Wl,--wrap=target_find_displacement_loc"
+    "-Wl,--wrap=object_pickup"
+    "-Wl,--wrap=item_effect_get"
+    "-Wl,--wrap=object_examine"
+    "-Wl,--wrap=tig_art_frame_data"
     "-Wl,--wrap=mp_object_create"
     "-Wl,--wrap=teleport_do"
     "-Wl,--wrap=obj_find_move"
