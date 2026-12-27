@@ -807,7 +807,8 @@ tig_art_id_t name_normalize_aid(tig_art_id_t aid)
             } else if (anim >= TIG_ART_ANIM_RUN && anim <= TIG_ART_ANIM_SEVERED_LEG) {
                 weapon = 0;
                 shield = 0;
-            } else if (anim == 1) {
+            } else if (anim == TIG_ART_ANIM_WALK && !uap_fixes_enabled()) {
+                // UAP supplies shield-walk art.
                 shield = 0;
             }
         }
@@ -839,7 +840,8 @@ tig_art_id_t name_normalize_aid(tig_art_id_t aid)
             } else if (anim >= TIG_ART_ANIM_RUN && anim <= TIG_ART_ANIM_SEVERED_LEG) {
                 weapon = 0;
                 shield = 0;
-            } else if (anim == 1) {
+            } else if (anim == TIG_ART_ANIM_WALK && !uap_fixes_enabled()) {
+                // UAP supplies shield-walk art.
                 shield = 0;
             }
         }

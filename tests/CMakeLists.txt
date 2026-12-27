@@ -1306,6 +1306,7 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=tile_art_id_at"
     # test_compare_fixes: no slot dump from the null asserts (#388, #389).
     "-Wl,--wrap=anim_stats"
+    "-Wl,--wrap=tig_art_exists"
     "-Wl,--wrap=map_is_valid"
     "-Wl,--wrap=object_script_execute"
     "-Wl,--wrap=item_remove"

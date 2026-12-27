@@ -3892,6 +3892,12 @@ bool item_armor_critter_aid(int64_t a1, int64_t a2, tig_art_id_t* art_id_ptr)
         current_aid = obj_field_int32_get(a2, OBJ_F_CURRENT_AID);
         use_aid_fragment = obj_field_int32_get(a1, OBJ_F_ITEM_USE_AID_FRAGMENT);
         subtype = tig_art_item_id_subtype_get(use_aid_fragment);
+        // Accept TIG's monster plate remap
+        // instead of rejecting wearable armour because its art differs.
+        if (uap_fixes_enabled() && tig_art_type(current_aid) == TIG_ART_TYPE_MONSTER
+            && subtype == TIG_ART_ARMOR_TYPE_PLATE) {
+            subtype = TIG_ART_ARMOR_TYPE_PLATE_CLASSIC;
+        }
         aid = tig_art_critter_id_armor_set(current_aid, subtype);
         if (tig_art_critter_id_armor_get(aid) != subtype) {
             return false;

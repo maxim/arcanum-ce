@@ -384,8 +384,45 @@ TEST(mastery_quotes_the_fatigue_that_the_spell_charges)
     obj_harness_destroy(pc);
 }
 
+static bool armor_fixture;
+int __real_tig_art_exists(tig_art_id_t art);
+int __wrap_tig_art_exists(tig_art_id_t art)
+{
+    if (!armor_fixture) return __real_tig_art_exists(art);
+    return tig_art_critter_id_armor_get(art) == TIG_ART_ARMOR_TYPE_PLATE_CLASSIC ? TIG_OK : TIG_ERR_INVALID_PARAM;
+}
+
+TEST(uap_uses_classic_plate_and_keeps_walking_shields)
+{
+    tig_art_id_t monster, unique, plate;
+    int64_t npc = living(OBJ_TYPE_NPC);
+    int64_t item = obj_harness_create_proto(OBJ_TYPE_ARMOR);
+    CHECK_INT(tig_art_monster_id_create(1, 0, 1, 0, 0, TIG_ART_ANIM_WALK, 0, 0, &monster), TIG_OK);
+    CHECK_INT(tig_art_unique_npc_id_create(1, 1, 0, 0, TIG_ART_ANIM_WALK, 0, 0, &unique), TIG_OK);
+    CHECK_INT(tig_art_item_id_create(1, 0, 0, 0, TIG_ART_ARMOR_TYPE_PLATE, TIG_ART_ITEM_TYPE_ARMOR,
+        TIG_ART_ARMOR_COVERAGE_TORSO, 0, &plate), TIG_OK);
+    obj_field_int32_set(npc, OBJ_F_CURRENT_AID, monster);
+    obj_field_int32_set(item, OBJ_F_ITEM_USE_AID_FRAGMENT, plate);
+    obj_field_int32_set(item, OBJ_F_ITEM_INV_AID, plate);
+    obj_field_int32_set(item, OBJ_F_ARMOR_FLAGS, OARF_SIZE_MEDIUM | OARF_SIZE_SMALL | OARF_SIZE_LARGE);
+    armor_fixture = true;
+    for (int enabled = 0; enabled <= 1; enabled++) {
+        feature_override(FEATURE_UAP_FIXES, enabled);
+        tig_art_uap_fixes_set(enabled);
+        CHECK_INT(item_check_wield(item, ITEM_INV_LOC_ARMOR, npc) == ITEM_CANNOT_OK, enabled);
+        CHECK_INT(tig_art_critter_id_shield_get(name_normalize_aid(monster)), enabled);
+        CHECK_INT(tig_art_critter_id_shield_get(name_normalize_aid(unique)), enabled);
+    }
+    feature_clear_overrides();
+    tig_art_uap_fixes_set(feature_enabled(FEATURE_UAP_FIXES));
+    armor_fixture = false;
+    obj_harness_destroy(item);
+    obj_harness_destroy(npc);
+}
+
 void test_imports_suite(void)
 {
+    RUN(uap_uses_classic_plate_and_keeps_walking_shields);
     RUN(mastery_quotes_the_fatigue_that_the_spell_charges);
     RUN(the_party_stops_before_a_known_trap_even_on_a_fallback_path);
     RUN(a_separated_follower_is_hidden_until_its_map_returns);
