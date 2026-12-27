@@ -1240,6 +1240,43 @@ TEST(a_cache_with_every_script_in_use_grows_instead_of_quitting)
     cache_test_clear();
 }
 
+// An auto-removing script clears its own number before the VM returns.
+TEST(auto_removing_scripts_release_the_file_they_ran)
+{
+    enum { COUNT = 105 };
+    ScriptCondition entry = { 0 };
+    ScriptInvocation invocation = { 0 };
+    Script script = { 0 };
+    ScriptFile file = { 0 };
+    int released = 0;
+
+    entry.type = SCT_TRUE;
+    entry.action.type = SAT_DO_NOTHING;
+    file.flags = SF_AUTO_REMOVING;
+    file.num_entries = 1;
+    file.entries = &entry;
+    invocation.script = &script;
+
+    script_cache_capacity = COUNT;
+    script_cache_entries = CALLOC(COUNT, sizeof(*script_cache_entries));
+    for (int i = 0; i < COUNT; i++) {
+        script_cache_entries[i].script_id = i + 1;
+        script_cache_entries[i].file = &file;
+    }
+
+    for (int i = 0; i < COUNT; i++) {
+        script.num = i + 1;
+        script_execute(&invocation);
+        CHECK_INT(script.num, 0);
+        if (script_cache_entries[i].ref_count == 0) {
+            released++;
+        }
+    }
+    CHECK_INT(released, COUNT);
+    CHECK_INT(script_cache_capacity, COUNT);
+    cache_test_clear();
+}
+
 extern int script_resolve_focus_obj(ScriptFocusObject type, int index, ScriptState* state, int64_t* objs, ObjectList* l);
 
 // Card HW1: the group focus is the triggerer's followers and then the
@@ -1292,6 +1329,7 @@ void test_script_suite(void)
     RUN(a_script_that_has_run_is_released_for_eviction);
     RUN(the_editor_does_not_release_a_script);
     RUN(a_cache_with_every_script_in_use_grows_instead_of_quitting);
+    RUN(auto_removing_scripts_release_the_file_they_ran);
     RUN(a_local_flag_value_of_two_sets_the_next_flag_up);
     RUN(local_flags_past_31_wrap_as_the_original_shifts);
     RUN(local_counters_past_3_wrap_as_the_original_shifts);

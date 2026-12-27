@@ -940,7 +940,9 @@ bool script_execute(ScriptInvocation* invocation)
     state.invalid_operand = false;
     memset(&(state.operand_error), 0, sizeof(state.operand_error));
 
-    script_file = script_lock(invocation->script->num);
+    // An auto-removing script clears its number before unlock.
+    int locked_script_num = invocation->script->num;
+    script_file = script_lock(locked_script_num);
     if (script_file != NULL) {
         run_default = script_execute_file(invocation, script_file, flags, &state);
 
@@ -948,7 +950,7 @@ bool script_execute(ScriptInvocation* invocation)
             script_report_operand_error(&(state.operand_error));
         }
 
-        script_unlock(invocation->script->num);
+        script_unlock(locked_script_num);
     } else {
         run_default = true;
     }
