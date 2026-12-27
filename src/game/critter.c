@@ -1128,17 +1128,9 @@ void critter_disband_internal(int64_t obj)
             }
         }
 
-        // If we're not at the end of the array, move subsequent items up.
-        if (idx < cnt - 1) {
-            while (idx < cnt - 1) {
-                follower_obj = obj_arrayfield_handle_get(leader_obj, OBJ_F_CRITTER_FOLLOWER_IDX, idx + 1);
-                obj_arrayfield_obj_set(leader_obj, OBJ_F_CRITTER_FOLLOWER_IDX, idx, follower_obj);
-                idx++;
-            }
-        }
-
-        // Shrink the array.
-        obj_arrayfield_length_set(leader_obj, OBJ_F_CRITTER_FOLLOWER_IDX, cnt - 1);
+        // Don't remove the
+        // last member for a stale familiar or lose an absent member's ID.
+        obj_follower_remove_at(leader_obj, idx);
     }
 
     critter_leader_set(obj, OBJ_HANDLE_NULL);
@@ -1299,7 +1291,8 @@ int critter_num_followers(int64_t obj, bool exclude_forced_followers)
         all_followers_cnt = cnt;
         for (index = 0; index < all_followers_cnt; index++) {
             follower_obj = obj_arrayfield_handle_get(obj, OBJ_F_CRITTER_FOLLOWER_IDX, index);
-            if ((obj_field_int32_get(follower_obj, OBJ_F_NPC_FLAGS) & ONF_FORCED_FOLLOWER) != 0) {
+            if (follower_obj != OBJ_HANDLE_NULL
+                && (obj_field_int32_get(follower_obj, OBJ_F_NPC_FLAGS) & ONF_FORCED_FOLLOWER) != 0) {
                 cnt--;
             }
         }
@@ -1327,6 +1320,7 @@ int critter_num_followers_recursive(int64_t critter_obj, bool exclude_forced_fol
     all_followers_cnt = cnt;
     for (index = 0; index < all_followers_cnt; index++) {
         follower_obj = obj_arrayfield_handle_get(critter_obj, OBJ_F_CRITTER_FOLLOWER_IDX, index);
+        if (follower_obj == OBJ_HANDLE_NULL) continue;
         if (exclude_forced_followers
             && (obj_field_int32_get(follower_obj, OBJ_F_NPC_FLAGS) & ONF_FORCED_FOLLOWER) != 0) {
             cnt--;

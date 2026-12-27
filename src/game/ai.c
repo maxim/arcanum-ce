@@ -6269,7 +6269,7 @@ void ai_npc_witness_pc_critical(int64_t pc_obj, int type)
 
     rnd = cnt > 1 ? random_between(0, cnt - 1) : 0;
     follower_obj = obj_arrayfield_handle_get(pc_obj, OBJ_F_CRITTER_FOLLOWER_IDX, rnd);
-    if (!critter_is_active(follower_obj)) {
+    if (follower_obj == OBJ_HANDLE_NULL || !critter_is_active(follower_obj)) {
         return;
     }
 

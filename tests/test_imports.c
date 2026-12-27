@@ -241,8 +241,70 @@ TEST(an_empty_ammo_stack_is_not_an_ingredient)
     obj_harness_destroy(pc);
 }
 
+TEST(dismissing_a_stale_familiar_keeps_the_last_companion)
+{
+    actor = living(OBJ_TYPE_PC);
+    int64_t follower = living(OBJ_TYPE_NPC);
+    int64_t familiar = living(OBJ_TYPE_NPC);
+    obj_arrayfield_obj_set(actor, OBJ_F_CRITTER_FOLLOWER_IDX, 0, follower);
+    critter_leader_set(familiar, actor);
+    obj_field_int32_set(familiar, OBJ_F_NPC_FLAGS, ONF_FAMILIAR);
+    CHECK(critter_disband(familiar, true));
+    CHECK_INT(obj_arrayfield_length_get(actor, OBJ_F_CRITTER_FOLLOWER_IDX), 1);
+    CHECK(obj_arrayfield_handle_get(actor, OBJ_F_CRITTER_FOLLOWER_IDX, 0) == follower);
+    obj_harness_destroy(familiar);
+    obj_harness_destroy(follower);
+    obj_harness_destroy(actor);
+    actor = 0;
+}
+
+TEST(a_separated_follower_is_hidden_until_its_map_returns)
+{
+    int64_t pc_proto = living(OBJ_TYPE_PC);
+    int64_t proto = living(OBJ_TYPE_NPC);
+    int64_t pc, follower;
+    test_obj_find_move_off = true;
+    obj_create_inst(pc_proto, 1, &pc);
+    obj_create_inst(proto, 1, &follower);
+    test_obj_find_move_off = false;
+    ObjectID id = obj_get_id(follower);
+    obj_arrayfield_obj_set(pc, OBJ_F_CRITTER_FOLLOWER_IDX, 0, follower);
+    obj_save_preprocess(pc);
+    obj_pool_perm_oid_set(id, OBJ_HANDLE_NULL);
+    obj_load_postprocess(pc);
+    ObjectList list;
+    object_list_followers(pc, &list);
+    CHECK(list.head == NULL);
+    object_list_destroy(&list);
+    obj_save_preprocess(pc);
+    obj_load_postprocess(pc);
+    obj_pool_perm_oid_set(id, follower);
+    CHECK(obj_arrayfield_handle_get(pc, OBJ_F_CRITTER_FOLLOWER_IDX, 0) == follower);
+    // Removing the previous member must also move a still-unresolved ID.
+    int64_t other = living(OBJ_TYPE_NPC);
+    critter_leader_set(other, pc);
+    obj_arrayfield_obj_set(pc, OBJ_F_CRITTER_FOLLOWER_IDX, 0, other);
+    obj_arrayfield_obj_set(pc, OBJ_F_CRITTER_FOLLOWER_IDX, 1, follower);
+    obj_save_preprocess(pc);
+    obj_pool_perm_oid_set(id, OBJ_HANDLE_NULL);
+    obj_load_postprocess(pc);
+    actor = pc;
+    CHECK(critter_disband(other, true));
+    actor = 0;
+    obj_pool_perm_oid_set(id, follower);
+    CHECK_INT(obj_arrayfield_length_get(pc, OBJ_F_CRITTER_FOLLOWER_IDX), 1);
+    CHECK(obj_arrayfield_handle_get(pc, OBJ_F_CRITTER_FOLLOWER_IDX, 0) == follower);
+    obj_harness_destroy(other);
+    obj_harness_destroy(follower);
+    obj_harness_destroy(proto);
+    obj_harness_destroy(pc);
+    obj_harness_destroy(pc_proto);
+}
+
 void test_imports_suite(void)
 {
+    RUN(a_separated_follower_is_hidden_until_its_map_returns);
+    RUN(dismissing_a_stale_familiar_keeps_the_last_companion);
     RUN(an_empty_ammo_stack_is_not_an_ingredient);
     RUN(a_cancelled_throw_returns_one_item_without_spending_ap);
     RUN(a_dead_target_and_our_own_follower_do_not_lock_combat);

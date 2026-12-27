@@ -1973,6 +1973,11 @@ int64_t obj_arrayfield_handle_get(int64_t obj, int fld, int index)
     obj_arrayfield_fetch(object, fld, index, &oid);
     obj_unlock(obj);
 
+    // A follower on another map
+    // retains its permanent ID. Resolve it when that map returns.
+    if (fld == OBJ_F_CRITTER_FOLLOWER_IDX && oid.type != OID_TYPE_NULL && oid.type != OID_TYPE_HANDLE) {
+        return obj_pool_perm_lookup(oid);
+    }
     if (oid.type == OID_TYPE_NULL || oid.type != OID_TYPE_HANDLE) {
         return OBJ_HANDLE_NULL;
     }
@@ -2042,6 +2047,21 @@ void obj_arrayfield_obj_set(int64_t obj, int fld, int index, int64_t value)
 
     obj_arrayfield_store(object, fld, index, &oid);
     obj_unlock(obj);
+}
+
+// Move the stored references, not just their currently loaded handles.
+void obj_follower_remove_at(int64_t obj, int index)
+{
+    int count = obj_arrayfield_length_get(obj, OBJ_F_CRITTER_FOLLOWER_IDX);
+    if (index < 0 || index >= count) return;
+    Object* object = obj_lock(obj);
+    while (index + 1 < count) {
+        ObjectID id;
+        obj_arrayfield_fetch(object, OBJ_F_CRITTER_FOLLOWER_IDX, index + 1, &id);
+        obj_arrayfield_store(object, OBJ_F_CRITTER_FOLLOWER_IDX, index++, &id);
+    }
+    obj_unlock(obj);
+    obj_arrayfield_length_set(obj, OBJ_F_CRITTER_FOLLOWER_IDX, count - 1);
 }
 
 // 0x407840
@@ -4386,6 +4406,17 @@ void object_convert_scalar_ids_to_handles(Object* object)
     }
 }
 
+static bool convert_follower_id(void* entry, int index)
+{
+    ObjectID id;
+    memcpy(&id, entry, sizeof(id));
+    if (id.type == OID_TYPE_NULL || id.type == OID_TYPE_HANDLE
+        || obj_pool_perm_lookup(id) == OBJ_HANDLE_NULL) {
+        return true;
+    }
+    return convert_id_to_handle(entry, index);
+}
+
 // 0x40BE70
 void object_convert_array_ids_to_handles(Object* object)
 {
@@ -4400,7 +4431,7 @@ void object_convert_array_ids_to_handles(Object* object)
             && obj_field_is_changed(object, fld)) {
             obj_field_array_locate(object, fld, &sa_ptr, &prototype_obj);
             if (*sa_ptr != NULL) {
-                if (!sa_enumerate(sa_ptr, convert_id_to_handle)) {
+                if (!sa_enumerate(sa_ptr, fld == OBJ_F_CRITTER_FOLLOWER_IDX ? convert_follower_id : convert_id_to_handle)) {
                     tig_debug_printf("Can't convert sizeable array of objects to handles (oft_as_count: %d)\n", idx);
                 }
             }
@@ -4418,7 +4449,8 @@ bool convert_handle_to_id(void* entry, int index)
 
     oid = *(ObjectID*)entry;
 
-    if (oid.type != OID_TYPE_NULL) {
+    // An absent follower is already stored by ID.
+    if (oid.type == OID_TYPE_HANDLE) {
         if (obj_handle_is_valid(oid.d.h)) {
             flags = obj_field_int32_get(oid.d.h, OBJ_F_FLAGS);
             if ((flags & OF_DESTROYED) != 0

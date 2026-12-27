@@ -3816,6 +3816,11 @@ void object_list_followers(int64_t obj, ObjectList* objects)
     cnt = obj_arrayfield_length_get(obj, OBJ_F_CRITTER_FOLLOWER_IDX);
     for (index = 0; index < cnt; index++) {
         follower_obj = obj_arrayfield_handle_get(obj, OBJ_F_CRITTER_FOLLOWER_IDX, index);
+        // Don't expose unloaded followers.
+        if (follower_obj == OBJ_HANDLE_NULL || !obj_handle_is_valid(follower_obj)
+            || (obj_field_int32_get(follower_obj, OBJ_F_FLAGS) & (OF_DESTROYED | OF_EXTINCT)) != 0) {
+            continue;
+        }
 
         node = object_node_create();
         node->obj = follower_obj;

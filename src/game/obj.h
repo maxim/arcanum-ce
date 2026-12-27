@@ -414,6 +414,7 @@ void obj_arrayfield_uint32_set(int64_t obj, int fld, int index, unsigned int val
 int64_t obj_arrayfield_int64_get(int64_t obj, int fld, int index);
 void obj_arrayfield_int64_set(int64_t obj, int fld, int index, int64_t value);
 int64_t obj_arrayfield_handle_get(int64_t obj, int fld, int index);
+void obj_follower_remove_at(int64_t obj, int index);
 bool obj_arrayfield_obj_get(int64_t obj, int fld, int index, int64_t* value_ptr);
 void obj_arrayfield_obj_set(int64_t obj, int fld, int index, int64_t value);
 void obj_arrayfield_script_get(int64_t obj, int fld, int index, void* value);
