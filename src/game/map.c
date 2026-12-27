@@ -1872,7 +1872,9 @@ void map_load_extension(const char* base_path)
         str = tmp;
 
         tig_str_parse_set_separator(':');
-        tig_str_parse_str_value(&str, key);
+        if (!map_parse_field(&str, ':', NULL, key, sizeof(key)) || str == NULL) {
+            continue;
+        }
 
         if (tig_strcasecmp(key, "LightScheme") == 0) {
             tig_str_parse_value(&str, &light_scheme);
@@ -2291,6 +2293,30 @@ void map_gender_check(void)
     }
 }
 
+// TIG's old string parser copies before the caller can
+// check the length. Refuse oversized map names rather than aliasing paths.
+bool map_parse_field(char** cursor, char separator, const char* prefix, char* out, size_t capacity)
+{
+    const char* start = *cursor;
+    if (capacity == 0) return false;
+    out[0] = '\0';
+    if (start == NULL) return false;
+    while (SDL_isspace((unsigned char)*start)) start++;
+    if (prefix != NULL) {
+        size_t len = strlen(prefix);
+        if (strncmp(start, prefix, len) != 0) return false;
+        start += len;
+        while (SDL_isspace((unsigned char)*start)) start++;
+    }
+    char* end = strchr(start, separator);
+    size_t length = end ? (size_t)(end - start) : strlen(start);
+    *cursor = end ? end + 1 : NULL;
+    if (length >= capacity) return false;
+    memcpy(out, start, length);
+    out[length] = '\0';
+    return true;
+}
+
 // 0x4125C0
 bool map_list_info_load(void)
 {
@@ -2305,12 +2331,9 @@ bool map_list_info_load(void)
     mes_file_entry.num = 5000;
     while (mes_search(map_list_mes_file, &mes_file_entry)) {
         char* str = mes_file_entry.str;
-        tig_str_parse_str_value(&str, map_list_info[map_list_info_count].name);
-
-        // NOTE: This check is silly. When string it long enough it will easly
-        // overrun `MAP_NAME_LENGTH` and crash before this check
-        if (strlen(map_list_info[map_list_info_count].name) >= MAP_NAME_LENGTH) {
-            tig_debug_println("ERROR: Map name is too long");
+        if (!map_parse_field(&str, ',', NULL, map_list_info[map_list_info_count].name, MAP_NAME_LENGTH)
+            || str == NULL || strchr(str, ',') == NULL) {
+            tig_debug_println("ERROR: Invalid map list entry");
             mes_unload(map_list_mes_file);
             return false;
         }

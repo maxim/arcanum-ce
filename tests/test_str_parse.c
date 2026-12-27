@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "tig/str_parse.h"
+#include "game/map.h"
 
 #include "test_harness.h"
 
@@ -280,8 +281,26 @@ TEST(flag_list_tolerates_a_separator_ending_the_field)
     CHECK_INT((int)value, 0x2);
 }
 
+TEST(map_names_cannot_overwrite_the_following_field)
+{
+    char buffer[32] = ".....KEEP";
+    char plain[] = "abcdefgh,42";
+    char named[] = "ZoomedName: abcdefgh,42";
+    char* p = plain;
+    tig_str_parse_set_separator(',');
+    CHECK(!map_parse_field(&p, ',', NULL, buffer, 5));
+    CHECK_STR(buffer + 5, "KEEP");
+    CHECK_STR(p, "42");
+    strcpy(buffer, ".....KEEP");
+    p = named;
+    CHECK(!map_parse_field(&p, ',', "ZoomedName:", buffer, 5));
+    CHECK_STR(buffer + 5, "KEEP");
+    CHECK_STR(p, "42");
+}
+
 void test_str_parse_suite(void)
 {
+    RUN(map_names_cannot_overwrite_the_following_field);
     RUN(parse_value_reads_a_plain_number);
     RUN(parse_value_stops_at_the_separator_and_advances);
     RUN(parse_value_skips_leading_whitespace);

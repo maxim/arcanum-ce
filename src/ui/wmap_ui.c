@@ -1384,7 +1384,8 @@ bool wmap_load_worldmap_info(void)
             }
         }
 
-        tig_str_parse_str_value(&str, wmap_ui_mode_info[WMAP_UI_MODE_WORLD].field_68);
+        // Bound both map art names.
+        map_parse_field(&str, ',', NULL, wmap_ui_mode_info[WMAP_UI_MODE_WORLD].field_68, sizeof(wmap_ui_mode_info[WMAP_UI_MODE_WORLD].field_68));
 
         if (!wmTileArtLock(0)) {
             tig_debug_printf("wmap_load_worldmap_info: ERROR: wmTileArtLockMode failed!\n");
@@ -1398,7 +1399,7 @@ bool wmap_load_worldmap_info(void)
         wmTileArtUnlock(0);
         wmTileArtUnload(0);
 
-        tig_str_parse_named_str_value(&str, "ZoomedName:", wmap_ui_mode_info[WMAP_UI_MODE_WORLD].str);
+        map_parse_field(&str, ',', "ZoomedName:", wmap_ui_mode_info[WMAP_UI_MODE_WORLD].str, sizeof(wmap_ui_mode_info[WMAP_UI_MODE_WORLD].str));
 
         wmap_ui_map_keyed_to = 0;
         if (tig_str_parse_named_value(&str, "MapKeyedTo:", &map_keyed_to)) {
