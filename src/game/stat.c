@@ -358,6 +358,11 @@ int stat_level_get(int64_t obj, int stat)
     // Obtain base value.
     value = stat_base_get(obj, stat);
 
+    // Adding years on raw reads baked them in on write-back.
+    if (stat == STAT_AGE && uap_fixes_enabled()) {
+        value += timeevent_current_datetime().days / 360;
+    }
+
     switch (stat) {
     case STAT_SPEED:
         // Check if Tempus Fugit is active.
@@ -909,10 +914,7 @@ int stat_level_min(int64_t obj, int stat)
             // UAP (0x5B51C4): "CN1 doesn't result in heal rate of 0 anymore."
             return 1;
         case STAT_AGE:
-            // UAP (0x5B51F8): the floor of 20 goes away. This is the companion
-            // to the aging change in `obj_arrayfield_int32_get` - with elapsed
-            // years added on every read, a base age is no longer the character's
-            // apparent age and has no reason to be held at adulthood.
+            // UAP (0x5B51F8): the floor of 20 goes away; children can age too.
             return 0;
         default:
             break;

@@ -919,8 +919,64 @@ TEST(a_large_ammo_stack_is_weighed_before_narrowing)
     obj_harness_destroy(ammo);
 }
 
+static bool reload_age_fixture(int64_t* pc)
+{
+    const char* path = "./age.pro";
+    TigFile* file = tig_file_fopen(path, "wb");
+    if (file == NULL) {
+        return false;
+    }
+
+    bool saved = obj_write(file, *pc);
+    tig_file_fclose(file);
+    file = tig_file_fopen(path, "rb");
+    if (!saved || file == NULL) {
+        if (file != NULL) {
+            tig_file_fclose(file);
+        }
+        remove(path);
+        return false;
+    }
+
+    int64_t loaded;
+    bool ok = obj_read(file, &loaded);
+    tig_file_fclose(file);
+    remove(path);
+    if (ok) {
+        obj_harness_destroy(*pc);
+        *pc = loaded;
+    }
+    return ok;
+}
+
+TEST(age_is_derived_once_even_after_writing_the_base_back_and_reloading)
+{
+    DateTime saved = timeevent_current_datetime();
+    int64_t pc = obj_harness_create_proto(OBJ_TYPE_PC);
+    settings_init(&settings, "unused");
+    feature_init();
+    settings_set_value(&settings, feature_key(FEATURE_UAP_FIXES), 1);
+    stat_base_set(pc, STAT_AGE, 24);
+
+    for (int year = 1; year <= 2; year++) {
+        timeevent_time[TIME_TYPE_GAME_TIME].days = year * 360;
+        CHECK_INT(stat_level_get(pc, STAT_AGE), 24 + year);
+        CHECK_INT(stat_base_get(pc, STAT_AGE), 24);
+        stat_base_set(pc, STAT_AGE, stat_base_get(pc, STAT_AGE));
+        CHECK(reload_age_fixture(&pc));
+        CHECK_INT(stat_level_get(pc, STAT_AGE), 24 + year);
+    }
+
+    settings_set_value(&settings, feature_key(FEATURE_UAP_FIXES), 0);
+    CHECK_INT(stat_level_get(pc, STAT_AGE), 24);
+    timeevent_time[TIME_TYPE_GAME_TIME] = saved;
+    settings_exit(&settings);
+    obj_harness_destroy(pc);
+}
+
 void test_compare_fixes_suite(void)
 {
+    RUN(age_is_derived_once_even_after_writing_the_base_back_and_reloading);
     RUN(a_large_ammo_stack_is_weighed_before_narrowing);
     RUN(a_sleeping_wanderer_gets_up_near_the_day_standpoint);
     RUN(poison_reschedules_without_blood_on_a_switched_off_victim);
