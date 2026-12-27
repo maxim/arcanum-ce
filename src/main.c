@@ -1014,8 +1014,11 @@ void main_loop(void)
                         }
 
                         mainmenu_ui_feedback_loading();
-                        mainmenu_ui_quick_load();
-                        mainmenu_ui_feedback_loading_completed();
+                        if (mainmenu_ui_quick_load()) {
+                            mainmenu_ui_feedback_loading_completed();
+                        } else if (mainmenu_ui_is_active() && !mainmenu_ui_handle()) {
+                            return; // A damaged archive opened the load screen.
+                        }
                         break;
                     }
                     case SDL_SCANCODE_F11:

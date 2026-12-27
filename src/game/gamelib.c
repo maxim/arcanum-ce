@@ -1948,7 +1948,11 @@ bool gamelib_saveinfo_load(const char* name, GameSaveInfo* save_info)
     } while (0);
 
     tig_file_fclose(stream);
-
+    // The thumbnail can have loaded before the damaged field.
+    if (!success) {
+        gamelib_saveinfo_exit(save_info);
+        save_info->thumbnail_video_buffer = NULL;
+    }
     return success;
 }
 

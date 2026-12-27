@@ -2838,15 +2838,12 @@ void mainmenu_ui_options_tab_switch(int a1)
 //
 // Call it after the screen is built and displayed. Called mid-construction it
 // draws over a half-torn-down screen.
-static void mainmenu_ui_report_blocked_savelist(int num)
+// Unreadable individual slots need the same visible error.
+static void mainmenu_ui_save_error(int num)
 {
     MesFileEntry mes_file_entry;
     TigWindowModalDialogInfo modal_info;
     TigWindowModalDialogChoice choice;
-
-    if (!gamelib_slot_recovery_blocked_get()) {
-        return;
-    }
 
     mes_file_entry.num = num;
     mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
@@ -2963,7 +2960,7 @@ void mainmenu_ui_load_game_create(void)
     scrollbar_ui_control_redraw(mainmenu_ui_scrollbar);
     tig_window_display();
 
-    mainmenu_ui_report_blocked_savelist(5001); // "Save Game Corrupt!  Load Failed!"
+    if (gamelib_slot_recovery_blocked_get()) mainmenu_ui_save_error(5001); // "Save Game Corrupt!  Load Failed!"
 }
 
 // NOTE: Body identical to 0x541D40 (`mainmenu_ui_options_close_game_screens`)
@@ -3014,6 +3011,30 @@ void mainmenu_ui_scrollbar_refresh_rect(TigRect* rect)
     main_menu_window_info[mainmenu_ui_window_type]->refresh_func(NULL);
 }
 
+// Continue is still opening; F9 has no menu yet. If an archive
+// failed after reset, Back must go to the title, not the empty shop map.
+static void mainmenu_ui_load_failed(void)
+{
+    if (!mainmenu_ui_active) mainmenu_ui_start(MM_TYPE_IN_PLAY);
+    bool opening = mainmenu_ui_window_type == MM_WINDOW_LAST_SAVE_GAME;
+    bool reset = !mainmenu_ui_outside_game
+        && (player_get_local_pc_obj() == OBJ_HANDLE_NULL || map_current_map() == map_by_type(MAP_TYPE_SHOPPING_MAP));
+    if (reset || mainmenu_ui_window_type != MM_WINDOW_LOAD_GAME) {
+        mainmenu_ui_close(false);
+        if (reset) {
+            mainmenu_ui_outside_game = true;
+            mainmenu_ui_type = MM_TYPE_DEFAULT;
+            mainmenu_ui_num_windows = 0;
+            mainmenu_ui_push_window_stack(MM_WINDOW_MAINMENU);
+        }
+        mainmenu_ui_load_game_window_info.selected_index = -1; // Show the newest, not last visit's selection.
+        mainmenu_ui_load_game_create();
+        if (!opening) mainmenu_ui_push_window_stack(MM_WINDOW_LOAD_GAME);
+        if (gamelib_slot_recovery_blocked_get()) return; // Already reported.
+    }
+    mainmenu_ui_save_error(5001);
+}
+
 // 0x5422C0
 bool mainmenu_ui_load_game_execute(int btn)
 {
@@ -3027,10 +3048,14 @@ bool mainmenu_ui_load_game_execute(int btn)
         return false;
     }
 
-    strncpy(name, mainmenu_ui_gsl.names[index], 8);
-    name[8] = '\0';
-
-    return mainmenu_ui_load_game_by_name(name);
+    // Never execute a selection whose details failed to load.
+    if (mainmenu_ui_gsi_loaded) {
+        strncpy(name, mainmenu_ui_gsl.names[index], 8);
+        name[8] = '\0';
+        if (mainmenu_ui_load_game_by_name(name)) return true;
+    }
+    mainmenu_ui_load_failed();
+    return false;
 }
 
 // 0x542420
@@ -3551,7 +3576,9 @@ bool mainmenu_ui_quick_load(void)
     }
 
     path = gamelib_last_save_name();
-    if (path[0] == '\0' || !gamelib_saveinfo_load(path, &mainmenu_ui_gsi)) {
+    if (path[0] == '\0') return false;
+    if (!gamelib_saveinfo_load(path, &mainmenu_ui_gsi)) {
+        mainmenu_ui_load_failed();
         return false;
     }
     mainmenu_ui_gsi_loaded = true;
@@ -3565,6 +3592,7 @@ bool mainmenu_ui_quick_load(void)
         mainmenu_ui_gsi_loaded = false;
     }
 
+    if (!rc) mainmenu_ui_load_failed();
     return rc;
 }
 
@@ -3580,7 +3608,7 @@ bool mainmenu_ui_load_game_by_name(const char* name)
         mainmenu_ui_reset();
         player_destroy();
 
-        if (gamelib_load(name)) {
+        if (gamelib_load(name) && player_get_local_pc_obj() != OBJ_HANDLE_NULL) { // Never dismiss into an empty world.
             gamelib_current_mode_name_set(mainmenu_ui_gsi.module_name);
 
             mes_file_entry.num = 5000; // "Game Loaded Successfully."
@@ -3682,7 +3710,7 @@ void mainmenu_ui_save_game_create(void)
 
     tig_window_display();
 
-    mainmenu_ui_report_blocked_savelist(5003); // "Save Game Corrupt!  Save Failed!"
+    if (gamelib_slot_recovery_blocked_get()) mainmenu_ui_save_error(5003); // "Save Game Corrupt!  Save Failed!"
 }
 
 // 0x543580
@@ -4242,8 +4270,8 @@ void mainmenu_ui_last_save_create(void)
 
     mainmenu_ui_window_type = MM_WINDOW_LAST_SAVE_GAME;
     mainmenu_ui_create_window();
-    mainmenu_ui_active = false;
-
+    // Only a successful load may dismiss this menu.
+    bool loaded = false;
     path = gamelib_last_save_name();
     if (path[0] != '\0') {
         if (mainmenu_ui_gsi_loaded) {
@@ -4253,7 +4281,6 @@ void mainmenu_ui_last_save_create(void)
 
         if (gamelib_saveinfo_load(path, &mainmenu_ui_gsi)) {
             mainmenu_ui_gsi_loaded = true;
-            mainmenu_ui_active = true;
 
             rect.x = 0;
             rect.y = 0;
@@ -4274,15 +4301,15 @@ void mainmenu_ui_last_save_create(void)
             tig_window_display();
             strncpy(name, path, 8);
             name[8] = '\0';
-            mainmenu_ui_load_game_by_name(name);
+            loaded = mainmenu_ui_load_game_by_name(name);
 
             if (mainmenu_ui_gsi_loaded) {
                 gamelib_saveinfo_exit(&mainmenu_ui_gsi);
                 mainmenu_ui_gsi_loaded = false;
             }
         }
+        if (!loaded) mainmenu_ui_load_failed();
     } else {
-        mainmenu_ui_active = true;
         mainmenu_ui_close(true);
         mainmenu_ui_skip_window_stack_push = true;
     }
