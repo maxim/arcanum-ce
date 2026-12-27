@@ -14,4 +14,7 @@ bool save_transaction_begin(void);
 bool save_transaction_commit(const char* name, const char* description);
 bool save_transaction_recover(void);
 
+// "Slot" and the lowest free number, for a new save. False if there's none.
+bool save_transaction_free_slot(char name[9]);
+
 #endif

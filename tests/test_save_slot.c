@@ -909,8 +909,32 @@ TEST(overwriting_an_imported_slot_retires_every_old_valid_label)
     end();
 }
 
+TEST(a_new_save_never_takes_a_number_that_is_used)
+{
+    char name[9];
+
+    // Slot0001 is there already.
+    begin(true);
+    CHECK(save_transaction_free_slot(name));
+    CHECK_STR(name, "Slot0000");
+
+    // Neither a save without a number nor a high one hides what's in between.
+    write_text(REPO "/Save/SlotTest.gsi", "metadata");
+    write_text(REPO "/Save/Slot9998Somewhere.gsi", "metadata");
+    write_text(REPO "/Save/Slot0000Crash Site.gsi", "metadata");
+    CHECK(save_transaction_free_slot(name));
+    CHECK_STR(name, "Slot0002");
+
+    // An archive that was left behind would be written over.
+    write_text(REPO "/Save/Slot0002.tfaf", "archive");
+    CHECK(save_transaction_free_slot(name));
+    CHECK_STR(name, "Slot0003");
+    end();
+}
+
 void test_save_slot_suite(void)
 {
+    RUN(a_new_save_never_takes_a_number_that_is_used);
 #ifdef __linux__
     RUN(power_cuts_lose_dirty_writes_during_commit_and_recovery);
     RUN(lookup_errors_preserve_the_pending_generation);

@@ -25,6 +25,7 @@
 #include "game/portrait.h"
 #include "game/proto.h"
 #include "game/reaction.h"
+#include "game/save_transaction.h"
 #include "game/script.h"
 #include "game/snd.h"
 #include "game/stat.h"
@@ -3735,7 +3736,6 @@ bool mainmenu_ui_save_game_execute(int btn)
     const char* name;
     MesFileEntry mes_file_entry;
     UiMessage ui_message;
-    int num;
 
     (void)btn;
 
@@ -3753,44 +3753,12 @@ bool mainmenu_ui_save_game_execute(int btn)
             return false;
         }
     } else {
-        gamelib_savelist_sort(&mainmenu_ui_gsl, GAME_SAVE_LIST_ORDER_NAME, false);
-
-        if (mainmenu_ui_gsl.count > 0) {
-            if (SDL_toupper(mainmenu_ui_gsl.names[0][4]) == 'A') {
-                if (mainmenu_ui_gsl.count > 1
-                    && mainmenu_ui_gsl.names[1] != NULL) {
-                    strncpy(fname, mainmenu_ui_gsl.names[1], 8);
-                    fname[8] = '\0';
-                    num = atoi(&(fname[4])) + 1;
-                    if (num >= 9999) {
-                        return false;
-                    }
-
-                    strcpy(fname, mainmenu_ui_gsl.names[0]);
-                    snprintf(&(fname[4]), sizeof(fname) - 4, "%04d", num);
-                    name = fname;
-                } else {
-                    name = "Slot0000";
-                }
-            } else {
-                if (mainmenu_ui_gsl.names[0] != NULL) {
-                    strncpy(fname, mainmenu_ui_gsl.names[0], 8);
-                    fname[8] = '\0';
-                    num = atoi(&(fname[4])) + 1;
-                    if (num >= 9999) {
-                        return false;
-                    }
-
-                    strcpy(fname, mainmenu_ui_gsl.names[0]);
-                    snprintf(&(fname[4]), sizeof(fname) - 4, "%04d", num);
-                    name = fname;
-                } else {
-                    name = "Slot0000";
-                }
-            }
-        } else {
-            name = "Slot0000";
+        // The original took the number after the first name in the list,
+        // which could be a save that's there, and gave up after 9998.
+        if (!save_transaction_free_slot(fname)) {
+            return false;
         }
+        name = fname;
     }
 
     mainmenu_ui_close_game_screens();

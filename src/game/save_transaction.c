@@ -47,6 +47,22 @@ typedef struct SaveTransaction {
 #define RELABEL_MAGIC 0x32545343u
 static const char* const extensions[] = { "tfai", "tfaf", "bmp", "gsi" };
 
+// "Slot0012Shrouded Hills.gsi" is 12, "SlotTest.gsi" has no number.
+#define SAVE_SLOT_COUNT 10000
+
+static int slot_number(const char* path)
+{
+    int number = 0;
+    int index;
+
+    if (tig_strncasecmp(path, "Slot", 4) != 0) return -1;
+    for (index = 4; index < 8; index++) {
+        if (path[index] < '0' || path[index] > '9') return -1;
+        number = number * 10 + path[index] - '0';
+    }
+    return number;
+}
+
 static bool component_valid(const char* value)
 {
     const unsigned char* p = (const unsigned char*)value;
@@ -164,6 +180,39 @@ static bool remove_if_present(const char* path)
 {
     Presence found = lookup(path);
     return found == ABSENT || (found == PRESENT && tig_file_remove(path) == 0);
+}
+
+// The lowest number that no file uses. A leftover archive counts too, and
+// so does a name we can't read: a new save must never replace anything.
+bool save_transaction_free_slot(char name[9])
+{
+    static bool used[SAVE_SLOT_COUNT];
+    char path[TIG_MAX_PATH];
+    TigFileList list;
+    int slot;
+    int index;
+
+    memset(used, 0, sizeof(used));
+    tig_file_list_create(&list, "save\\slot*.*");
+    for (unsigned int i = 0; i < list.count; i++) {
+        slot = slot_number(list.entries[i].path);
+        if (slot >= 0) used[slot] = true;
+    }
+    tig_file_list_destroy(&list);
+
+    for (slot = 0; slot < SAVE_SLOT_COUNT; slot++) {
+        if (used[slot]) continue;
+
+        // The list is also empty if the folder couldn't be read.
+        snprintf(name, 9, "Slot%04d", slot);
+        for (index = 0; index < 3; index++) {
+            snprintf(path, sizeof(path), "save\\%s.%s", name, extensions[index]);
+            if (lookup(path) != ABSENT) break;
+        }
+        if (index == 3) return true;
+        if (lookup(path) == LOOKUP_FAILED) return false;
+    }
+    return false;
 }
 
 // During a journaled overwrite the old label is backed up for rollback.
