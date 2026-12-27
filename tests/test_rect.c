@@ -436,16 +436,18 @@ TEST(line_intersection_clips_a_line_with_one_end_inside)
     CHECK(line.x2 <= 10);
 }
 
-TEST(line_intersection_misses_a_line_that_crosses_clean_through)
+TEST(line_intersection_includes_only_pixels_inside_the_rectangle)
 {
-    // Documented limitation, tested so it stays documented: a line that passes
-    // all the way through with *neither* end inside is reported as no
-    // intersection. See the scheme in rect.h. This is faithful, not a defect -
-    // the test pins the quirk so a future change to this function has to be
-    // deliberate about it.
     TigRect rect = { 5, 5, 10, 10 };
     TigLine line = { 0, 10, 30, 10 };
-
+    CHECK_INT(tig_line_intersection(&rect, &line), TIG_OK);
+    CHECK_INT(line.x1, 5);
+    CHECK_INT(line.x2, 14);
+    line = (TigLine){ 10, 10, 10, 20 };
+    CHECK_INT(tig_line_intersection(&rect, &line), TIG_OK);
+    CHECK_INT(line.y2, 14);
+    rect.width = 0;
+    line = (TigLine){ 5, 5, 5, 8 };
     CHECK_INT(tig_line_intersection(&rect, &line), TIG_ERR_NO_INTERSECTION);
 }
 
@@ -474,5 +476,5 @@ void test_rect_suite(void)
 
     RUN(line_bounding_box_normalises_direction);
     RUN(line_intersection_clips_a_line_with_one_end_inside);
-    RUN(line_intersection_misses_a_line_that_crosses_clean_through);
+    RUN(line_intersection_includes_only_pixels_inside_the_rectangle);
 }

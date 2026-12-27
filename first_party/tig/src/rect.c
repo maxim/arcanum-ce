@@ -679,8 +679,12 @@ int tig_line_intersection(const TigRect* rect, TigLine* line)
 
     temp_line.x1 = rect->x;
     temp_line.y1 = rect->y;
-    temp_line.x2 = rect->x + rect->width;
-    temp_line.y2 = rect->y + rect->height;
+    // The last pixel is inside the edge.
+    if (rect->width <= 0 || rect->height <= 0) {
+        return TIG_ERR_NO_INTERSECTION;
+    }
+    temp_line.x2 = rect->x + rect->width - 1;
+    temp_line.y2 = rect->y + rect->height - 1;
 
     compute_outcode(x1, y1, &temp_line, &flags1);
     compute_outcode(x2, y2, &temp_line, &flags2);
@@ -691,7 +695,8 @@ int tig_line_intersection(const TigRect* rect, TigLine* line)
             break;
         }
 
-        if (flags1 != 0 && flags2 != 0) {
+        // Both ends can be outside on opposite sides.
+        if ((flags1 & flags2) != 0) {
             break;
         }
 
