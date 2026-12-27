@@ -2304,6 +2304,7 @@ bool inven_ui_message_filter(TigMessage* msg)
                 return true;
             }
         } else if (msg->data.mouse.event == TIG_MESSAGE_MOUSE_RIGHT_BUTTON_UP
+            && intgame_mode_get() != INTGAME_MODE_QUANTITY
             && inven_ui_drag_item_obj == OBJ_HANDLE_NULL
             && (inven_ui_mode == INVEN_UI_MODE_INVENTORY
                 || inven_ui_mode == INVEN_UI_MODE_BARTER
@@ -4060,6 +4061,8 @@ void inven_ui_transfer_item(int64_t item_obj, int64_t target_obj, int new_invent
     int qty_fld;
     int qty;
 
+    // OK belongs to the original stack until confirmed or cancelled.
+    if (intgame_mode_get() == INTGAME_MODE_QUANTITY) return;
     multiplayer_item_reveal(player_get_local_pc_obj(), item_obj);
 
     if (target_obj == inven_ui_drag_source_obj) {

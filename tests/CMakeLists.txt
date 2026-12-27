@@ -158,6 +158,7 @@ target_sources(arcanum-tests PRIVATE
     "test_script.c"
     "test_text_filter.c"
     "test_video.c"
+    "test_quantity_prompt.c"
 )
 
 # The CE half of the emulation differential. Driven by
@@ -1066,9 +1067,11 @@ add_dependencies(arcanum-tests arcanum-art-test-obj)
 # three handles it reads are `static`; `test_compare_fixes.c` sets the handles
 # and calls the check directly.
 set(INVEN_UI_TEST_STATICS
+    inven_ui_transfer_item
     inven_ui_gamble_check
 )
 set(INVEN_UI_TEST_DATA
+    inven_ui_pending_item_obj
     inven_ui_drag_source_obj
     inven_ui_pc_obj
     inven_ui_target_obj
@@ -1313,6 +1316,11 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=mes_get_msg"
     "-Wl,--wrap=tf_add"
     "-Wl,--wrap=combat_observer_attack_started"
+    # test_quantity_prompt: change modes without drawing a window.
+    "-Wl,--wrap=intgame_mode_get"
+    "-Wl,--wrap=intgame_mode_set"
+    "-Wl,--wrap=intgame_refresh_cursor"
+    "-Wl,--wrap=iso_interface_window_set"
     # test_turn_reached: count a turn's side effects, force a load.
     "-Wl,--wrap=gamelib_in_load"
     "-Wl,--wrap=stat_poison_turn_reached"
