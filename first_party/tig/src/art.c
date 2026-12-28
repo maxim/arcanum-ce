@@ -3484,6 +3484,28 @@ static inline int art_blit_gray_level(tig_color_t color)
     return (int)((tig_color_rgb_to_grayscale(color) & tig_color_blue_mask) >> tig_color_blue_shift);
 }
 
+// Flip, from Renaissance b28b99d6: even with #343, the last column or
+// row can sample the next frame. Match the blitters' floating-point steps
+// exactly; rounding the total distance once gives different answers.
+static int art_stretch_span(int count, float ratio, int available)
+{
+    float error = 0.5f;
+    int index = 0;
+    int i;
+
+    for (i = 0; i < count; i++) {
+        if (index >= available) {
+            return i;
+        }
+        error += ratio;
+        while (error > 1.0f) {
+            index++;
+            error -= 1.0f;
+        }
+    }
+    return count;
+}
+
 // 0x505EB0
 int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
 {
@@ -3522,6 +3544,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
     float alpha_horizontal_step;
     uint32_t* mask;
     unsigned int flip;
+    int mirrored_y;
     int src_checkerboard_start_x;
     int src_checkerboard_cur_x;
     int src_checkerboard_cur_y;
@@ -3629,10 +3652,25 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
     // so a scaled sprite cut by the screen edge drew the wrong part of its
     // frame.
     if (stretched) {
+        // Bound reads by the source before destination clipping: a narrow
+        // visible strip can round to zero width and still sample a pixel.
+        int right = src_rect.x + src_rect.width;
+        int bottom = src_rect.y + src_rect.height;
+
         src_rect.x += (int)lrintf((float)(dst_rect.x - tmp_rect.x) * width_ratio);
         src_rect.y += (int)lrintf((float)(dst_rect.y - tmp_rect.y) * height_ratio);
         src_rect.width -= (int)lrintf((float)(tmp_rect.width - dst_rect.width) * width_ratio);
         src_rect.height -= (int)lrintf((float)(tmp_rect.height - dst_rect.height) * height_ratio);
+
+        dst_rect.width = art_stretch_span(dst_rect.width, width_ratio, right - src_rect.x);
+        dst_rect.height = art_stretch_span(dst_rect.height, height_ratio, bottom - src_rect.y);
+        if (dst_rect.width == 0 || dst_rect.height == 0) {
+            tig_video_buffer_unlock(blit_info->dst_video_buffer);
+            return TIG_OK;
+        }
+        if (src_rect.width < 1) {
+            src_rect.width = 1; // The alpha ramps divide by this width.
+        }
     } else {
         src_rect.x += dst_rect.x - tmp_rect.x;
         src_rect.y += dst_rect.y - tmp_rect.y;
@@ -3686,6 +3724,10 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
         }
     }
 
+    // Flip: mirror the stretched row within the frame, not the shortened
+    // rectangle, or clipping the top can start the read before row zero.
+    mirrored_y = (stretched ? height : src_rect.height) - src_rect.y - 1;
+
     // FIX (porting bug #344): the source stipple starts from the mirrored
     // coordinates, the same ones the source pointer starts from
     // (0x506436-0x50644c x, 0x50647c-0x50648a y), and each row restarts x
@@ -3698,11 +3740,11 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
         break;
     case TIG_ART_BLT_FLIP_Y:
         src_checkerboard_start_x = src_rect.x;
-        src_checkerboard_cur_y = src_rect.height - src_rect.y - 1;
+        src_checkerboard_cur_y = mirrored_y;
         break;
     case TIG_ART_BLT_FLIP_X | TIG_ART_BLT_FLIP_Y:
         src_checkerboard_start_x = width - src_rect.x - 1;
-        src_checkerboard_cur_y = src_rect.height - src_rect.y - 1;
+        src_checkerboard_cur_y = mirrored_y;
         break;
     default:
         src_checkerboard_start_x = src_rect.x;
@@ -3723,7 +3765,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
         break;
     case TIG_ART_BLT_FLIP_Y:
         // 0x50647C
-        src_pixels += width * (src_rect.height - src_rect.y - 1) + src_rect.x;
+        src_pixels += width * mirrored_y + src_rect.x;
         src_pitch = -width;
         if (!stretched) {
             src_pitch -= src_rect.width;
@@ -3732,7 +3774,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
         break;
     case TIG_ART_BLT_FLIP_X | TIG_ART_BLT_FLIP_Y:
         // 0x5064BC
-        src_pixels += width * (src_rect.height - src_rect.y - 1) + (width - src_rect.x - 1);
+        src_pixels += width * mirrored_y + (width - src_rect.x - 1);
         src_pitch = -width;
         if (!stretched) {
             src_pitch += src_rect.width;
@@ -3750,10 +3792,6 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
         break;
     }
 
-    // NOTE: Faithful: a stretched blit's error stepping can walk the source
-    // pointer a pixel past its row, and a mirrored or clipped one several rows
-    // past the frame; both versions read whatever lies there (found by the
-    // emulation differential, which had to pad both fixtures to agree).
     if (stretched) {
         float width_error;
         float height_error;
@@ -5828,6 +5866,20 @@ int tig_art_cache_entry_index_get(tig_art_id_t art_id)
     tig_art_cache_check_fullness();
 
     if (!tig_art_cache_find(path, &cache_entry_index)) {
+        // Flip, from lu4nik 5e40ef12: a failed resize must leave the cache
+        // intact. Reserve once so we don't mistake it for a missing file.
+        if (tig_art_cache_entries_length == tig_art_cache_entries_capacity - 1) {
+            int capacity = tig_art_cache_entries_capacity + 32;
+            TigArtCacheEntry* entries = (TigArtCacheEntry*)REALLOC(tig_art_cache_entries,
+                sizeof(TigArtCacheEntry) * capacity);
+            if (entries == NULL) {
+                tig_debug_printf("Art cache: no memory for %d entries\n", capacity);
+                return -1;
+            }
+            tig_art_cache_entries = entries;
+            tig_art_cache_entries_capacity = capacity;
+        }
+
         if (!tig_art_cache_entry_load(art_id, path, cache_entry_index)) {
             tig_debug_printf("ART LOAD FAILURE!!! Trying to load %s\n", path);
 
@@ -5836,6 +5888,10 @@ int tig_art_cache_entry_index_get(tig_art_id_t art_id)
                 return -1;
             }
         }
+
+        // Flip, from lu4nik 5e40ef12: the slot is sorted by the requested
+        // path. Keeping badart.art here loaded another copy on every draw.
+        strcpy(tig_art_cache_entries[cache_entry_index].path, path);
     }
 
     tig_art_cache_entries[cache_entry_index].time = tig_ping_timestamp;
@@ -6070,12 +6126,6 @@ bool tig_art_cache_entry_load(tig_art_id_t art_id, const char* path, int cache_e
     int frame;
     int offset;
 
-    if (tig_art_cache_entries_length == tig_art_cache_entries_capacity - 1) {
-        tig_art_cache_entries_capacity += 32;
-        tig_art_cache_entries = (TigArtCacheEntry*)REALLOC(tig_art_cache_entries,
-            sizeof(TigArtCacheEntry) * tig_art_cache_entries_capacity);
-    }
-
     memmove(&(tig_art_cache_entries[cache_entry_index + 1]),
         &(tig_art_cache_entries[cache_entry_index]),
         sizeof(TigArtCacheEntry) * (tig_art_cache_entries_length - cache_entry_index));
@@ -6083,7 +6133,6 @@ bool tig_art_cache_entry_load(tig_art_id_t art_id, const char* path, int cache_e
     art = &(tig_art_cache_entries[cache_entry_index]);
 
     memset(art, 0, sizeof(TigArtCacheEntry));
-    strcpy(art->path, path);
 
     rc = tig_art_file_read(art_id,
         path,
