@@ -258,6 +258,11 @@ static void check_generation(bool is_new, bool old_exists)
 }
 
 #include "game/sector.h"
+#include "game/location.h"
+#include "game/object.h"
+#include "game/script.h"
+
+extern void script_release_focus_objs(ScriptFocusObject type, ObjectList* objects);
 
 static bool sector_fixture;
 static int loads;
@@ -305,8 +310,14 @@ TEST(sector_failures_retain_the_dirty_copy_for_retry)
     loads = 0;
     unsigned int capacity = sector_cache_capacity;
     sector_cache_capacity = 1;
-    CHECK(sector_lock(1, &sector));
-    CHECK(sector_unlock(1));
+    // An empty portal search locks sector 1. If the script leaves it locked,
+    // flush skips the failing writer and incorrectly reports a successful save.
+    LocRect rect = { 64, 1, 65, 2 };
+    ObjectList matches;
+    object_list_rect(&rect, OBJ_TM_PORTAL, &matches);
+    CHECK(matches.head == NULL);
+    CHECK_INT(matches.num_sectors, 1);
+    script_release_focus_objs(SFO_ANY_PORTAL_IN_VICINITY, &matches);
     if (sector_lock(2, &sector)) sector_unlock(2);
     CHECK_INT(loads, 1);
     CHECK(!sector_flush(0));

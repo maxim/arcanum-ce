@@ -3943,7 +3943,9 @@ void script_release_focus_objs(ScriptFocusObject type, ObjectList* l)
     case SFO_ANY_PORTAL_IN_VICINITY:
     case SFO_EVERY_ITEM_IN_VICINITY:
     case SFO_ANY_ITEM_IN_VICINITY:
-        if (l->head != NULL) {
+        // Flip, from adraenor 1252c55d: even a search with no matches can
+        // hold sectors that saving and changing maps need to flush.
+        if (l->head != NULL || l->num_sectors > 0) {
             object_list_destroy(l);
         }
         break;

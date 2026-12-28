@@ -904,6 +904,7 @@ set(SCRIPT_TEST_STATICS
     cache_find
     # The group focus's bound (card HW1).
     script_resolve_focus_obj
+    script_release_focus_objs
 )
 set(SCRIPT_TEST_DATA
     script_global_vars
