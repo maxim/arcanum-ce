@@ -28,6 +28,7 @@
 #include "game/spell.h"
 #include "game/name.h"
 #include "game/stat.h"
+#include "game/timeevent.h"
 #include "obj_harness.h"
 #include "test_harness.h"
 
@@ -535,10 +536,45 @@ TEST(a_drop_that_fails_costs_nothing)
     obj_harness_destroy(pc);
 }
 
+static DateTime due;
+static int restocks;
+
+static bool count_restock(TimeEvent* event)
+{
+    restocks++;
+    if (event->params[0].object_value == actor) {
+        CHECK(event->datetime.value == due.value);
+    }
+    return false;
+}
+
+TEST(revisiting_a_shop_keeps_its_restock_deadline)
+{
+    actor = obj_harness_create_proto(OBJ_TYPE_CONTAINER);
+    int64_t other = obj_harness_create_proto(OBJ_TYPE_CONTAINER);
+    obj_field_int32_set(actor, OBJ_F_CONTAINER_INVENTORY_SOURCE, 1);
+    obj_field_int32_set(other, OBJ_F_CONTAINER_INVENTORY_SOURCE, 1);
+    // The first shop is almost due. The second uses the same stock list.
+    TimeEvent event = { .type = TIMEEVENT_TYPE_NPC_RESPAWN };
+    event.params[0].object_value = actor;
+    DateTime delay = { .milliseconds = 1000 };
+    CHECK(timeevent_add_delay_at(&event, &delay, &due));
+    item_inventory_respawn_schedule(actor);
+    item_inventory_respawn_schedule(other);
+    restocks = 0;
+    timeevent_any(TIMEEVENT_TYPE_NPC_RESPAWN, count_restock);
+    CHECK_INT(restocks, 2);
+    timeevent_clear_all_typed(TIMEEVENT_TYPE_NPC_RESPAWN);
+    obj_harness_destroy(other);
+    obj_harness_destroy(actor);
+    actor = 0;
+}
+
 void test_imports_suite(void)
 {
     RUN(a_drop_that_fails_costs_nothing);
     RUN(a_shop_opens_though_its_gold_can_not_move);
+    RUN(revisiting_a_shop_keeps_its_restock_deadline);
     RUN(a_queued_conversation_stops_when_the_speaker_is_attacked);
     RUN(uap_uses_classic_plate_and_keeps_walking_shields);
     RUN(mastery_quotes_the_fatigue_that_the_spell_charges);

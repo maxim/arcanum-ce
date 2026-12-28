@@ -2537,7 +2537,11 @@ void item_inventory_respawn_schedule(int64_t obj)
     inven_source_obj = item_inventory_source(obj);
     if (inven_source_obj != OBJ_HANDLE_NULL) {
         item_respawn_test_obj = obj;
-        timeevent_clear_all_ex(TIMEEVENT_TYPE_NPC_RESPAWN, item_inventory_respawn_timeevent_match);
+        // Flip, from adraenor 4730f5a6: reopening the shop must not push
+        // the same restock another 12–24 hours into the future.
+        if (timeevent_any(TIMEEVENT_TYPE_NPC_RESPAWN, item_inventory_respawn_timeevent_match)) {
+            return;
+        }
         timeevent.type = TIMEEVENT_TYPE_NPC_RESPAWN;
         timeevent.params[0].object_value = obj;
 
