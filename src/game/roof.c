@@ -659,7 +659,10 @@ bool roof_is_covered_xy(int64_t x, int64_t y, bool check_faded)
 {
     int64_t loc;
 
-    location_at(x, y, &loc);
+    // Flip, from Renaissance 8dfc5fe2: off the map there's no roof and loc is unset.
+    if (!location_at(x, y, &loc)) {
+        return false;
+    }
     return roof_is_covered_loc(loc, check_faded);
 }
 

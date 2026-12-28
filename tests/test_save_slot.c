@@ -262,6 +262,7 @@ static void check_generation(bool is_new, bool old_exists)
 #include "game/object.h"
 #include "game/script.h"
 
+extern void check_light_sectors(void);
 extern void script_release_focus_objs(ScriptFocusObject type, ObjectList* objects);
 
 static bool sector_fixture;
@@ -307,6 +308,7 @@ TEST(sector_failures_retain_the_dirty_copy_for_retry)
 
     sector_load_func = fake_sector_load;
     sector_save_func = reject_sector_write;
+    check_light_sectors();
     loads = 0;
     unsigned int capacity = sector_cache_capacity;
     sector_cache_capacity = 1;

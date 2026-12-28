@@ -1201,6 +1201,9 @@ void sector_art_cache_disable(void)
 void sector_enumerate(SectorEnumerateFunc func)
 {
     unsigned int index;
+    // Flip: a day/night update can free an object light and walk the sectors
+    // again. Keep locks disabled until the outer walk is finished.
+    bool was_enumerating = in_sector_enumerate;
 
     in_sector_enumerate = true;
 
@@ -1214,7 +1217,7 @@ void sector_enumerate(SectorEnumerateFunc func)
         }
     }
 
-    in_sector_enumerate = false;
+    in_sector_enumerate = was_enumerating;
 }
 
 // 0x4D10C0

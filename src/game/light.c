@@ -325,10 +325,32 @@ void light_buffers_unlock(void)
     }
 }
 
+// Flip, from Renaissance 8dfc5fe2: an off-map corner leaves the location
+// unset. Starting the light grid there could hang the draw loop. Extend
+// the same 40 x 20 sample grid past the map, including left and above it.
+static void light_anchor_xy(int64_t sx, int64_t sy, int64_t* x, int64_t* y)
+{
+    int64_t loc;
+    int64_t origin_x;
+    int64_t origin_y;
+    int64_t dx;
+    int64_t dy;
+
+    if (location_at(sx, sy, &loc)) {
+        location_xy(loc, x, y);
+        return;
+    }
+
+    location_xy(LOCATION_MAKE(0, 0), &origin_x, &origin_y);
+    dx = (sx - origin_x) % 40;
+    dy = (sy - origin_y) % 20;
+    *x = sx - (dx < 0 ? dx + 40 : dx);
+    *y = sy - (dy < 0 ? dy + 20 : dy);
+}
+
 // 0x4D8350
 void light_draw(GameDrawInfo* draw_info)
 {
-    int64_t center_loc;
     int64_t cx;
     int64_t cy;
 
@@ -340,8 +362,7 @@ void light_draw(GameDrawInfo* draw_info)
         return;
     }
 
-    location_at(light_iso_content_rect.width / 2, light_iso_content_rect.height / 2, &center_loc);
-    location_xy(center_loc, &cx, &cy);
+    light_anchor_xy(light_iso_content_rect.width / 2, light_iso_content_rect.height / 2, &cx, &cy);
     cx += 40;
     cy += 20;
 
@@ -648,15 +669,33 @@ bool light_write_dif(TigFile* stream, Light* light)
     return light_write(stream, light);
 }
 
+// Flip, from Renaissance 8dfc5fe2: before freeing an object light, drop
+// even duplicate or misplaced entries. Draw and save both read these lists.
+static Light* light_being_removed;
+
+static bool light_remove_from_sector(Sector* sector)
+{
+    while (sector_light_list_remove(&sector->lights, light_being_removed)) {
+    }
+    return true;
+}
+
 // 0x4D9510
 void light_sector_list_remove(Light* light)
 {
     int64_t sector_id;
     Sector* sector;
 
+    if (!light_is_unattached(light)) {
+        // The sweep includes the current sector. No lock or load is needed.
+        light_being_removed = light;
+        sector_enumerate(light_remove_from_sector);
+        light_being_removed = NULL;
+        return;
+    }
+
     sector_id = sector_id_from_loc(light->loc);
-    if (light_is_unattached(light) || sector_loaded(sector_id)) {
-        sector_lock(sector_id, &sector);
+    if (sector_lock(sector_id, &sector)) {
         sector_light_list_remove(&(sector->lights), light);
         sector_unlock(sector_id);
     }
@@ -1627,8 +1666,10 @@ void light_move(Light* light, int64_t loc, int offset_x, int offset_y)
             light_set_offset(light, offset_x, offset_y);
         }
     } else {
-        if (v1 || sector_loaded(new_sector_id)) {
-            sector_lock(old_sector_id, &sector);
+        // Flip, from Renaissance 8dfc5fe2: the crossed checks left a light
+        // behind on teleport and loaded its destination just to add it twice.
+        // Loading a sector already lists the lights of the objects there.
+        if ((v1 || sector_loaded(old_sector_id)) && sector_lock(old_sector_id, &sector)) {
             sector_light_list_remove(&(sector->lights), light);
             sector_unlock(old_sector_id);
         }
@@ -1636,8 +1677,7 @@ void light_move(Light* light, int64_t loc, int offset_x, int offset_y)
         light_set_location(light, loc);
         light_set_offset(light, offset_x, offset_y);
 
-        if (v1 || sector_loaded(old_sector_id)) {
-            sector_lock(new_sector_id, &sector);
+        if ((v1 || sector_loaded(new_sector_id)) && sector_lock(new_sector_id, &sector)) {
             sector_light_list_add(&(sector->lights), light);
             sector_unlock(new_sector_id);
         }
@@ -2446,7 +2486,6 @@ void light_render_internal(GameDrawInfo* draw_info)
     Light* light;
     bool art_anim_data_loaded;
     TigArtAnimData art_anim_data;
-    int64_t loc;
     int64_t loc_x;
     int64_t loc_y;
 
@@ -2493,8 +2532,7 @@ void light_render_internal(GameDrawInfo* draw_info)
                                 tig_art_anim_data(light->art_id, &art_anim_data);
                             }
 
-                            location_at(rect_node->rect.x, rect_node->rect.y, &loc);
-                            location_xy(loc, &loc_x, &loc_y);
+                            light_anchor_xy(rect_node->rect.x, rect_node->rect.y, &loc_x, &loc_y);
 
                             int max_x = rect_node->rect.x + rect_node->rect.width - 1;
                             int max_y = rect_node->rect.y + rect_node->rect.height - 1;
