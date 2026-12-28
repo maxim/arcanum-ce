@@ -105,6 +105,7 @@ void test_obj_id_suite(void);
 void test_reaction_suite(void);
 void test_effect_parse_suite(void);
 #if ARCANUM_TESTS_GNU_LINK
+void test_blackroot_suite(void);
 void test_dialog_conditions_suite(void);
 void test_out_of_range_lines_suite(void);
 #endif
@@ -238,6 +239,7 @@ int main(void)
     test_reaction_suite();
     test_effect_parse_suite();
 #if ARCANUM_TESTS_GNU_LINK
+    test_blackroot_suite();
     test_dialog_conditions_suite();
     test_out_of_range_lines_suite();
 #endif

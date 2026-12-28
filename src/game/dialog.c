@@ -8,9 +8,11 @@
 #include "game/ai.h"
 #include "game/anim.h"
 #include "game/area.h"
+#include "game/blackroot.h"
 #include "game/critter.h"
 #include "game/item.h"
 #include "game/magictech.h"
+#include "game/map.h"
 #include "game/mes.h"
 #include "game/newspaper.h"
 #include "game/player.h"
@@ -1426,6 +1428,14 @@ static bool dialog_option_qualifies(DialogState* a1, DialogFileEntry* entry,
     if (!((entry->iq < 0 && intelligence <= -entry->iq)
             || (entry->iq >= 0 && intelligence >= entry->iq))) {
         return false;
+    }
+
+    // Flip, from xojltoh e94a41a3: old saves can have any guard count, even 6 with guards alive.
+    char rest[128];
+    if (blackroot_guard_reply(a1->script_num, entry->num, entry->response_val, entry->conditions, rest, sizeof(rest))) {
+        char* save_path;
+        map_paths(NULL, &save_path);
+        return dialog_check_conditions(a1, rest) && blackroot_guards_dead(save_path);
     }
 
     return entry->conditions == NULL || dialog_check_conditions(a1, entry->conditions);

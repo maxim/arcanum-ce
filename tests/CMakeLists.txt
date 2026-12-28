@@ -143,6 +143,7 @@ target_sources(arcanum-tests PRIVATE
     "test_turn_reached.c"
     "test_compare_fixes.c"
     "test_imports.c"
+    "test_blackroot.c"
     "test_dialog_conditions.c"
     "test_dialog_options.c"
     "test_out_of_range_lines.c"

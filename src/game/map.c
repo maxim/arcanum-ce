@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 #include "game/anim.h"
+#include "game/blackroot.h"
 #include "game/ce_mods.h"
 #include "game/critter.h"
 #include "game/description.h"
@@ -731,6 +732,8 @@ bool map_open(const char* base_path, const char* save_path, bool a3)
     tig_debug_printf("map_open: map_load_postprocess()...");
     tig_timer_now(&timestamp);
     map_load_postprocess();
+    // Flip, from xojltoh e94a41a3: repair the death script after applying saved changes.
+    if (!map_editor) blackroot_repair_guard();
     duration = tig_timer_elapsed(timestamp);
     tig_debug_printf("done.  Time (ms): %d\n", duration);
 

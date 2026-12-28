@@ -65,6 +65,8 @@ set(SRCS
     "src/game/area.h"
     "src/game/background.c"
     "src/game/background.h"
+    "src/game/blackroot.c"
+    "src/game/blackroot.h"
     "src/game/bless.c"
     "src/game/bless.h"
     "src/game/brightness.c"
