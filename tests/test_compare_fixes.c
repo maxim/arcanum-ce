@@ -854,7 +854,7 @@ void __real_object_list_location(int64_t loc, unsigned int flags, ObjectList* li
 void __wrap_object_list_location(int64_t loc, unsigned int flags, ObjectList* list)
 {
     extern bool test_trap_tile(int64_t loc, ObjectList* list);
-    if (flags == OBJ_TM_TRAP && test_trap_tile(loc, list)) return;
+    if ((flags == OBJ_TM_TRAP || flags == OBJ_TM_CRITTER) && test_trap_tile(loc, list)) return;
     if (sleeper == OBJ_HANDLE_NULL || flags != OBJ_TM_SCENERY) {
         __real_object_list_location(loc, flags, list);
         return;

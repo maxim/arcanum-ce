@@ -633,6 +633,9 @@ set(ANIM_TEST_STATICS
     anim_cannot_open_portal
     anim_can_jump_window
     anim_check_next_step
+    anim_next_step_blocked
+    anim_set_path_flags
+    anim_tile_is_taken
 )
 set(ANIM_TEST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/anim_globalized.o")
 set(_anim_globalize_args "")

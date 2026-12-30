@@ -307,13 +307,16 @@ static int64_t trap;
 static int64_t tile;
 bool anim_check_next_step(AnimRunInfo* run, int64_t obj, int64_t loc);
 
+static int64_t standing;
+
+// What lies or stands on `tile`, and nothing anywhere else.
 bool test_trap_tile(int64_t loc, ObjectList* list)
 {
-    if (!trap) return false;
+    if (!trap && !standing) return false;
     object_list_followers(actor, list);
     if (loc == tile) {
         list->head = object_node_create();
-        list->head->obj = trap;
+        list->head->obj = trap ? trap : standing;
         list->head->next = NULL;
     }
     return true;
@@ -356,6 +359,71 @@ TEST(the_party_stops_before_a_known_trap_even_on_a_fallback_path)
     obj_harness_destroy(trap);
     trap = 0;
     obj_harness_destroy(follower);
+    obj_harness_destroy(actor);
+    actor = 0;
+    location_limits_set(x, y);
+}
+
+bool anim_next_step_blocked(AnimRunInfo* run);
+bool anim_set_path_flags(PathCreateInfo* path, bool a2);
+bool anim_tile_is_taken(int64_t obj, int64_t loc);
+
+// Two enemies who walk up in the same turn used to end it on one tile.
+TEST(nobody_ends_a_turn_where_somebody_else_stands)
+{
+    int64_t x, y;
+    location_limits_get(&x, &y);
+    location_limits_set(100, 100);
+    actor = living(OBJ_TYPE_NPC);
+    standing = living(OBJ_TYPE_NPC);
+    int turns = combat_turn_based_active;
+    int64_t start = location_make(50, 50);
+    int64_t goal, corner, beyond;
+    CHECK(location_in_dir(start, 4, &goal));
+    CHECK(location_in_dir(start, 5, &corner));
+    CHECK(location_in_dir(corner, 4, &beyond));
+
+    tile = goal;
+    combat_turn_based_active = true;
+    CHECK(!combat_critter_is_combat_mode_active(actor)); // as when an enemy walks up
+    CHECK(anim_tile_is_taken(actor, goal));
+    CHECK(!anim_tile_is_taken(actor, corner));
+    CHECK(!anim_tile_is_taken(standing, goal)); // nobody is in their own way
+    // Their way has to lead around the others too, or they'd try the same step forever.
+    PathCreateInfo way = { .obj = actor };
+    CHECK(!combat_turn_based_critter_can_fastforward(actor));
+    CHECK(anim_set_path_flags(&way, true));
+    CHECK_INT(way.flags & PATH_FLAG_0x0010, 0);
+    combat_turn_based_active = false;
+    CHECK(anim_set_path_flags(&way, true));
+    CHECK_INT(way.flags & PATH_FLAG_0x0010, PATH_FLAG_0x0010);
+    CHECK(!anim_tile_is_taken(actor, goal)); // in real time they pass through each other
+    combat_turn_based_active = true;
+
+    // The last step, straight ahead. Whoever stands behind the corner that it crosses
+    // isn't in the way, and stopping there would leave two of them on the corner.
+    AnimRunInfo run = { 0 };
+    run.params[0].obj = actor;
+    run.cur_stack_data = &run.goals[0];
+    run.path.max = 1;
+    run.path.rotations[0] = 4;
+    run.extra_target_tile = goal;
+    test_obj_find_move_off = true;
+    tile = beyond;
+    obj_field_int64_set(actor, OBJ_F_LOCATION, corner);
+    CHECK(!anim_next_step_blocked(&run));
+    tile = goal;
+    obj_field_int64_set(actor, OBJ_F_LOCATION, start);
+    CHECK(anim_next_step_blocked(&run));
+    test_obj_find_move_off = false;
+
+    obj_field_int32_set(standing, OBJ_F_HP_DAMAGE, 32000);
+    CHECK(critter_is_dead(standing));
+    CHECK(!anim_tile_is_taken(actor, goal));
+
+    combat_turn_based_active = turns;
+    obj_harness_destroy(standing);
+    standing = 0;
     obj_harness_destroy(actor);
     actor = 0;
     location_limits_set(x, y);
@@ -579,6 +647,7 @@ void test_imports_suite(void)
     RUN(uap_uses_classic_plate_and_keeps_walking_shields);
     RUN(mastery_quotes_the_fatigue_that_the_spell_charges);
     RUN(the_party_stops_before_a_known_trap_even_on_a_fallback_path);
+    RUN(nobody_ends_a_turn_where_somebody_else_stands);
     RUN(a_separated_follower_is_hidden_until_its_map_returns);
     RUN(dismissing_a_stale_familiar_keeps_the_last_companion);
     RUN(an_empty_ammo_stack_is_not_an_ingredient);
