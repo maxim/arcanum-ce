@@ -10,11 +10,11 @@
 #define BADART REPO "/art/badart.art"
 #define MOUSE REPO "/art/mouse.art"
 
-static void write_art(const char* path)
+static void write_art_of(const char* path, int frames)
 {
-    // One rotation, one palette, three raw frames. The frames on either
+    // One rotation, one palette, up to three raw frames. The frames on either
     // side make a read past the middle frame visible even without ASan.
-    static const uint32_t header[33] = { TIG_ART_0x01, 10, 8, 1, 0, 0, 0, 0, 3 };
+    const uint32_t header[33] = { TIG_ART_0x01, 10, 8, 1, 0, 0, 0, 0, frames };
     static const uint32_t palette[256] = { 0, 1, 2, 3, 4, 5 };
     static const uint32_t frame[7] = { 2, 2, 4 };
     static const uint8_t pixels[] = { 5, 5, 5, 5, 1, 2, 3, 4, 5, 5, 5, 5 };
@@ -27,11 +27,16 @@ static void write_art(const char* path)
     }
     CHECK_INT(fwrite(header, sizeof(header), 1, stream), 1);
     CHECK_INT(fwrite(palette, sizeof(palette), 1, stream), 1);
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < frames; i++) {
         CHECK_INT(fwrite(frame, sizeof(frame), 1, stream), 1);
     }
-    CHECK_INT(fwrite(pixels, sizeof(pixels), 1, stream), 1);
+    CHECK_INT(fwrite(pixels, 4 * frames, 1, stream), 1);
     CHECK_INT(fclose(stream), 0);
+}
+
+static void write_art(const char* path)
+{
+    write_art_of(path, 3);
 }
 
 TEST(missing_art_is_cached_by_the_requested_path)
@@ -111,6 +116,30 @@ TEST(stretched_art_stops_at_the_frame_edge_after_clipping)
     remove(MOUSE);
 }
 
+// A mod can replace an art by one with fewer frames, while a save still names a later one.
+TEST(an_id_that_names_a_missing_frame_shows_the_first)
+{
+    TigArtFrameData data;
+    tig_art_id_t art_id;
+    uint8_t pixels[4] = { 0 };
+
+    write_art_of(MOUSE, 3);
+    CHECK_INT(tig_art_misc_id_create(TIG_ART_SYSTEM_MOUSE, 0, &art_id), TIG_OK);
+    art_id = tig_art_id_frame_set(art_id, 2);
+    CHECK_INT(tig_art_id_frame_get(art_id), 2);
+    tig_art_flush();
+    write_art_of(MOUSE, 1);
+
+    CHECK_INT(tig_art_frame_data(art_id, &data), TIG_OK);
+    CHECK_INT(data.width, 2);
+    CHECK_INT(data.height, 2);
+    CHECK_INT(tig_art_pixels_copy(art_id, pixels, 2), TIG_OK);
+    CHECK_INT(pixels[0], 5);
+    CHECK_INT(pixels[3], 5);
+    tig_art_flush();
+    remove(MOUSE);
+}
+
 void test_art_cache_suite(void)
 {
     TigInitInfo init = { 0 };
@@ -124,6 +153,7 @@ void test_art_cache_suite(void)
 
     RUN(missing_art_is_cached_by_the_requested_path);
     RUN(stretched_art_stops_at_the_frame_edge_after_clipping);
+    RUN(an_id_that_names_a_missing_frame_shows_the_first);
 
     tig_art_exit();
     tig_palette_exit();
