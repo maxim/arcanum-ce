@@ -6,6 +6,8 @@
 #include <string.h>
 
 #include "game/combat.h"
+#include "game/feature.h"
+#include "game/magictech.h"
 #include "game/spell_rules.h"
 
 #include "test_harness.h"
@@ -210,8 +212,38 @@ TEST(a_grenade_blast_falls_off_fast_and_is_critical_only_near_its_centre)
     CHECK(!spell_rules_is_blast(55));
 }
 
+TEST(harm_limit_only_lowers_initial_damage_when_requested)
+{
+    MagicTechInfo harm = { 0 };
+    MagicTechComponentInfo parts[5] = { 0 };
+    for (int index = 0; index < 5; index++) {
+        parts[index].type = MTC_DAMAGE;
+        parts[index].data.damage.damage_max = 40;
+    }
+    parts[1].data.damage.damage_max = 20;
+    parts[2].type = MTC_HEAL;
+    parts[3].data.damage.damage_min = 35;
+    harm.components[MAGICTECH_ACTION_BEGIN].entries = parts;
+    harm.components[MAGICTECH_ACTION_BEGIN].cnt = 4;
+    harm.components[MAGICTECH_ACTION_END].entries = &parts[4];
+    harm.components[MAGICTECH_ACTION_END].cnt = 1;
+
+    CHECK(!feature_default(FEATURE_HARM_LIMIT));
+    magictech_limit_harm(&harm);
+    CHECK_INT(parts[0].data.damage.damage_max, 40);
+    feature_override(FEATURE_HARM_LIMIT, true);
+    magictech_limit_harm(&harm);
+    feature_clear_overrides();
+    CHECK_INT(parts[0].data.damage.damage_max, 30);
+    CHECK_INT(parts[1].data.damage.damage_max, 20);
+    CHECK_INT(parts[2].data.damage.damage_max, 40);
+    CHECK_INT(parts[3].data.damage.damage_max, 40);
+    CHECK_INT(parts[4].data.damage.damage_max, 40);
+}
+
 void test_spell_rules_suite(void)
 {
+    RUN(harm_limit_only_lowers_initial_damage_when_requested);
     RUN(an_entry_reads_its_ap_cost);
     RUN(a_cost_below_4_or_anything_else_is_refused_whole);
     RUN(an_entry_reads_its_critical);

@@ -348,4 +348,7 @@ FEATURE(FIREARM_EXPERTISE, "firearm expertise", false)
 // itself, for the click path (`intgame_perform_action_on_target`) too.
 FEATURE(BODY_SPELL_TURN_END, "body spell turn end", false)
 
+// Optional balance rule. Applies when loading spells, before combat modifiers.
+FEATURE(HARM_LIMIT, "harm limit", false)
+
 // clang-format on

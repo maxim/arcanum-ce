@@ -347,6 +347,7 @@ extern MagicTechRunInfo* magictech_run_info;
 bool magictech_init(GameInitInfo* init_info);
 void magictech_reset(void);
 bool magictech_post_init(GameInitInfo* init_info);
+void magictech_limit_harm(MagicTechInfo* harm);
 void magictech_exit(void);
 bool magictech_post_save(TigFile* stream);
 bool magictech_post_load(GameLoadInfo* load_info);

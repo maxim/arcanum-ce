@@ -963,7 +963,29 @@ bool magictech_post_init(GameInitInfo* init_info)
         return false;
     }
 
+    magictech_limit_harm(&magictech_spells[SPELL_HARM]);
     return true;
+}
+
+// Limit each initial damage roll, not the final hit. In simulated fights
+// a ceiling of 30 brought Harm's win rate close to a bow's.
+void magictech_limit_harm(MagicTechInfo* harm)
+{
+    const int ceiling = 30;
+    MagicTechComponentList* parts = &harm->components[MAGICTECH_ACTION_BEGIN];
+
+    if (!feature_enabled(FEATURE_HARM_LIMIT)) {
+        return;
+    }
+
+    for (int index = 0; index < parts->cnt; index++) {
+        MagicTechComponentInfo* part = &parts->entries[index];
+        // Don't invert a custom spell's range if its minimum is higher.
+        if (part->type == MTC_DAMAGE && part->data.damage.damage_min <= ceiling
+            && part->data.damage.damage_max > ceiling) {
+            part->data.damage.damage_max = ceiling;
+        }
+    }
 }
 
 // 0x44F1B0
