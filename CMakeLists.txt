@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 3.16)
 
 project(arcanum LANGUAGES C)
 
@@ -36,7 +36,8 @@ add_subdirectory("third_party/zlib" EXCLUDE_FROM_ALL)
 # (tig, the game, the executable, the tests) gets the original's semantics;
 # the third-party libraries above keep their own flags.
 if(NOT MSVC)
-    add_compile_options(-fwrapv -fno-strict-aliasing)
+    # Plain char was signed on x86 but defaults to unsigned on Linux ARM.
+    add_compile_options(-fwrapv -fno-strict-aliasing -fsigned-char)
 endif()
 
 add_subdirectory("first_party/bink_compat" EXCLUDE_FROM_ALL)
@@ -441,6 +442,10 @@ target_link_libraries(arcanum-game PUBLIC
     ${TIG_LIBRARY}
 )
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(arcanum-game PUBLIC m)
+endif()
+
 # Function-entry census: which of the port's functions does play actually reach?
 # Off by default and touching nothing when off. See tests/coverage.c.
 #
@@ -473,8 +478,11 @@ endif()
 
 if(ANDROID)
     add_library(arcanum-ce SHARED)
+elseif(IOS)
+    add_executable(arcanum-ce MACOSX_BUNDLE)
 else()
-    add_executable(arcanum-ce WIN32 MACOSX_BUNDLE)
+    # Desktop builds produce a plain executable, including on macOS.
+    add_executable(arcanum-ce WIN32)
 endif()
 
 target_sources(arcanum-ce PRIVATE
@@ -497,65 +505,34 @@ if(ANDROID)
     enable_language(CXX)
 endif()
 
-if(APPLE)
-    if(IOS)
-        set(RESOURCES
-            "ios/AppIcon.xcassets"
-            "ios/LaunchScreen.storyboard"
-        )
+if(IOS)
+    set(RESOURCES
+        "ios/AppIcon.xcassets"
+        "ios/LaunchScreen.storyboard"
+    )
 
-        target_sources(arcanum-ce PUBLIC ${RESOURCES})
-        set_source_files_properties(${RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+    target_sources(arcanum-ce PUBLIC ${RESOURCES})
+    set_source_files_properties(${RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
 
-        set_target_properties(arcanum-ce PROPERTIES
-            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/ios/Info.plist"
-            XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "AppIcon"
-            XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "com.alexbatalov.arcanum-ce"
-            XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
-        )
+    set_target_properties(arcanum-ce PROPERTIES
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/ios/Info.plist"
+        XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "AppIcon"
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "com.alexbatalov.arcanum-ce"
+        XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
+    )
 
-        set(MACOSX_BUNDLE_BUNDLE_NAME arcanum-ce)
-        set(MACOSX_BUNDLE_DISPLAY_NAME "Arcanum")
-    else()
-        set(RESOURCES
-            "macos/arcanum-ce.icns"
-        )
-
-        target_sources(arcanum-ce PUBLIC ${RESOURCES})
-        set_source_files_properties(${RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
-
-        set_target_properties(arcanum-ce PROPERTIES
-            OUTPUT_NAME "Arcanum Community Edition"
-            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/macos/Info.plist"
-            XCODE_ATTRIBUTE_EXECUTABLE_NAME "arcanum-ce"
-            XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "com.alexbatalov.arcanum-ce"
-        )
-
-        set(MACOSX_BUNDLE_BUNDLE_NAME "Arcanum: Community Edition")
-        set(MACOSX_BUNDLE_ICON_FILE "arcanum-ce.icns")
-    endif()
-
+    set(MACOSX_BUNDLE_BUNDLE_NAME arcanum-ce)
+    set(MACOSX_BUNDLE_DISPLAY_NAME "Arcanum")
     set(MACOSX_BUNDLE_GUI_IDENTIFIER "com.alexbatalov.arcanum-ce")
     set(MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0.0")
     set(MACOSX_BUNDLE_BUNDLE_VERSION "1")
-endif()
 
-if(APPLE)
-    if(IOS)
-        install(TARGETS arcanum-ce DESTINATION "Payload")
+    install(TARGETS arcanum-ce DESTINATION "Payload")
 
-        set(CPACK_GENERATOR "ZIP")
-        set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY OFF)
-        set(CPACK_PACKAGE_FILE_NAME "arcanum-ce")
-        set(CPACK_ARCHIVE_FILE_EXTENSION "ipa")
-    else()
-        install(TARGETS arcanum-ce DESTINATION .)
-
-        set(CPACK_GENERATOR "DragNDrop")
-        set(CPACK_DMG_DISABLE_APPLICATIONS_SYMLINK ON)
-        set(CPACK_PACKAGE_FILE_NAME "Arcanum Community Edition")
-    endif()
-
+    set(CPACK_GENERATOR "ZIP")
+    set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY OFF)
+    set(CPACK_PACKAGE_FILE_NAME "arcanum-ce")
+    set(CPACK_ARCHIVE_FILE_EXTENSION "ipa")
     include(CPack)
 endif()
 
@@ -570,4 +547,12 @@ option(ARCANUM_BUILD_TESTS "Build the unit tests" OFF)
 if(ARCANUM_BUILD_TESTS)
     enable_testing()
     add_subdirectory("tests")
+
+    # GNU objcopy exposes these targets' local symbols to the test suites.
+    # Keep them in optimized builds even when GCC sees no external uses.
+    if(ARCANUM_TESTS_GNU_LINK AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        foreach(target arcanum-game tig)
+            target_compile_options(${target} PRIVATE -fkeep-static-functions -fno-ipa-reference-addressable)
+        endforeach()
+    endif()
 endif()
