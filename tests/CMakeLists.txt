@@ -160,6 +160,7 @@ target_sources(arcanum-tests PRIVATE
     "test_text_filter.c"
     "test_video.c"
     "test_quantity_prompt.c"
+    "test_item_ui.c"
 )
 
 # The CE half of the emulation differential. Driven by
@@ -956,7 +957,9 @@ add_dependencies(arcanum-tests arcanum-script-test-obj)
 # `proto.c` (card FC1 phase 4). `proto_parse_field` (0x49BB70) is `static`;
 # `test_proto.c` pins its Spell Flag case (porting bug #283), the line the
 # elementals' stats in `rules\monster.txt` depend on.
+# `test_item_ui.c` uses the stock item prototypes rather than copied flags.
 set(PROTO_TEST_STATICS
+    proto_init_properties
     proto_parse_field
 )
 set(PROTO_TEST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/proto_globalized.o")
@@ -1317,7 +1320,10 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=mes_get_msg"
     "-Wl,--wrap=tf_add"
     "-Wl,--wrap=combat_observer_attack_started"
-    # test_quantity_prompt: change modes without drawing a window.
+    # test_item_ui: observe the handoff to item use or movement.
+    "-Wl,--wrap=item_use_on_obj"
+    "-Wl,--wrap=anim_goal_use_item_on_obj"
+    # test_quantity_prompt and test_item_ui: change modes without drawing a window.
     "-Wl,--wrap=intgame_mode_get"
     "-Wl,--wrap=intgame_mode_set"
     "-Wl,--wrap=intgame_refresh_cursor"

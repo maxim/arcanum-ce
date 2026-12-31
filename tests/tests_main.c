@@ -88,6 +88,7 @@ void test_window_suite(void);
 #if ARCANUM_TESTS_GNU_LINK
 void test_video_suite(void);
 void test_quantity_prompt_suite(void);
+void test_item_ui_suite(void);
 #endif
 void test_guid_suite(void);
 void test_dialog_shutdown_suite(void);
@@ -227,6 +228,7 @@ int main(void)
 #if ARCANUM_TESTS_GNU_LINK
     test_video_suite();
     test_quantity_prompt_suite();
+    test_item_ui_suite();
 #endif
     test_guid_suite();
     test_dialog_shutdown_suite();

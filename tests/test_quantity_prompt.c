@@ -8,30 +8,31 @@
 extern int64_t inven_ui_drag_source_obj;
 extern int64_t inven_ui_pending_item_obj;
 void inven_ui_transfer_item(int64_t item, int64_t target, int slot, int flags);
-static bool splitting;
-static IntgameMode mode;
+
+// Shared with test_item_ui.c while exercising targeting without a window.
+IntgameMode* test_intgame_mode;
 
 IntgameMode __real_intgame_mode_get(void);
 IntgameMode __wrap_intgame_mode_get(void)
 {
-    return splitting ? mode : __real_intgame_mode_get();
+    return test_intgame_mode != NULL ? *test_intgame_mode : __real_intgame_mode_get();
 }
 bool __real_intgame_mode_set(IntgameMode value);
 bool __wrap_intgame_mode_set(IntgameMode value)
 {
-    if (!splitting) return __real_intgame_mode_set(value);
-    mode = value;
+    if (test_intgame_mode == NULL) return __real_intgame_mode_set(value);
+    *test_intgame_mode = value;
     return true;
 }
 void __real_intgame_refresh_cursor(void);
 void __wrap_intgame_refresh_cursor(void)
 {
-    if (!splitting) __real_intgame_refresh_cursor();
+    if (test_intgame_mode == NULL) __real_intgame_refresh_cursor();
 }
 void __real_iso_interface_window_set(RotatingWindowType type);
 void __wrap_iso_interface_window_set(RotatingWindowType type)
 {
-    if (!splitting) __real_iso_interface_window_set(type);
+    if (test_intgame_mode == NULL) __real_iso_interface_window_set(type);
 }
 
 TEST(a_second_transfer_cannot_replace_the_stack_awaiting_confirmation)
@@ -43,8 +44,8 @@ TEST(a_second_transfer_cannot_replace_the_stack_awaiting_confirmation)
     int64_t stored = obj_harness_create_proto(OBJ_TYPE_GOLD);
     obj_field_int32_set(held, OBJ_F_GOLD_QUANTITY, 40);
     obj_field_int32_set(stored, OBJ_F_GOLD_QUANTITY, 60);
-    splitting = true;
-    mode = INTGAME_MODE_LOOT;
+    IntgameMode mode = INTGAME_MODE_LOOT;
+    test_intgame_mode = &mode;
     inven_ui_drag_source_obj = pc;
     inven_ui_transfer_item(held, chest, 0, 0);
     CHECK_INT(mode, INTGAME_MODE_QUANTITY);
@@ -52,7 +53,7 @@ TEST(a_second_transfer_cannot_replace_the_stack_awaiting_confirmation)
     inven_ui_drag_source_obj = chest;
     inven_ui_transfer_item(stored, pc, 0, 0);
     CHECK(inven_ui_pending_item_obj_get() == held);
-    splitting = false;
+    test_intgame_mode = NULL;
     inven_ui_drag_source_obj = inven_ui_pending_item_obj = 0;
     obj_harness_destroy(stored);
     obj_harness_destroy(held);
