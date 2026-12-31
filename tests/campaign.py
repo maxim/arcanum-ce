@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run under Xvfb with a read-only kit and (optionally) read-only slot backups."""
+"""Run under Xvfb with read-only game data. Use --stock-only for an original installation."""
 import argparse
 import fcntl
 import json
@@ -76,7 +76,9 @@ def round_trip(root, profile, engine, expected, slot=None):
         flags = json.loads(saved['ce-provenance.json'])['features']
         active = {key for key, value in flags.items() if value}
         check(active == expected, f'{profile} feature mismatch: {active ^ expected}')
-        check(json.loads(saved['ce-mods.json'])['desktop_profile'] == profile, 'Wrong saved profile')
+        record = json.loads(saved['ce-mods.json'])
+        check(record['desktop_profile'] == profile and record == json.loads((saves / 'profile.json').read_text()),
+              'Wrong saved profile or rules')
         if slot:
             original = archive(slot)
             previous = json.loads(original['ce-provenance.json'])['features']
@@ -115,7 +117,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('engine', type=Path)
     parser.add_argument('kit', type=Path)
-    parser.add_argument('--backup', type=Path, help='backup with four ordinary slots, not live saves')
+    data = parser.add_mutually_exclusive_group()
+    data.add_argument('--stock-only', action='store_true', help='only original game files; no UAP kit needed')
+    data.add_argument('--backup', type=Path, help='backup with four ordinary slots, not live saves')
     parser.add_argument('--other-layout', type=Path, help='same features but different compiled config and saves')
     args = parser.parse_args()
     engine = args.engine.resolve(strict=True)
@@ -123,7 +127,10 @@ def main():
     # direct raw launch in the control must stay in its disposable folder.
     os.environ.pop('ARCANUM_CE_GAME_DIR', None)
     with TemporaryDirectory() as work:
-        for profile, expected in [('stock', STOCK), ('uap', UAP), ('campaign', CAMPAIGN)]:
+        profiles = [('stock', STOCK)]
+        if not args.stock_only:
+            profiles.extend([('uap', UAP), ('campaign', CAMPAIGN)])
+        for profile, expected in profiles:
             root = Path(work) / profile
             create = [LAUNCH, profile, root, 'create', args.kit]
             run(create)
@@ -157,6 +164,34 @@ def main():
                 (root / 'ce-mods/simultaneous-turns/features.cfg').write_text('harm limit=0\n')
                 run(command, refusal='changed its overrides')
                 print('profile and override refusals OK', flush=True)
+
+        # Exercise both paths to the simultaneous-turns feature: the switch
+        # alone, and opting out of the bundle that normally overrides it.
+        cases = [('stock', ['--enable', 'harm-limit', '--enable', 'simultaneous-turns',
+                            '--enable', 'follower-casting', '--enable', 'follower-healing',
+                            '--enable', 'music-shuffle'],
+                  STOCK | {'harm limit', 'simultaneous npc turns', 'follower casting',
+                           'follower healing', 'combat music shuffle'})]
+        if not args.stock_only:
+            cases.extend([
+                ('uap', ['--enable', 'follower-healing', '--enable', 'level-cap-100'],
+                 UAP | {'follower healing', 'uap level cap 100'}),
+                ('campaign', ['--disable', 'simultaneous-turns', '--disable', 'follower-casting'],
+                 CAMPAIGN - {'simultaneous npc turns', 'follower casting'}),
+            ])
+        for profile, choices, expected in cases:
+            root = Path(work) / f'{profile}-custom'
+            run([LAUNCH, profile, root, 'create', args.kit, *choices])
+            round_trip(root, profile, engine, expected)
+            command = [LAUNCH, profile, root, 'play', engine]
+            run([*command, '--enable', 'harm-limit'], refusal='Unsupported campaign argument')
+            # Change an existing setting, not just a duplicate key.
+            config = root / 'arcanum-desktop.cfg'
+            key = 'follower healing' if profile == 'uap' else 'harm limit'
+            before = config.read_text()
+            check(f'{key}=1' in before, f'Missing {key} in saved config')
+            config.write_text(before.replace(f'{key}=1', f'{key}=0'))
+            run(command, refusal='Profile setting changed')
 
         if args.backup:
             slots = sorted(args.backup.glob('Slot*.tfai'))

@@ -1,0 +1,192 @@
+"""Launcher checks with empty archive stand-ins; no engine, display or game required."""
+import json
+from pathlib import Path
+import re
+import runpy
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+LAUNCH = ROOT / 'tools/campaign'
+SAVES = Path('modules/Arcanum/SaveDesktop')
+CONFIG = 'arcanum-desktop.cfg'
+STOCK = {'log file', 'save scratch in memory', 'body spell turn end'}
+UAP = STOCK | {'uap fixes'}
+OPTIONS = {
+    'harm-limit': 'harm limit',
+    'follower-healing': 'follower healing',
+    'follower-casting': 'follower casting',
+    'simultaneous-turns': 'simultaneous npc turns',
+    'music-shuffle': 'combat music shuffle',
+}
+CAMPAIGN = UAP | (set(OPTIONS.values()) - {'simultaneous npc turns'}) | {
+    'uap level cap 100', 'uap race mod', 'mod main-line-fixes', 'mod simultaneous-turns'}
+
+
+class CampaignRules(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+        self.kit = self.work / 'game'
+        (self.kit / 'Modules').mkdir(parents=True)
+        for name in ('TIG.DAT', 'Arcanum1.dat', 'ARCANUM2.DAT', 'arcanum3.dat', 'Arcanum4.dat',
+                     'Modules/ARCANUM.DAT', 'Modules/Arcanum.patch0'):
+            (self.kit / name).touch()
+        # Stub only the two engine diagnostics. Exercise the real CLI, lock,
+        # marker checks and exec path, not an independent Python simulation.
+        registry = (ROOT / 'src/game/feature_list.h').read_text()
+        features = re.findall(r'^FEATURE\(\w+, "([^"]+)", (\w+)\)', registry, re.M)
+        self.assertEqual({default for _, default in features}, {'false'})
+        report = '\n'.join(f'{key}\tdefault-off' for key, _ in features)
+        self.engine = self.work / 'engine'
+        self.engine.write_text(f'''#!/bin/sh
+case "$1" in
+-features) echo '{report}' ;;
+-check-install) echo '{CONFIG} present
+{SAVES} present' ;;
+*) echo launched ;;
+esac
+''')
+        self.engine.chmod(0o700)
+
+    def add_kit(self):
+        # Reuse only the manifest of required file names, not the presets.
+        launcher = runpy.run_path(str(LAUNCH))
+        for name in (*launcher['UAP'], *launcher['loose_files']('campaign', launcher['BUNDLES']),
+                     'ArcanumXRaces.dat'):
+            path = self.kit / str(name).replace('modules/', 'Modules/')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        (self.kit / 'ce-mods/simultaneous-turns/features.cfg').write_text('simultaneous npc turns=1\n')
+
+    def cli(self, *args, refusal=None):
+        result = subprocess.run([LAUNCH, *args], text=True, capture_output=True, timeout=10)
+        if refusal:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(refusal, result.stderr)
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def create(self, profile, folder, keys, *args):
+        root = self.work / folder
+        self.cli(profile, root, 'create', self.kit, *args)
+        rules = dict.fromkeys(keys, 1)
+        record = {'desktop_profile': profile, 'rules': rules}
+        for marker in (root / 'ce-mods.json', root / SAVES / 'profile.json'):
+            self.assertEqual(json.loads(marker.read_text()), record)
+        expected = dict(rules)
+        if profile == 'campaign':
+            expected.update({'turn-based': 1, 'difficulty': 2, 'combat taunts': 1})
+        self.assertCountEqual((root / CONFIG).read_text().splitlines(), [f'{k}={v}' for k, v in expected.items()])
+        self.assertIn('launched', self.cli(profile, root, 'play', self.engine))
+        return root
+
+    def test_presets_and_pre_choice_markers(self):
+        self.add_kit()
+        for profile, keys in [('stock', STOCK), ('uap', UAP), ('campaign', CAMPAIGN)]:
+            root = self.create(profile, profile, keys)
+            (root / 'desktop-choices.json').unlink()
+            self.cli(profile, root, 'play', self.engine)
+            self.cli(profile, root, 'create', self.kit, '--enable', 'harm-limit', refusal='Use a new')
+            (root / 'modules/Arcanum.PATCH0').unlink()
+            self.cli(profile, root, 'play', self.engine, refusal='Archive list changed')
+
+    def test_original_files_only(self):
+        for name, key in OPTIONS.items():
+            root = self.create('stock', name, STOCK | {key}, '--enable', name)
+            self.assertFalse((root / 'ce-mods').exists())
+        self.create('stock', 'combined', STOCK | set(OPTIONS.values()),
+                    *(arg for name in OPTIONS for arg in ('--enable', name)))
+        (self.kit / 'Modules/Arcanum.patch0').unlink()
+        self.cli('stock', self.work / 'new', 'create', self.kit, refusal='Missing data: modules/Arcanum.PATCH0')
+
+    def test_media_case(self):
+        (self.kit / 'DATA/Sound').mkdir(parents=True)
+        (self.kit / 'Modules/Arcanum/MOVIES').mkdir(parents=True)
+        root = self.create('stock', 'media', STOCK)
+        self.assertTrue((root / 'data/sound').is_dir())
+        self.assertTrue((root / 'modules/Arcanum/movies').is_dir())
+
+    def test_ambiguous_case(self):
+        duplicate = self.kit / 'tig.dat'
+        if duplicate.exists():
+            self.skipTest('case-insensitive filesystem')
+        duplicate.touch()
+        self.cli('stock', self.work / 'new', 'create', self.kit, refusal='Ambiguous data')
+
+    def test_invalid_choices(self):
+        root = self.work / 'invalid'
+        for choices, message in [('--enable debug-character-points', 'Unknown rule'),
+                                 ('--enable uap-fixes', 'Unknown rule'),
+                                 ('--enable level-cap-100', 'requires uap'),
+                                 ('--enable extra-races', 'requires uap'),
+                                 ('--enable main-line-fixes', 'requires uap'),
+                                 ('--disable harm-limit', 'already off'),
+                                 ('--enable harm-limit --disable harm-limit', 'conflicting'),
+                                 ('--enable harm-limit --enable harm-limit', 'Repeated')]:
+            self.cli('stock', root, 'create', self.kit, *choices.split(), refusal=message)
+            self.assertFalse(root.exists())
+
+    def test_mixed_rules_and_drift(self):
+        self.add_kit()
+        root = self.create('uap', 'mixed', UAP | {'follower casting', 'simultaneous npc turns'},
+                           '--enable', 'follower-casting', '--enable', 'simultaneous-turns')
+        self.assertFalse((root / 'ce-mods').exists())
+        command = ['uap', root, 'play', self.engine]
+        self.cli(*command, '--disable', 'follower-casting', refusal='Unsupported campaign argument')
+        config = root / CONFIG
+        before = config.read_text() + 'difficulty=2\n'
+        config.write_text(before)
+        self.cli(*command)
+        for changed in (before.replace('follower casting=1', 'follower casting=0'), before + 'harm limit=1\n',
+                        before + 'mod simultaneous-turns=1\n', before + 'debug character points=1\n'):
+            config.write_text(changed)
+            self.cli(*command, refusal='Profile setting changed')
+        config.write_text(before)
+        for path in (root / SAVES / 'profile.json', root / 'ce-mods.json', root / 'desktop-choices.json'):
+            saved = path.read_text()
+            path.write_text(saved.replace('follower casting', 'harm limit').replace('follower-casting', 'harm-limit'))
+            self.cli(*command, refusal='Wrong or missing profile')
+            path.write_text(saved)
+        (root / 'desktop-choices.json').unlink()
+        self.cli(*command, refusal='Wrong or missing profile')
+
+    def test_uap_only_choices(self):
+        self.add_kit()
+        self.create('uap', 'levels', UAP | {'uap level cap 100'}, '--enable', 'level-cap-100')
+        self.create('campaign', 'no-levels', CAMPAIGN - {'uap level cap 100'}, '--disable', 'level-cap-100')
+        self.create('uap', 'race', UAP | {'uap race mod'}, '--enable', 'extra-races')
+        self.create('uap', 'dialogue', UAP | {'mod main-line-fixes'}, '--enable', 'main-line-fixes')
+
+    def test_opt_out_removes_overrides(self):
+        self.add_kit()
+        (self.kit / 'ArcanumXRaces.dat').unlink()
+        bundle = self.kit / 'ce-mods/simultaneous-turns/features.cfg'
+        bundle.write_text('simultaneous npc turns=1\nharm limit=1\n')
+        self.cli('campaign', self.work / 'bad', 'create', self.kit, '--disable', 'extra-races',
+                 refusal='Unexpected overrides')
+        keys = CAMPAIGN - {'harm limit', 'mod simultaneous-turns', 'uap race mod'}
+        root = self.create('campaign', 'reduced', keys, '--disable', 'harm-limit',
+                           '--disable', 'simultaneous-turns', '--disable', 'extra-races')
+        self.assertFalse((root / 'ce-mods/simultaneous-turns').exists())
+        (root / 'ce-mods/main-line-fixes/proto').mkdir()
+        self.cli('campaign', root, 'play', self.engine)
+        (root / 'ce-mods/main-line-fixes/features.cfg').write_text('harm limit=1\n')
+        self.cli('campaign', root, 'play', self.engine, refusal='changed its overrides')
+
+    def test_engine_drift(self):
+        self.add_kit()
+        root = self.create('campaign', 'original', CAMPAIGN)
+        command = ['campaign', root, 'play', self.engine]
+        stub = self.engine.read_text()
+        self.engine.write_text(stub.replace('simultaneous npc turns', 'other feature'))
+        self.cli(*command, refusal='Engine missing required profile features')
+        self.engine.write_text(stub.replace('default-off', 'default-on', 1))
+        self.cli(*command, refusal='Review new engine defaults')
+
+
+if __name__ == '__main__':
+    unittest.main()
