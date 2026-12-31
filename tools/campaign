@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Stage or play one isolated campaign using a read-only local data kit."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+
+MODULE = Path('modules/Arcanum')
+SAVES = MODULE / 'SaveDesktop'
+CONFIG = 'arcanum-desktop.cfg'
+BASE = ('tig.dat', 'arcanum1.dat', 'arcanum2.dat', 'arcanum3.dat', 'arcanum4.dat',
+        'modules/Arcanum.dat', 'modules/Arcanum.PATCH0')
+UAP = ('Arcanum5.dat', 'Arcanum8.dat', 'ArcanumXAmbient.dat', 'ArcanumXAnims1Base.dat',
+       'ArcanumXAnims2Dupes.dat', 'ArcanumXAnims3UAP.dat', 'ArcanumXBetaFG.dat',
+       'ArcanumXBetaFM.dat', 'ArcanumXBetaIODPortal.dat', 'ArcanumXBetaLizard.dat',
+       'ArcanumXBetaPhantom.dat', 'modules/Arcanum.PATCH1', 'modules/Arcanum.PATCH8',
+       'modules/Arcanum.PATCH9')
+# The assembled kit also has generated maps and prototypes. Copy only the
+# actual corrections, never caches from a different set of mounted files.
+HOTFIXES = [MODULE / 'dlg/01270Murgo.dlg'] + [
+    MODULE / 'maps/Arcanum1-024-fixed' / f'{sector}.sec'
+    for sector in (110662517971, 110729626835, 110729626836, 110796735699, 122473678404)
+]
+BUNDLES = {'main-line-fixes': {}, 'simultaneous-turns': {'simultaneous npc turns': '1'}}
+STOCK = {'save scratch in memory': 1, 'log file': 1, 'body spell turn end': 1}
+PATCHED = {**STOCK, 'uap fixes': 1}
+PROFILES = {
+    'stock': STOCK,
+    'uap': PATCHED,
+    'campaign': {**PATCHED, 'uap race mod': 1, 'combat music shuffle': 1,
+                 'harm limit': 1, 'follower healing': 1, 'follower casting': 1,
+                 'uap level cap 100': 1, 'mod main-line-fixes': 1, 'mod simultaneous-turns': 1},
+}
+
+
+def archives(profile):
+    names = BASE if profile == 'stock' else BASE + UAP
+    if profile == 'campaign':
+        names += ('ArcanumXRaces.dat',)
+    return names
+
+
+def settings(path, *, bundle=False):
+    values = {}
+    for line in path.read_text(encoding='latin1').split('\n'):
+        # settings_load folds case, ce_mods_apply does not. Don't accept
+        # lines that either C reader would split across multiple reads.
+        require(len(line) < 255 and '\0' not in line, f'Invalid setting in {path}')
+        if '=' in line and not line.lstrip().startswith(('#', ';')):
+            key, value = (s.strip() for s in line.split('=', 1))
+            key = key if bundle else key.lower()
+            require(key not in values and value, f'Duplicate or empty setting: {key}')
+            values[key] = value
+    return values
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def loose_files(profile):
+    if profile != 'stock':
+        yield from HOTFIXES
+    if profile == 'campaign':
+        for bundle in BUNDLES:
+            yield Path('ce-mods') / bundle / 'features.cfg'
+        for name in ('01068hippington', '01074raven', '01076myrthdialogue', '01842surlyvirgil'):
+            yield Path('ce-mods/main-line-fixes/dlg') / f'{name}.dlg'
+
+
+def create(profile, root, kit):
+    require(not root.exists(), f'Use a new campaign directory: {root}')
+    require(not root.is_relative_to(kit), 'Keep the campaign outside the data kit.')
+    for name in (*archives(profile), *loose_files(profile)):
+        require((kit / name).is_file(), f'Missing data: {name}')
+    if profile == 'campaign':
+        for name, overrides in BUNDLES.items():
+            require(settings(kit / 'ce-mods' / name / 'features.cfg', bundle=True) == overrides,
+                    f'Unexpected overrides in {name}')
+    root.mkdir(mode=0o700)
+    (root / SAVES).mkdir(parents=True)
+    for name in archives(profile):
+        (root / name).symlink_to(kit / name)
+    for name in loose_files(profile):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(kit / name, root / name)
+    # These two trees contain media, never caches or saved games.
+    for name in (Path('data/sound'), MODULE / 'movies'):
+        if (kit / name).is_dir():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).symlink_to(kit / name, target_is_directory=True)
+    options = dict(PROFILES[profile])
+    if profile == 'campaign':
+        # Initial player preferences, not locked rules.
+        options.update({'turn-based': 1, 'difficulty': 2, 'combat taunts': 1})
+    (root / CONFIG).write_text(''.join(f'{key}={value}\n' for key, value in options.items()))
+    # Combat already puts this file in new saves, alongside the effective
+    # feature values. Keep a second copy with the slots to catch folder swaps.
+    record = json.dumps({'desktop_profile': profile, 'rules': PROFILES[profile]}, sort_keys=True)
+    (root / 'ce-mods.json').write_text(record + '\n')
+    (root / SAVES / 'profile.json').write_text(record + '\n')
+    (root / 'desktop-files.json').write_text(json.dumps(loose_hashes(profile, root)) + '\n')
+
+
+def check_layers(profile, root):
+    # Other than the selected loose files, only allow the trees that the
+    # engine itself writes, plus the kit's sound and movies. Check folder
+    # names too: on Linux TIG still resolves Windows paths ignoring case.
+    allowed = set(loose_files(profile))
+    allowed.update([SAVES, MODULE / 'movies', Path('data/sound')])
+    cache = Path('ce-mods/simultaneous-turns' if profile == 'campaign' else 'data')
+    allowed.update(cache / name for name in ('TIGCache', 'Players', 'proto', 'art/missing.dat'))
+    folders = {parent for path in allowed for parent in path.parents}
+    maps = MODULE / 'maps'
+    folders.add(maps)
+    for folder in (Path('data'), Path('ce-mods'), MODULE):
+        for base, dirs, files in os.walk(root / folder):
+            prefix = Path(base).relative_to(root)
+            for name in dirs + files:
+                path = prefix / name
+                if path in allowed:
+                    if name in dirs:
+                        dirs.remove(name)
+                    continue
+                if path in folders and name in dirs and not (root / path).is_symlink():
+                    continue
+                # A map index has no extension. Loose .sec overrides must
+                # be one of the five explicitly selected hotfixes.
+                if prefix == maps and name in files and not path.suffix:
+                    continue
+                raise SystemExit(f'Unexpected loose override: {path}')
+    for path in root.iterdir():
+        require(path.name.lower() != 'ce-data', 'Unexpected ce-data overrides.')
+        if path.name.lower() in ('data', 'ce-mods', 'modules'):
+            require(path.name == path.name.lower() and not path.is_symlink(), f'Unexpected layer: {path}')
+
+
+def loose_hashes(profile, root):
+    return {str(name): hashlib.sha256((root / name).read_bytes()).hexdigest()
+            for name in loose_files(profile)}
+
+
+def check(profile, root, engine):
+    expected = PROFILES[profile]
+    require((root / CONFIG).is_file() and not (root / CONFIG).is_symlink(), 'Missing or linked config.')
+    for path in (root / 'ce-mods.json', root / SAVES / 'profile.json'):
+        require(path.is_file() and json.loads(path.read_text()) == {'desktop_profile': profile, 'rules': expected},
+                f'Wrong or missing profile: {path}')
+    require((root / SAVES).resolve() == root / SAVES, 'Refusing a linked save directory.')
+    # UAP archives load even when the UAP switch is off.
+    mounted = {str(p.relative_to(root)) for folder in (root, root / 'modules')
+               for p in folder.iterdir() if p.suffix.lower() == '.dat' or p.suffix.lower().startswith('.patch')}
+    require(mounted == set(archives(profile)), 'Archive list changed; use a separate campaign.')
+    for name in (*archives(profile), *loose_files(profile)):
+        require((root / name).is_file(), f'Missing data: {name}')
+    bundles = BUNDLES if profile == 'campaign' else {}
+    found = {p.name for p in (root / 'ce-mods').glob('*') if p.is_dir()}
+    require(found == set(bundles), 'Mod folders changed; use a separate campaign.')
+    for name, overrides in bundles.items():
+        require(settings(root / 'ce-mods' / name / 'features.cfg', bundle=True) == overrides,
+                f'The {name} bundle changed its overrides.')
+
+    check_layers(profile, root)
+    require(json.loads((root / 'desktop-files.json').read_text()) == loose_hashes(profile, root),
+            'Loose profile files changed.')
+
+    # Don't point an unidentified binary at the real campaign. Old builds
+    # may not recognize a diagnostic option and start a normal game.
+    with TemporaryDirectory() as probe:
+        output = subprocess.check_output([engine, '-features'], cwd=probe, text=True, timeout=10,
+                                         env={**os.environ, 'ARCANUM_CE_GAME_DIR': probe})
+    features = dict(line.split('\t') for line in output.splitlines() if '\t' in line)
+    require('harm limit' in features and 'ce save folder' not in features,
+            'Use the desktop build with isolated saves.')
+    # An overlay can have exactly the desktop's feature table but use
+    # different settings and save paths. Ask the compiled install checker.
+    report = subprocess.check_output([engine, '-check-install'], cwd=root, text=True, timeout=30)
+    present = {fields[0] for line in report.splitlines() if len(fields := line.split()) >= 2
+               and fields[1] == 'present'}
+    require({CONFIG, str(SAVES)} <= present, 'Engine uses different settings or saves.')
+    require(set(features.values()) == {'default-off'}, 'Review new engine defaults first.')
+    keys = set(features) | {'mod ' + name for name in bundles}
+    require(expected.keys() <= keys, 'Engine missing required profile features.')
+    options = settings(root / CONFIG)
+    for key in keys:
+        require(options.get(key, '0') == str(expected.get(key, 0)),
+                f'Profile setting changed: {key}. Use a separate campaign.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('profile', choices=PROFILES)
+    parser.add_argument('directory', type=Path)
+    actions = parser.add_subparsers(dest='action', required=True)
+    actions.add_parser('create').add_argument('kit', type=Path)
+    play = actions.add_parser('play')
+    play.add_argument('engine', type=Path)
+    play.add_argument('args', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    root = args.directory.resolve()
+    if args.action == 'create':
+        create(args.profile, root, args.kit.resolve(strict=True))
+        return
+    for arg in args.args:
+        require(re.fullmatch(r'-(nosound|window|fullscreen|newgame(:[0-9]+)?|autoload(:Slot(Auto|[0-9]{4}))?|runframes=[0-9]+)', arg),
+                f'Unsupported campaign argument: {arg}')
+    engine = args.engine.resolve(strict=True)
+    # Save recovery assumes a single writer. Lock the directory, not an
+    # options file the engine atomically replaces. Hold it through exec.
+    lock = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit('This campaign is already open.')
+    os.set_inheritable(lock, True)
+    os.environ['ARCANUM_CE_GAME_DIR'] = str(root)
+    check(args.profile, root, engine)
+    os.execv(engine, [str(engine), *args.args])
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise SystemExit(str(exc)) from exc
