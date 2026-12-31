@@ -1,137 +1,52 @@
-# Arcanum Community Edition
+# Arcanum desktop prototype
 
-> [!IMPORTANT]
-> This is a beta, technology preview, or whatever other label you have in mind for a pre-release software.
+**Modified version** of [Arcanum Community Edition](UPSTREAM-README.md) by Alexander Batalov and [Arcanum CE Combat](history/Combat.md) by zsogg. See [NOTICE](NOTICE), [license](LICENSE.md) and [source history](history/README.md). Those upstream READMEs describe other builds. This local prototype requires your own game. It is not a release or an installer.
 
-## Status
+The engine runs without handheld code. Fixes come first; deliberate balance changes are opt-in. A classic-data run still has engine and quest fixes, so it isn't a retail reference. Combat's save format is **not** readable by plain CE. Use a fresh profile and copies of saves, never a live game folder. Don't point a game launcher or a handheld at this repository.
 
-The game is ready, but I haven't tested everything - just the speedrun - and that was about three months ago, so things might have changed since then.
+## Linux ARM64
 
-Regarding the source code, about half of the modules (not half of the code) are in good shape. All APIs have meaningful names, along with brief documentation, annotations, and explanations (see `skill.c` and `quest.c` as examples). The other half may have cryptic names, little to no symbols , and no documentation at all (`anim.c` is extremely large and hard to understand).
+Tested with GCC 12, CMake 3.25, Ninja, X11 and SDL 3.4.8. Point `deps` at unpacked dependency sources (`sdl3`, `sdl3_mixer`, `fpattern`, `zlib`); see [versions](history/README.md). Use actual SDL source, not a directory of library binaries. `build` must be outside this tree. From this directory:
 
-## Installation
-
-You must own the game to play. Purchase your copy on [GOG](https://www.gog.com/game/arcanum_of_steamworks_and_magick_obscura) or [Steam](https://store.steampowered.com/app/500810).
-
-<details>
-    <summary>Minimum installation</summary>
-
-    ```
-    .
-    ├── arcanum1.dat
-    ├── arcanum2.dat
-    ├── arcanum3.dat
-    ├── arcanum4.dat
-    ├── modules
-    │   ├── Arcanum
-    │   │   ├── movies
-    │   │   │   ├── 00069.bik
-    │   │   │   ├── 01138.bik
-    │   │   │   ├── 02112.bik
-    │   │   │   ├── 50000.bik
-    │   │   │   ├── 51169.bik
-    │   │   │   ├── 91568.bik
-    │   │   │   ├── A0021.bik
-    │   │   │   ├── G0021.bik
-    │   │   │   └── movies.mes
-    │   │   └── sound
-    │   │       └── music
-    │   │           ├── Arcanum.mp3
-    │   │           ├── Caladon.mp3
-    │   │           ├── Caladon_Catacombs.mp3
-    │   │           ├── Cities.mp3
-    │   │           ├── Combat 1.mp3
-    │   │           ├── Combat 2.mp3
-    │   │           ├── Combat 3.mp3
-    │   │           ├── Combat 4.mp3
-    │   │           ├── Combat 5.mp3
-    │   │           ├── Combat 6.mp3
-    │   │           ├── CombatMusic.mp3
-    │   │           ├── Dungeons.mp3
-    │   │           ├── DwarvenMusic.mp3
-    │   │           ├── Interlude.mp3
-    │   │           ├── Isle_of_Despair.mp3
-    │   │           ├── Kerghan.mp3
-    │   │           ├── Mines.mp3
-    │   │           ├── Qintara.mp3
-    │   │           ├── Tarant.mp3
-    │   │           ├── Tarant_Sewers.mp3
-    │   │           ├── Towns.mp3
-    │   │           ├── Tulla.mp3
-    │   │           ├── Vendegoth.mp3
-    │   │           ├── Villages.mp3
-    │   │           ├── Void.mp3
-    │   │           └── Wilderness.mp3
-    │   ├── Arcanum.PATCH0
-    │   ├── Arcanum.dat
-    │   └── Vormantown.dat
-    └── tig.dat
-    ```
-</details>
-
-### Windows
-
-Download and copy `arcanum-ce.exe` to your `Arcanum` folder. It serves as a drop-in replacement for `arcanum.exe`.
-
-### Linux
-
-- Use the Windows installation as a base - it contains the data assets needed to play. Copy the `Arcanum` folder somewhere, for example `/home/john/Desktop/Arcanum`.
-
-- Alternatively, you can extract the required files from the GOG installer:
-
-```console
-$ sudo apt install innoextract
-$ innoextract ~/Downloads/setup_arcanum.exe -I app
-$ mv app Arcanum
+```sh
+cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_FLAGS='-fsigned-char -fno-strict-aliasing' -DCMAKE_C_STANDARD_LIBRARIES=-lm \
+  -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DSDL_X11_XTEST=OFF -DSDL_WAYLAND=OFF \
+  -DFETCHCONTENT_SOURCE_DIR_SDL3="$deps/sdl3" \
+  -DFETCHCONTENT_SOURCE_DIR_SDL3_MIXER="$deps/sdl3_mixer" \
+  -DFETCHCONTENT_SOURCE_DIR_FPATTERN="$deps/fpattern" \
+  -DFETCHCONTENT_SOURCE_DIR_ZLIB="$deps/zlib"
+cmake --build "$build" --parallel 4
 ```
 
-- Download and copy `arcanum-ce` to this folder.
+The original expects signed `char`. For the C tests configure another build with `-DARCANUM_BUILD_TESTS=ON` and add `-fkeep-static-functions -fno-ipa-reference-addressable` to the GCC flags. Run `tests/arcanum-tests` and `tests/arcanum-script-tests` from that build by absolute path in separate temporary working directories with `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy`. Release skips debug allocator checks. Native macOS and Windows aren't verified. Linux skips Bink movies.
 
-- Run `./arcanum-ce`.
+## Separate campaigns
 
-### macOS
+`tools/campaign` needs Python 3.10+ on a Unix filesystem. Use a **read-only**, unpacked local kit. Each campaign gets its own new directory, generated maps and prototypes, `arcanum-desktop.cfg` and `modules/Arcanum/SaveDesktop`. Archives and optional sound/movie directories link back to the kit, so keep it mounted and unchanged. The tool never imports saves. It refuses to create over an existing directory.
 
-> [!NOTE]
-> macOS 10.13 (High Sierra) or higher is required. Runs natively on Intel-based Macs and Apple Silicon.
-
-- Use the Windows installation as a base - it contains the data assets needed to play. Copy the `Arcanum` folder somewhere, for example `/Applications/Arcanum`.
-
-- Alternatively, if you have Homebrew installed, you can extract the required files from the GOG installer:
-
-```console
-$ brew install innoextract
-$ innoextract ~/Downloads/setup_arcanum.exe -I app
-$ mv app /Applications/Arcanum
+```sh
+tools/campaign stock /new/campaign create /path/to/kit
+tools/campaign stock /new/campaign play "$build/arcanum-ce"
 ```
 
-- Download and copy `Arcanum Community Edition.app` to this folder.
+Use the same profile name each time. Start a different directory to change rules:
 
-- Run `Arcanum Community Edition.app`.
+| Profile | Inputs and rules |
+| --- | --- |
+| `stock` | `tig.dat`, `arcanum1.dat`–`arcanum4.dat`, `modules/Arcanum.dat` and `modules/Arcanum.PATCH0`. No UAP or bundles. Body-spell turn-end fix, logging and in-memory scratch enabled. |
+| `uap` | Also the assembled UAP 2.0.2 archives, hotfix patches and six loose corrections named in `tools/campaign`. UAP compatibility changes some rules. No race pack or optional rebalance. |
+| `campaign` | Also the race pack, main-line fixes and simultaneous turns bundles, music shuffle, follower healing and casting, level cap 100 and Harm's initial damage ceiling of 30. Starts on Hard in turns with combat taunts. No Combat Rebalance. |
 
-### Android & iOS
+`play` locks the folder for one writer and checks the build's paths, switches, bundle overrides, file layout and campaign markers. Changes to difficulty and other ordinary options persist. The launcher isn't a content verifier: it trusts the kit and generated caches. It doesn't validate the history of a save copied in by hand. The engine records flags and the profile in new saves. Run through the launcher: starting the executable directly bypasses profile checks and locking. Don't move private resume tickets, caches or settings between builds.
 
-These ports are not currently intended for players. Touch controls are not yet implemented, and window management is subpar. No further instructions will be provided until these issues are resolved (but you can easily figure it out, it's not rocket science).
+## Integration test
 
-## Building from source
+On a disposable Linux machine with Xvfb and the read-only assembled kit, set `TMPDIR` to scratch space and run:
 
-Check [`ci-build.yml`](.github/workflows/ci-build.yml) for details on how the project is compiled.
+```sh
+SDL_AUDIODRIVER=dummy xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
+  python3 tests/campaign.py "$build/arcanum-ce" /path/to/kit
+```
 
-## Configuration
-
-Several configuration options are available as command-line switches (admittedly not very user-friendly):
-
-- `-4637`: Enable cheat level 3
-
-- `-window`: Run in windowed mode (default is fullscreen)
-
-- `-geometry=1280x720`: Set window size (default is 800x600)
-
-When `HighRes/config.ini` from the Unofficial Arcanum Patch is present in the game directory, Community Edition also imports `Width`, `Height`, `Windowed`, `ShowFPS`, `ScrollFPS`, `ScrollDist`, `Logos`, and `Intro` at startup.
-
-## Contributing
-
-Play the game and file bugs if any (there are likely many). Attach a save game for investigation. Suggestions for quality of life improvements are also welcome. The major objective for 25H2 is to clarify remaining functions.
-
-## License
-
-The source code is this repository is available under the [Sustainable Use License](LICENSE.md).
+Optional `--backup /read-only/backup` tests a four-slot backup from the `campaign` ruleset, one group at a time. `--other-layout /path/to/other/engine` checks refusal of a build with the same feature table but different paths. The test starts separate processes for saving and loading, reads the resulting save archives and checks the original inputs. It's a short compatibility check, not a playthrough.
