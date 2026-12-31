@@ -1,52 +1,101 @@
-# Arcanum desktop prototype
+# Arcanum CE: Community Fixes
 
-**Modified version** of [Arcanum Community Edition](UPSTREAM-README.md) by Alexander Batalov and [Arcanum CE Combat](history/Combat.md) by zsogg. See [NOTICE](NOTICE), [license](LICENSE.md) and [source history](history/README.md). Those upstream READMEs describe other builds. This local prototype requires your own game. It is not a release or an installer.
+A desktop engine for *Arcanum: Of Steamworks and Magick Obscura*. This is a **modified version** of [Alexander Batalov's Arcanum Community Edition](https://github.com/alexbatalov/arcanum-ce) with [zsogg's Combat engine and tests](https://github.com/zsogg/arcanum-ce.combat) and fixes from several other forks. [Source history and credits](history/README.md) · [Build checks](https://github.com/maxim/arcanum-ce/actions/workflows/ci-build.yml)
 
-The engine runs without handheld code. Fixes come first; deliberate balance changes are opt-in. A classic-data run still has engine and quest fixes, so it isn't a retail reference. Combat's save format is **not** readable by plain CE. Use a fresh profile and copies of saves, never a live game folder. Don't point a game launcher or a handheld at this repository.
+**Experimental, source only.** You need your own game. Start a new campaign in a separate folder. No game files, unofficial patches, mod packs or binaries are included. The [Miyoo Flip port](https://github.com/maxim/miyoo-flip-arcanum) uses this engine; you don't need the port to play on a computer.
 
-## Linux ARM64
+## What changes
 
-Tested with GCC 12, CMake 3.25, Ninja, X11 and SDL 3.4.8. Point `deps` at unpacked dependency sources (`sdl3`, `sdl3_mixer`, `fpattern`, `zlib`); see [versions](history/README.md). Use actual SDL source, not a directory of library binaries. `build` must be outside this tree. From this directory:
+- Recover an interrupted save as a complete slot. Don't overwrite another slot just because there's a gap in the numbering. Return to the list after a damaged save.
+- Let a fight finish when a door is waiting to close. Walk into range before using a salve. Keep ingredients when crafting fails. Don't duplicate a stack when the inventory changes during a quantity prompt.
+- Fix mistakes in the reimplementation and bugs in the original game. For example, visiting a shop no longer postpones its restock. **Stock means original data with engine fixes**, not a bug-for-bug replica.
+- Choose balance changes separately when starting a campaign. On original data they're all off by default. This fork does not include the separate Combat Rebalance mod pack.
 
-```sh
-cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_FLAGS='-fsigned-char -fno-strict-aliasing' -DCMAKE_C_STANDARD_LIBRARIES=-lm \
-  -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DSDL_X11_XTEST=OFF -DSDL_WAYLAND=OFF \
-  -DFETCHCONTENT_SOURCE_DIR_SDL3="$deps/sdl3" \
-  -DFETCHCONTENT_SOURCE_DIR_SDL3_MIXER="$deps/sdl3_mixer" \
-  -DFETCHCONTENT_SOURCE_DIR_FPATTERN="$deps/fpattern" \
-  -DFETCHCONTENT_SOURCE_DIR_ZLIB="$deps/zlib"
-cmake --build "$build" --parallel 4
-```
+## Build
 
-The original expects signed `char`. For the C tests configure another build with `-DARCANUM_BUILD_TESTS=ON` and add `-fkeep-static-functions -fno-ipa-reference-addressable` to the GCC flags. Run `tests/arcanum-tests` and `tests/arcanum-script-tests` from that build by absolute path in separate temporary working directories with `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy`. Release skips debug allocator checks. Native macOS and Windows aren't verified. Linux skips Bink movies.
-
-## Separate campaigns
-
-`tools/campaign` needs Python 3.10+ on a Unix filesystem. Use a **read-only**, unpacked local kit. Each campaign gets its own new directory, generated maps and prototypes, `arcanum-desktop.cfg` and `modules/Arcanum/SaveDesktop`. Archives and optional sound/movie directories link back to the kit, so keep it mounted and unchanged. The tool never imports saves. It refuses to create over an existing directory.
+The best-tested path is Linux with GCC, X11 and Python 3.10 or newer. On Debian or Ubuntu, install the build tools and SDL development headers:
 
 ```sh
-tools/campaign stock /new/campaign create /path/to/kit
-tools/campaign stock /new/campaign play "$build/arcanum-ce"
+sudo apt-get install git cmake ninja-build build-essential pkg-config python3 \
+  libasound2-dev libpulse-dev libx11-dev libxcursor-dev libxext-dev \
+  libxi-dev libxrandr-dev libxss-dev libxtst-dev
+git clone https://github.com/maxim/arcanum-ce.git
+cd arcanum-ce
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDL_WAYLAND=OFF
+cmake --build build --parallel 4 --target arcanum-ce
+./build/arcanum-ce -features
 ```
 
-Use the same profile name each time. Start a different directory to change rules:
+CMake fetches SDL, SDL_mixer, fpattern and zlib on the first build. `-features` lists compiled switches and their defaults without opening the game. If XTEST headers aren't available, add `-DSDL_X11_XTEST=OFF` to the configure command. For offline builds, set `FETCHCONTENT_FULLY_DISCONNECTED=ON` and `FETCHCONTENT_SOURCE_DIR_` overrides for `SDL3`, `SDL3_MIXER`, `FPATTERN` and `ZLIB` to their unpacked sources.
 
-| Profile | Inputs and rules |
-| --- | --- |
-| `stock` | `tig.dat`, `arcanum1.dat`–`arcanum4.dat`, `modules/Arcanum.dat` and `modules/Arcanum.PATCH0`. No UAP or bundles. Body-spell turn-end fix, logging and in-memory scratch enabled. |
-| `uap` | Also the assembled UAP 2.0.2 archives, hotfix patches and six loose corrections named in `tools/campaign`. UAP compatibility changes some rules. No race pack or optional rebalance. |
-| `campaign` | Also the race pack, main-line fixes and simultaneous turns bundles, music shuffle, follower healing and casting, level cap 100 and Harm's initial damage ceiling of 30. Starts on Hard in turns with combat taunts. No Combat Rebalance. |
+- **macOS:** With Xcode command line tools, CMake and Ninja, use the same build commands without `-DSDL_WAYLAND=OFF`. This builds a plain executable, not an app bundle. Use the campaign launcher below.
+- **Windows:** The build checks target MinGW-w64 GCC and Ninja, not MSVC. Use `-DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++` instead of the SDL Wayland option. The Unix launcher below needs `fcntl`; a native Windows build check isn't a gameplay or save-safety test.
+- **Limitations:** Don't count on Bink movies, full audio or the same power-loss protection on every platform. There is no installer. The inherited mobile project files and the two upstream READMEs are not supported setup instructions for this fork.
 
-`play` locks the folder for one writer and checks the build's paths, switches, bundle overrides, file layout and campaign markers. Changes to difficulty and other ordinary options persist. The launcher isn't a content verifier: it trusts the kit and generated caches. It doesn't validate the history of a save copied in by hand. The engine records flags and the profile in new saves. Run through the launcher: starting the executable directly bypasses profile checks and locking. Don't move private resume tickets, caches or settings between builds.
+## Start playing on Linux or macOS
 
-## Integration test
+Use an unpacked, unmodified installation of the game, not the installer `.exe`. The tested English GOG 1.0.7.4 layout has `tig.dat`, `arcanum1.dat` through `arcanum4.dat`, `modules/Arcanum.dat` and `modules/Arcanum.PATCH0`. Capitalization can vary. Keep the installation available and unchanged: the launcher links to the large files rather than copying them. Treat it as read-only.
 
-On a disposable Linux machine with Xvfb and the read-only assembled kit, set `TMPDIR` to scratch space and run:
+```sh
+# Change this to the directory containing tig.dat.
+game="$HOME/Games/Arcanum"
+play="$HOME/Games/Arcanum-first-run"
+
+# Run create once, using a new directory outside the installation and source tree.
+tools/campaign stock "$play" create "$game"
+# Run play each time, including the first time.
+tools/campaign stock "$play" play "$PWD/build/arcanum-ce"
+```
+
+For a second campaign with a weaker Harm and more selective follower healing:
+
+```sh
+tools/campaign stock "$HOME/Games/Arcanum-second-run" create "$game" \
+  --enable harm-limit --enable follower-healing
+tools/campaign stock "$HOME/Games/Arcanum-second-run" play "$PWD/build/arcanum-ce"
+```
+
+### Optional rules
+
+Repeat `--enable NAME` or `--disable NAME` at **creation**. `tools/campaign --help` lists the choices. Use the same profile and directory to play. Pick new rules in a new directory, not halfway through a save.
+
+| Choice | Effect |
+|---|---|
+| `harm-limit` | Limit Harm's initial damage roll to 30 instead of 40, before modifiers. |
+| `simultaneous-turns` | Allow NPCs outside your party to act together in turn-based combat. |
+| `follower-healing` | Prioritize injured allies and avoid ineffective heals. |
+| `follower-casting` | Change spell choices and keep some fatigue in reserve. |
+| `music-shuffle` | Shuffle area music during combat. |
+| `level-cap-100` | Raise the cap from 50 to 100. Requires the extended UAP experience table. |
+| `extra-races` | Enable the UAP race pack: Dark Elf, Ogre and Orc. |
+| `main-line-fixes` | Mount the main quest dialogue corrections from Combat. |
+
+### Optional patched data
+
+`stock` needs only the original game. The other two presets are for an **already assembled** Unofficial Arcanum Patch (UAP) 2.0.2 kit. Point `create` at that kit instead of the original installation. A UAP installer by itself isn't a kit. See the [archive, hotfix and bundle lists](tools/campaign). Missing files stop setup before the game starts.
+
+- `uap` adds UAP compatibility, the patch archives and hotfixes, but no optional choices by default. UAP itself changes some rules, including throwing costs and unspent character points.
+- `campaign` adds all eight choices above, including the race archive and two Combat bundles. It starts on Hard in turn-based mode with combat taunts. For example, `tools/campaign campaign "$HOME/Games/Arcanum-third-run" create "$kit" --disable harm-limit --disable simultaneous-turns` omits both changes even though the preset normally loads the simultaneous-turns bundle.
+
+## Saves and compatibility
+
+Each directory has its own `arcanum-desktop.cfg`, generated caches and `modules/Arcanum/SaveDesktop`. The launcher checks the game files selected, profile markers, feature overrides and executable layout. It prevents two launched games from writing the same campaign. It trusts your installation and generated caches; it doesn't authenticate the contents of archives. Running the executable directly bypasses these checks.
+
+Keep backups. The engine **doesn't automatically import saves**. Plain CE cannot read the extra Area header used by Combat and this fork. Never test on your only copy. Don't mix generated data, old configs or handheld shutdown checkpoints between versions. Short save and cold-load tests aren't a guarantee that every campaign will work.
+
+## Tests and reports
+
+[CI](.github/workflows/ci-build.yml) builds from source without game data. `python3 tests/campaign_rules.py` exercises the launcher with empty stand-ins. For the engine tests, configure with `-DARCANUM_BUILD_TESTS=ON`, build the test targets and run each in an empty temporary directory as in CI. Some tests require GNU binutils and some allocator checks require a debug build.
+
+For a real save and restart test on Linux with Xvfb and a read-only installation:
 
 ```sh
 SDL_AUDIODRIVER=dummy xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
-  python3 tests/campaign.py "$build/arcanum-ce" /path/to/kit
+  python3 tests/campaign.py "$PWD/build/arcanum-ce" "$game" --stock-only
 ```
 
-Optional `--backup /read-only/backup` tests a four-slot backup from the `campaign` ruleset, one group at a time. `--other-layout /path/to/other/engine` checks refusal of a build with the same feature table but different paths. The test starts separate processes for saving and loading, reads the resulting save archives and checks the original inputs. It's a short compatibility check, not a playthrough.
+[Report problems here](https://github.com/maxim/arcanum-ce/issues), not to the upstream projects. Include your revision, operating system, game edition, profile, rule choices, steps, and what happened instead of what you expected. Don't upload game data, personal saves or unreviewed logs. A fix should include a regression test and credit the source of any borrowed code or idea.
+
+## License
+
+[Modified version notice](NOTICE) · [Sustainable Use License 1.0](LICENSE.md) · [Attribution and dependencies](history/README.md). Distribute only free of charge for non-commercial purposes, preserving notices and license terms. The engine license grants no rights to the game or third-party mods. This project is independent of the game's creators and the upstream projects.

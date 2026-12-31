@@ -1,7 +1,10 @@
 Modified version of Arcanum Community Edition by Alexander Batalov
 (https://github.com/alexbatalov/arcanum-ce) and Arcanum CE Combat by
-zsogg (https://github.com/zsogg/arcanum-ce.combat). Local desktop
-prototype by Max Chernyak with community fixes. See history/ and the
-individual commits for credits. Sustainable Use License 1.0 (LICENSE.md):
+zsogg (https://github.com/zsogg/arcanum-ce.combat). Arcanum CE:
+Community Fixes by Max Chernyak (https://github.com/maxim/arcanum-ce)
+adds engine repairs, isolated campaigns and optional rules. See
+history/ and the individual commits for credits.
+
+Sustainable Use License 1.0 (LICENSE.md):
 free, non-commercial distribution only. Dependencies have their own
 licenses. The game is required and is not included.

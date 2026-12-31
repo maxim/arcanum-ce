@@ -388,6 +388,27 @@ FodyWeavers.xsd
 .idea/
 *.sln.iml
 
+# Keep player installations, campaign metadata and saves out of source.
+/doc/
+/AGENTS.md
+*.sublime-project
+**/arcanum-desktop.cfg
+**/arcanum-ce.log
+**/desktop-choices.json
+**/desktop-files.json
+**/ce-mods.json
+**/ce-mods/
+**/SaveDesktop/
+**/SaveCE/
+**/modules/
+**/data/
+*.dat
+*.DAT
+*.tfaf
+*.tfai
+*.gsi
+*.PATCH[0-9]
+
 # CMake
 /out
 /build

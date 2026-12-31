@@ -1,6 +1,6 @@
-# Desktop prototype: where the code came from
+# Arcanum CE: Community Fixes — source history
 
-This is a **modified version**. See [NOTICE](../NOTICE) and [Sustainable Use License 1.0](../LICENSE.md). It is a private research tree, not a release. The contributors and notices of both upstreams apply. No game data or optional mod packs come with it.
+This is a **modified version**. See [NOTICE](../NOTICE) and [Sustainable Use License 1.0](../LICENSE.md). This independent Git fork retains Alexander Batalov's history and imports the engine changes from zsogg's separately rooted Combat history. The contributors and notices of both upstreams apply. No game data or optional mod packs come with it. The [current instructions](../README.md) supersede the historical READMEs.
 
 ## Import manifest
 
@@ -27,4 +27,4 @@ history/replay /path/to/ce /path/to/combat.git /path/to/patches /new/empty-name
 
 The destination **must not exist**. The script uses pinned objects, not working files or branches. It creates no remote. The expected final Git **tree** is `0a54e768421c04c4ff2391280341069aec9d7d97`. Commit IDs vary with committer and time. Local desktop work starts *after* that tree. Compare later Combat updates against the imported tip, not Alex's history. Never run both portable series again on an updated desktop revision.
 
-Desktop dependencies are pinned in `third_party/*/CMakeLists.txt`: SDL 3.4.8 and SDL_mixer 3.2.2 (Sam Lantinga and contributors), zlib 1.3.2 (Jean-loup Gailly and Mark Adler), and fpattern 1.9.1 (David R. Tribble, packaged by Alexander Batalov). See the respective license files in [third_party](../third_party/). Review transitive dependencies, history, inherited fixtures and data rights before considering any distribution.
+Desktop dependencies are pinned in `third_party/*/CMakeLists.txt`: SDL 3.4.8 and SDL_mixer 3.2.2 (Sam Lantinga and contributors), zlib 1.3.2 (Jean-loup Gailly and Mark Adler), and fpattern 1.9.1 (David R. Tribble, packaged by Alexander Batalov). See the respective license files in [third_party](../third_party/). These use the zlib license (SDL, SDL_mixer and zlib) and MIT license (fpattern). The engine license covers neither the game nor any mod data. This project provides source only. Before distributing binaries review the actual linked dependencies, including bundled codecs, platform code and runtime libraries, and provide all required notices.
