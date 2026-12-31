@@ -1,0 +1,86 @@
+#!/bin/bash
+# Recreate the imported baseline in a NEW directory, from local Git objects.
+# Usage: replay CE_REPO COMBAT_REPO PATCH_REPO NEW_DIRECTORY
+set -euo pipefail
+[ "$#" = 4 ] || { echo 'usage: replay CE_REPO COMBAT_REPO PATCH_REPO NEW_DIRECTORY' >&2; exit 2; }
+ce=$(cd "$1" && pwd)
+combat=$(cd "$2" && pwd)
+port=$(cd "$3" && pwd)
+
+# Alexander Batalov, https://github.com/alexbatalov/arcanum-ce
+parent=a7ff41b300ef712f0e7d088183a3d08957110cdd
+# zsogg, https://github.com/zsogg/arcanum-ce.combat (independent history)
+snapshot=37dddcb67b2719643639859add77f925f5321fd8
+tip=1c8c5d985e8eb4af7b506bd24f1aee80bb705228
+# Max Chernyak and credited authors, https://github.com/maxim/miyoo-flip-arcanum
+patches=b4a7ad798d1aaf3201637ff3d6cba85db9f40f1a
+license=2b66da9e6ee6b7f85abf2fcd1b2ea07a1a4da9bb
+expected=0a54e768421c04c4ff2391280341069aec9d7d97
+scope=(CMakeLists.txt cmake first_party src tests third_party)
+
+# Matching names and blobs, deliberately NOT the executable bits from
+# the snapshot. All files in this scope are source or build inputs.
+files() {
+    git -C "$1" ls-tree -r "$2" -- "${scope[@]}" | cut -d' ' -f2-
+}
+[ "$(git -C "$ce" rev-parse "$parent:LICENSE.md")" = "$license" ]
+[ "$(git -C "$combat" rev-parse "$tip:LICENSE.md")" = "$license" ]
+[ "$(git -C "$port" rev-parse "$patches:LICENSE")" = "$license" ]
+[ "$(git -C "$ce" rev-parse "$parent:README.md")" = "$(git -C "$combat" rev-parse "$tip:UPSTREAM-README.md")" ]
+git -C "$combat" merge-base --is-ancestor "$snapshot" "$tip"
+[ "$(files "$ce" "$parent")" = "$(files "$combat" "$snapshot")" ]
+
+mkdir "$4"
+cd "$4"
+git init -q -b main
+git fetch -q --no-tags "$ce" "$parent"
+git switch -q -C main "$parent"
+# No Combat or port commits, release archives or media in the object store.
+git -C "$combat" archive "$tip" -- "${scope[@]}" | tar xf -
+chmod 644 CMakeLists.txt
+/usr/bin/find cmake first_party src tests third_party -type f -exec chmod 644 {} +
+mkdir history
+git -C "$combat" show "$tip:README.md" > history/Combat.md
+printf '%s\n' 'Modified version of Arcanum Community Edition by Alexander Batalov' \
+    '(https://github.com/alexbatalov/arcanum-ce) and Arcanum CE Combat by' \
+    'zsogg (https://github.com/zsogg/arcanum-ce.combat). Local desktop' \
+    'prototype by Max Chernyak with community fixes. See history/ and the' \
+    'individual commits for credits. Sustainable Use License 1.0 (LICENSE.md):' \
+    'free, non-commercial distribution only. Dependencies have their own' \
+    'licenses. The game is required and is not included.' > NOTICE
+git add -f -- "${scope[@]}" history/Combat.md NOTICE
+[ "$(files . "$(git write-tree)")" = "$(files "$combat" "$tip")" ]
+git commit -q -F - <<'MESSAGE'
+Import Combat's desktop engine and tests
+
+Keep Alexander Batalov's history and zsogg's save compatibility,
+classic interface and test harness. The imported baseline is Alex's
+source with different modes. Take the net source changes with normal
+file modes, including Max Chernyak's skill refund fix in #3.
+
+Alexander Batalov: https://github.com/alexbatalov/arcanum-ce
+zsogg: https://github.com/zsogg/arcanum-ce.combat
+From: 37dddcb67b2719643639859add77f925f5321fd8
+Through: 1c8c5d985e8eb4af7b506bd24f1aee80bb705228
+License: Sustainable Use License 1.0
+MESSAGE
+printf 'Combat %s\n' "$(git rev-parse HEAD)"
+
+# Use the mailed author, date, rationale, donor links and co-author lines.
+# Only the file modes in the diff headers need translation. The tip already
+# contains the refund; this pin's fixes/series has retired that patch.
+for group in borrowed fixes; do
+    series=$(git -C "$port" show "$patches:$group/series")
+    while read -r patch _; do
+        case "$patch" in ''|'#'*) continue ;; esac
+        git -C "$port" show "$patches:$group/$patch" |
+            perl -pe 's/ 100755$/ 100644/ if /^(index |new file mode |deleted file mode )/' |
+            git am -q --whitespace=nowarn
+    done <<< "$series"
+    printf '%s %s\n' "$group" "$(git rev-parse HEAD)"
+done
+[ "$(git rev-list --count "$parent..HEAD")" = 58 ]
+[ "$(git ls-tree -r HEAD -- "${scope[@]}" | cut -d' ' -f1 | sort -u)" = 100644 ]
+actual=$(git rev-parse 'HEAD^{tree}')
+printf 'Portable tree %s\n' "$actual"
+[ "$actual" = "$expected" ] || { echo "Expected $expected" >&2; exit 1; }
