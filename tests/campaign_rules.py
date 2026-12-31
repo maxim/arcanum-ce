@@ -117,6 +117,52 @@ esac
         duplicate.touch()
         self.cli('stock', self.work / 'new', 'create', self.kit, refusal='Ambiguous data')
 
+    def test_kit_contains_destination(self):
+        for name in ('game', 'GAME'):
+            alias = self.work / name
+            if alias.exists():
+                self.cli('stock', alias / 'sub' / 'new', 'create', self.kit, refusal='outside the data kit')
+                self.assertFalse((self.kit / 'sub').exists())
+
+    def test_relaunch_with_media_cache_and_finder_metadata(self):
+        root = self.create('stock', 'restart', STOCK)
+        command = ['stock', root, 'play', self.engine]
+        module = root / 'modules/Arcanum'
+        (module / '.DS_Store').touch()
+        cache = module / 'TIGCache'
+        cache.mkdir()
+        (cache / 'extracted').touch()
+        self.cli(*command)
+        cache.rename(root / 'other')
+        cache.symlink_to(root / 'other', target_is_directory=True)
+        self.cli(*command, refusal='Unexpected loose override')
+        cache.unlink()
+        (module / '.DS_Store').unlink()
+        (module / '.DS_Store').mkdir()
+        self.cli(*command, refusal='Unexpected loose override')
+
+    def test_extra_modules(self):
+        root = self.create('stock', 'modules-test', STOCK)
+        for name in ('Alternate', 'arcanum'):
+            extra = root / 'modules' / name
+            if not extra.exists():
+                extra.mkdir()
+                self.cli('stock', root, 'play', self.engine, refusal='Unexpected module')
+                extra.rmdir()
+
+    def test_settings_follow_engine_line_boundaries(self):
+        root = self.create('stock', 'lines', STOCK | {'harm limit'}, '--enable', 'harm-limit')
+        command = ['stock', root, 'play', self.engine]
+        config = root / CONFIG
+        text = config.read_bytes()
+        config.write_bytes(text.replace(b'\n', b'\r\n'))
+        self.cli(*command)
+        config.write_bytes(text.replace(b'\nharm limit', b'\rharm limit'))
+        self.cli(*command, refusal='Invalid setting')
+        self.add_kit()
+        (self.kit / 'ce-mods/simultaneous-turns/features.cfg').write_bytes(b'# note\rsimultaneous npc turns=1\n')
+        self.cli('campaign', self.work / 'invalid', 'create', self.kit, refusal='Invalid setting')
+
     def test_invalid_choices(self):
         root = self.work / 'invalid'
         for choices, message in [('--enable debug-character-points', 'Unknown rule'),

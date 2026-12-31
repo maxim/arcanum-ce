@@ -94,10 +94,11 @@ def kit_path(kit, name):
 
 def settings(path, *, bundle=False):
     values = {}
-    for line in path.read_text(encoding='latin1').split('\n'):
-        # settings_load folds case, ce_mods_apply does not. Don't accept
-        # lines that either C reader would split across multiple reads.
-        require(len(line) < 255 and '\0' not in line, f'Invalid setting in {path}')
+    # Unix fgets splits on LF, not bare CR. Universal newlines would
+    # validate two settings when the engine sees only the first one.
+    for raw in path.read_bytes().decode('latin1').split('\n'):
+        line = raw.removesuffix('\r')
+        require(len(raw) < 255 and '\0' not in line and '\r' not in line, f'Invalid setting in {path}')
         if '=' in line and not line.lstrip().startswith(('#', ';')):
             key, value = (s.strip() for s in line.split('=', 1))
             key = key if bundle else key.lower()
@@ -149,7 +150,9 @@ class Campaign:
 
 def create(profile, root, kit, enable, disable):
     require(not root.exists(), f'Use a new campaign directory: {root}')
-    require(not root.is_relative_to(kit), 'Keep the campaign outside the data kit.')
+    # On case-insensitive volumes different spellings can name the same kit.
+    require(not any(p.exists() and p.samefile(kit) for p in root.parents),
+            'Keep the campaign outside the data kit.')
     campaign = Campaign(profile, enable, disable)
     sources = {}
     for name in (*campaign.archives, *campaign.loose):
@@ -190,8 +193,14 @@ def check_layers(campaign, root):
     # Other than the selected loose files, only allow the trees that the
     # engine itself writes, plus the kit's sound and movies. Check folder
     # names too: on Linux TIG still resolves Windows paths ignoring case.
+    modules = [p for p in (root / 'modules').iterdir() if p.is_dir()]
+    require(modules == [root / MODULE] and not modules[0].is_symlink(), 'Unexpected module directory.')
     allowed = set(campaign.loose)
     allowed.update([SAVES, MODULE / 'movies', Path('data/sound')])
+    # A crash can leave extracted media in the top writable repository.
+    media_cache = MODULE / 'TIGCache'
+    if (root / media_cache).is_dir() and not (root / media_cache).is_symlink():
+        allowed.add(media_cache)
     # TIG writes caches in the last mounted bundle (alphabetical), or data.
     cache = Path('ce-mods') / max(campaign.bundles) if campaign.bundles else Path('data')
     allowed.update(cache / name for name in ('TIGCache', 'Players', 'proto', 'art/missing.dat'))
@@ -203,6 +212,8 @@ def check_layers(campaign, root):
             prefix = Path(base).relative_to(root)
             for name in dirs + files:
                 path = prefix / name
+                if name == '.DS_Store' and (root / path).is_file() and not (root / path).is_symlink():
+                    continue
                 if path in allowed:
                     if name in dirs:
                         dirs.remove(name)
