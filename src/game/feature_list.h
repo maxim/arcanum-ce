@@ -95,7 +95,6 @@ FEATURE(UAP_NO_COMBAT_MUSIC, "uap no combat music", false)
 // characters. Takes effect only with `uap fixes` on and `ArcanumXRaces.dat`
 // mounted; ask `uap_race_mod_enabled`, not this flag.
 FEATURE(UAP_RACE_MOD, "uap race mod", false)
-FEATURE(CE_SAVE_FOLDER, "ce save folder", false)
 FEATURE(LOG_FILE, "log file", false)
 // The Followers mod (card X9; zsogg, 2026-10-19), read by `ai_check_follow`
 // and `ai_check_leader`: alignment and level never stop an NPC joining or make

@@ -212,14 +212,8 @@ static char gamelib_default_module_name[TIG_MAX_PATH] = "Arcanum";
 // 0x5CFF08
 static char gamelib_mod_dir_path[TIG_MAX_PATH];
 
-// CE (`ce save folder`, release 1, R2): CE's own save folder.
-#define GAMELIB_CE_SAVE_DIR "SaveCE"
-
 // CE (release 1, R3): CE's own loose data layer.
 #define GAMELIB_CE_DATA_DIR "ce-data"
-
-// CE (release 1, R4): CE's own settings file, when present.
-#define GAMELIB_CE_CONFIG "arcanum-ce.cfg"
 
 // CE (release 1, R9): the log file `log file` writes, in the game folder.
 #define GAMELIB_LOG_FILE "arcanum-ce.log"
@@ -339,17 +333,8 @@ bool gamelib_init(GameInitInfo* init_info)
     if (init_info->editor) {
         settings_init(&settings, "worlded.cfg");
     } else {
-        // CE (release 1, R4, 2026-10-13): a release keeps CE's settings in
-        // their own file, so the original's `arcanum.cfg` is never touched.
-        // Without `arcanum-ce.cfg`, CE reads and writes `arcanum.cfg` as ever.
-        FILE* ce_config = fopen(GAMELIB_CE_CONFIG, "rt");
-        if (ce_config != NULL) {
-            fclose(ce_config);
-            settings_init(&settings, GAMELIB_CE_CONFIG);
-            tig_debug_printf("gamelib: settings from %s\n", GAMELIB_CE_CONFIG);
-        } else {
-            settings_init(&settings, "arcanum.cfg");
-        }
+        settings_init(&settings, GAMELIB_CE_CONFIG);
+        tig_debug_printf("gamelib: settings from %s\n", GAMELIB_CE_CONFIG);
     }
 
     settings_load(&settings);
@@ -376,14 +361,12 @@ bool gamelib_init(GameInitInfo* init_info)
         tig_debug_log_file_discard_early();
     }
 
-    // CE (`ce save folder`; release 1, R2, zsogg 2026-10-13): CE's saves go to
-    // their own folder, `SaveCE` beside the original's `Save` in the module,
-    // because the original cannot load a save CE wrote (the area count, card
-    // H4). Every relative `save\...` path is redirected in the file layer
-    // (`tig_file_set_save_dir`), so the game's paths stay as written. Read
-    // once, here, before the first save path is touched; changing it takes
-    // effect at the next start.
-    tig_file_set_save_dir(feature_enabled(FEATURE_CE_SAVE_FOLDER) ? GAMELIB_CE_SAVE_DIR : NULL);
+    // The older reader can't load our Area header. Even a missing config
+    // or a mod override must never send a write to the original's Save.
+    tig_file_set_save_dir(GAMELIB_CE_SAVE_DIR);
+    if (tig_file_save_dir()[0] == '\0') {
+        return false;
+    }
 
     // CE (`save scratch in memory`, card HW1): `Save\\Current`, the scratch
     // folder a load unpacks the slot into and a save packs, in memory. Read
@@ -741,63 +724,6 @@ void gamelib_modlist_destroy(GameModuleList* module_list)
     module_list->paths = NULL;
 }
 
-// CE (`ce save folder`, R2): the save folder's name for an explicit path.
-static const char* gamelib_save_dir_name(void)
-{
-    const char* name = tig_file_save_dir();
-    return name[0] != '\0' ? name : "save";
-}
-
-// CE (`ce save folder`; release 1, R2): the first time a module is loaded with
-// CE's own save folder and that folder does not exist, the original's saved
-// games are copied into it - one way: CE reads the original's saves, and the
-// original's folder is only ever read. The slot files only; `Current` and
-// CE's transaction folder are working state. Later saves made by the original
-// are not copied again.
-static void gamelib_save_import(void)
-{
-    char ce_dir[TIG_MAX_PATH];
-    char pattern[TIG_MAX_PATH];
-    char src[TIG_MAX_PATH];
-    char dst[TIG_MAX_PATH];
-    TigFileList file_list;
-    unsigned int index;
-    int copied = 0;
-
-    if (tig_file_save_dir()[0] == '\0' || gamelib_mod_dir_path[0] == '\0') {
-        return;
-    }
-
-    snprintf(ce_dir, sizeof(ce_dir), "%s\\%s", gamelib_mod_dir_path, tig_file_save_dir());
-    if (tig_file_is_directory(ce_dir)) {
-        return;
-    }
-    if (!tig_file_mkdir(ce_dir)) {
-        tig_debug_printf("gamelib: could not create %s\n", ce_dir);
-        return;
-    }
-
-    snprintf(pattern, sizeof(pattern), "%s\\save\\slot*.*", gamelib_mod_dir_path);
-    tig_file_list_create(&file_list, pattern);
-    // Choose before copying: the new files won't retain the original dates.
-    save_transaction_select_labels(&file_list);
-    for (index = 0; index < file_list.count; index++) {
-        if ((file_list.entries[index].attributes & TIG_FILE_ATTRIBUTE_SUBDIR) != 0) {
-            continue;
-        }
-        snprintf(src, sizeof(src), "%s\\save\\%s", gamelib_mod_dir_path, file_list.entries[index].path);
-        snprintf(dst, sizeof(dst), "%s\\%s", ce_dir, file_list.entries[index].path);
-        if (tig_file_copy(src, dst)) {
-            copied++;
-        } else {
-            tig_debug_printf("gamelib: could not copy %s into %s\n", src, ce_dir);
-        }
-    }
-    tig_file_list_destroy(&file_list);
-    tig_debug_printf("gamelib: CE's save folder %s created; %d file(s) of the original's saves copied\n",
-        ce_dir, copied);
-}
-
 // 0x402A50
 bool gamelib_mod_load(const char* path)
 {
@@ -817,7 +743,13 @@ bool gamelib_mod_load(const char* path)
 
     gamelib_mod_guid_valid = true;
 
-    gamelib_save_import();
+    // A fresh profile starts empty. Importing an existing campaign is a
+    // separate decision: neither its rules nor its files are guessed here.
+    if (!tig_file_mkdir("Save")) {
+        tig_debug_printf("gamelib_mod_load(): cannot create %s\n", GAMELIB_CE_SAVE_DIR);
+        gamelib_unload_module_data();
+        return false;
+    }
     // Repair interrupted saves at startup, not just on the load screen.
     if (!gamelib_init_info.editor) gamelib_slot_recover();
 
@@ -1619,7 +1551,7 @@ void gamelib_savelist_create_module(const char* module, GameSaveList* save_list)
 
     // CE (`ce save folder`, R2): this path is explicit, so the file layer
     // leaves it alone; it names the save folder itself.
-    snprintf(path, sizeof(path), ".\\Modules\\%s\\%s\\slot*.*", module, gamelib_save_dir_name());
+    snprintf(path, sizeof(path), ".\\Modules\\%s\\%s\\slot*.*", module, GAMELIB_CE_SAVE_DIR);
     tig_file_list_create(&file_list, path);
     save_transaction_select_labels(&file_list);
 
@@ -1675,7 +1607,7 @@ void gamelib_savelist_sort(GameSaveList* save_list, GameSaveListOrder order, boo
             snprintf(path, sizeof(path),
                 ".\\Modules\\%s\\%s\\%s.gsi",
                 save_list->module,
-                gamelib_save_dir_name(),
+                GAMELIB_CE_SAVE_DIR,
                 save_list->names[index]);
         } else {
             snprintf(path, sizeof(path),

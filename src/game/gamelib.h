@@ -5,6 +5,10 @@
 #include "game/settings.h"
 #include "game/timeevent.h"
 
+// Keep experimental campaigns separate from both retail and Combat.
+#define GAMELIB_CE_SAVE_DIR "SaveDesktop"
+#define GAMELIB_CE_CONFIG "arcanum-desktop.cfg"
+
 #define DIFFICULTY_KEY "difficulty"
 #define VIOLENCE_FILTER_KEY "violence filter"
 #define TURN_BASED_KEY "turn-based"

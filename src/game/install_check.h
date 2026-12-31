@@ -15,7 +15,7 @@
 //     the pre-UAP prototypes there (MODDING-NOTES quirk 35), and the loose copy
 //     wins, hiding UAP's fixes (65 on the project's own installation,
 //     2026-10-03);
-//   - CE's own layout: `arcanum-ce.cfg`, `ce-data`, `ce-mods`, `SaveCE`.
+//   - The engine's own config, `ce-data`, `ce-mods` and save folder.
 //
 // `-check-install-fix` also moves the shadowing prototypes into
 // `data/proto-shadowing-backup/`, with a list of what it moved, so the

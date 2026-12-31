@@ -6,6 +6,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "game/gamelib.h"
 #include "tig/compat.h"
 #include "tig/database.h"
 #include "tig/qsort.h"
@@ -76,7 +77,7 @@ static bool install_check_find(const char* dir, const char* name, char* out, siz
 }
 
 // Optional items read "absent" rather than "MISSING": a fresh install has no
-// `ce-data` and no `SaveCE` yet, and the setup scripts print this report to
+// `ce-data` and no save directory yet, and the setup scripts print this report to
 // players (release 1, R7).
 static void install_check_report(const char* what, bool present, const char* note)
 {
@@ -252,13 +253,12 @@ int install_check_run(bool fix)
         "optional; CE uses its settings when present");
 
     printf("\nArcanum CE's own files\n");
-    install_check_report("arcanum-ce.cfg", install_check_exists("arcanum-ce.cfg"),
-        "optional; without it CE uses arcanum.cfg");
+    install_check_report(GAMELIB_CE_CONFIG, install_check_exists(GAMELIB_CE_CONFIG),
+        "optional; otherwise uses engine defaults");
     install_check_report("ce-data/ (CE's own layer)", install_check_is_dir("ce-data"), "optional");
     install_check_report("ce-mods/ (optional mod bundles)", install_check_is_dir("ce-mods"), "optional");
-    snprintf(path, sizeof(path), "modules/Arcanum/SaveCE");
-    install_check_report("modules/Arcanum/SaveCE", install_check_is_dir(path),
-        "optional; created on CE's first start with `ce save folder`");
+    snprintf(path, sizeof(path), "modules/Arcanum/" GAMELIB_CE_SAVE_DIR);
+    install_check_report(path, install_check_is_dir(path), "created on first start");
 
     printf("\nLoose prototypes that hide the archives' versions (data/proto)\n");
     if (!install_check_find(".", "data", path, sizeof(path))
