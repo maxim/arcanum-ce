@@ -1,3 +1,5 @@
+#include <limits.h>
+
 #include "game/script.h"
 
 #include "game/ai.h"
@@ -41,13 +43,19 @@
 #include "game/trap.h"
 #include "game/ui.h"
 
-#define MAX_CACHE_ENTRIES 100
+// CE (card HW1, zsogg 2026-11-11): 1024 parsed scripts to start with, not the
+// original's 100 (`calloc(0x64, 0x18)` at 0x4446E7), so most of the game's
+// scripts stay parsed; and the table grows by `SCRIPT_CACHE_GROW` rather than
+// quitting when every entry is in use (`cache_find`).
+#define SCRIPT_CACHE_INITIAL_CAPACITY 1024
+#define SCRIPT_CACHE_GROW 256
 #define MAX_GLOBAL_VARS 2000
 #define MAX_GLOBAL_FLAGS 100
 
 #define NEXT -1
 #define RETURN_AND_SKIP_DEFAULT -2
 #define RETURN_AND_RUN_DEFAULT -3
+#define INVALID_OPERAND -5
 
 typedef struct ScriptCacheEntry {
     /* 0000 */ int script_id;
@@ -55,6 +63,19 @@ typedef struct ScriptCacheEntry {
     /* 0010 */ int ref_count;
     /* 0014 */ ScriptFile* file;
 } ScriptCacheEntry;
+
+typedef struct ScriptOperandError {
+    int script_id;
+    const char* script_name;
+    const char* instruction;
+    const char* branch;
+    const char* domain;
+    int line;
+    int slot;
+    int value;
+    int minimum;
+    int maximum;
+} ScriptOperandError;
 
 typedef struct ScriptState {
     /* 0000 */ ScriptInvocation* invocation;
@@ -70,24 +91,253 @@ typedef struct ScriptState {
     /* 039C */ int lc_vars[10];
     /* 03C4 */ int field_3C4;
     /* 03C8 */ int64_t lc_objs[10];
+    bool invalid_operand;
+    ScriptOperandError operand_error;
 } ScriptState;
+
+typedef struct ScriptOperandSpec {
+    const char* name;
+    uint8_t used_slots;
+    uint8_t focus_slots;
+} ScriptOperandSpec;
+
+#define SCRIPT_OPERAND_SPEC(name, used, focus) \
+    [name] = { #name, used, focus }
+
+// The masks name the physical operand slots consumed by each instruction.
+// Most instructions use a contiguous prefix. SAT_CALL_SCRIPT_IN is the one
+// exception: it reads script, line and delay from slots 0, 1 and 4 while the
+// focus-object slots 2 and 3 belong only to SAT_CALL_SCRIPT_AT. Keeping the
+// physical masks here prevents unused serialized garbage from being mistaken
+// for runnable operands.
+static const ScriptOperandSpec script_condition_operand_specs[SCT_WAITING_FOR_LEADER + 1] = {
+    SCRIPT_OPERAND_SPEC(SCT_TRUE, 0x00, 0x00),
+    SCRIPT_OPERAND_SPEC(SCT_DAYTIME, 0x00, 0x00),
+    SCRIPT_OPERAND_SPEC(SCT_HAS_GOLD, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_LOCAL_FLAG, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SCT_EQ, 0x03, 0x00),
+    SCRIPT_OPERAND_SPEC(SCT_LE, 0x03, 0x00),
+    SCRIPT_OPERAND_SPEC(SCT_PC_QUEST_STATE, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_GLOBAL_QUEST_STATE, 0x03, 0x00),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_HAS_BLESS, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_HAS_CURSE, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_MET_PC_BEFORE, 0x03, 0x03),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_HAS_BAD_ASSOCIATES, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_POLYMORPHED, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_SHRUNK, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_HAS_BODY_SPELL, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_INVISIBLE, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_HAS_MIRROR_IMAGE, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_HAS_ITEM_NAMED, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_FOLLOWING_PC, 0x03, 0x03),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_MONSTER_OF_TYPE, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_NAMED, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_WIELDING_ITEM, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_DEAD, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_HAS_MAX_FOLLOWERS, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_CAN_OPEN_CONTAINER, 0x03, 0x03),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_HAS_SURRENDERED, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_IN_DIALOG, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_SWITCHED_OFF, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_CAN_SEE_OBJ, 0x03, 0x03),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_CAN_HEAR_OBJ, 0x03, 0x03),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_INVULNERABLE, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_IN_COMBAT, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_AT_LOCATION, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_HAS_REPUTATION, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_WITHIN_RANGE, 0x0F, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_INFLUENCED_BY_SPELL, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_OPEN, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_ANIMAL, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_UNDEAD, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_JILTED, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_RUMOR_KNOWN, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_RUMOR_QUELLED, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SCT_OBJ_IS_BUSTED, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_GLOBAL_FLAG, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SCT_CAN_OPEN_PORTAL, 0x07, 0x03),
+    SCRIPT_OPERAND_SPEC(SCT_SECTOR_IS_BLOCKED, 0x03, 0x00),
+    SCRIPT_OPERAND_SPEC(SCT_MONSTERGEN_DISABLED, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SCT_IDENTIFIED, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_KNOWS_SPELL, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_MASTERED_SPELL_COLLEGE, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_ITEMS_ARE_BEING_REWIELDED, 0x00, 0x00),
+    SCRIPT_OPERAND_SPEC(SCT_PROWLING, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SCT_WAITING_FOR_LEADER, 0x01, 0x01),
+};
+
+static const ScriptOperandSpec script_action_operand_specs[SAT_SET_NIGHT_STANDPOINT_EX + 1] = {
+    SCRIPT_OPERAND_SPEC(SAT_DO_NOTHING, 0x00, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_RETURN_AND_SKIP_DEFAULT, 0x00, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_RETURN_AND_RUN_DEFAULT, 0x00, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_GOTO, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_DIALOG, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_REMOVE_THIS_SCRIPT, 0x00, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_CHANGE_THIS_SCRIPT_TO_SCRIPT, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_CALL_SCRIPT, 0x0F, 0x0C),
+    SCRIPT_OPERAND_SPEC(SAT_SET_LOCAL_FLAG, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_CLEAR_LOCAL_FLAG, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_ASSIGN_NUM, 0x03, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_ADD, 0x07, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_SUBTRACT, 0x07, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_MULTIPLY, 0x07, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_DIVIDE, 0x07, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_ASSIGN_OBJ, 0x03, 0x03),
+    SCRIPT_OPERAND_SPEC(SAT_SET_PC_QUEST_STATE, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_SET_QUEST_GLOBAL_STATE, 0x03, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_LOOP_FOR, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_LOOP_END, 0x00, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_LOOP_BREAK, 0x00, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_CRITTER_FOLLOW, 0x03, 0x03),
+    SCRIPT_OPERAND_SPEC(SAT_CRITTER_DISBAND, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_FLOAT_LINE, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_PRINT_LINE, 0x03, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_ADD_BLESSING, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_REMOVE_BLESSING, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_ADD_CURSE, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_REMOVE_CURSE, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_GET_REACTION, 0x07, 0x03),
+    SCRIPT_OPERAND_SPEC(SAT_SET_REACTION, 0x07, 0x03),
+    SCRIPT_OPERAND_SPEC(SAT_ADJUST_REACTION, 0x07, 0x03),
+    SCRIPT_OPERAND_SPEC(SAT_GET_ARMOR, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_GET_STAT, 0x07, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_GET_OBJECT_TYPE, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_ADJUST_GOLD, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_ATTACK, 0x03, 0x03),
+    SCRIPT_OPERAND_SPEC(SAT_RANDOM, 0x07, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_GET_SOCIAL_CLASS, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_GET_ORIGIN, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_TRANSFORM_ATTACHEE_INTO_BASIC_PROTOTYPE, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_TRANSFER_ITEM, 0x07, 0x06),
+    SCRIPT_OPERAND_SPEC(SAT_GET_STORY_STATE, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_SET_STORY_STATE, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_TELEPORT, 0x0F, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_SET_DAY_STANDPOINT, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_SET_NIGHT_STANDPOINT, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_GET_SKILL, 0x07, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_CAST_SPELL, 0x07, 0x05),
+    SCRIPT_OPERAND_SPEC(SAT_MARK_MAP_LOCATION, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_SET_RUMOR, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_QUELL_RUMOR, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_CREATE_OBJECT, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_SET_LOCK_STATE, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_CALL_SCRIPT_IN, 0x13, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_CALL_SCRIPT_AT, 0x1F, 0x0C),
+    SCRIPT_OPERAND_SPEC(SAT_TOGGLE_STATE, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_TOGGLE_INVULNERABILITY, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_KILL, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_CHANGE_ART_NUM, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_DAMAGE, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_CAST_SPELL_ON, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_ACTION_PERFORM_ANIMATION, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_GIVE_QUEST_XP, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_WRITTEN_UI_START_BOOK, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_WRITTEN_UI_START_IMAGE, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_CREATE_ITEM, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_ACTION_WAIT_FOR_LEADER, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_DESTROY, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_ACTION_WALK_TO, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_GET_WEAPON_TYPE, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_DISTANCE_BETWEEN, 0x07, 0x03),
+    SCRIPT_OPERAND_SPEC(SAT_ADD_REPUTATION, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_REMOVE_REPUTATION, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_ACTION_RUN_TO, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_HEAL_HP, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_HEAL_FATIGUE, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_ADD_EFFECT, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_REMOVE_EFFECT, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_ACTION_USE_ITEM, 0x1F, 0x07),
+    SCRIPT_OPERAND_SPEC(SAT_GET_MAGICTECH_ADJUSTMENT, 0x1F, 0x0E),
+    SCRIPT_OPERAND_SPEC(SAT_CALL_SCRIPT_EX, 0x0F, 0x09),
+    SCRIPT_OPERAND_SPEC(SAT_PLAY_SOUND, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_PLAY_SOUND_ON, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_GET_AREA, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_QUEUE_NEWSPAPER, 0x03, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_FLOAT_NEWSPAPER_HEADLINE, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_PLAY_SOUND_SCHEME, 0x03, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_TOGGLE_OPEN_CLOSED, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_GET_FACTION, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_GET_SCROLL_DISTANCE, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_GET_MAGICTECH_ADJUSTMENT_EX, 0x0F, 0x06),
+    SCRIPT_OPERAND_SPEC(SAT_RENAME, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_ACTION_BECOME_PRONE, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_SET_WRITTEN_START, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_GET_LOCATION, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_GET_DAY_SINCE_STARTUP, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_GET_CURRENT_HOUR, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_GET_CURRENT_MINUTE, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_CHANGE_SCRIPT, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_SET_GLOBAL_FLAG, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_CLEAR_GLOBAL_FLAG, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_FADE_AND_TELEPORT, 0x7F, 0x08),
+    SCRIPT_OPERAND_SPEC(SAT_FADE, 0x0F, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_PLAY_SPELL_EYE_CANDY, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_GET_HOURS_SINCE_STARTUP, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_TOGGLE_SECTOR_BLOCKED, 0x03, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_GET_HIT_POINTS, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_GET_FATIGUE_POINTS, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_ACTION_STOP_ATTACKING, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_TOGGLE_MONSTER_GENERATOR, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_GET_ARMOR_COVERAGE, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_GIVE_SPELL_MASTERY_IN_COLLEGE, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_UNFOG_TOWNMAP, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_START_WRITTEN_UI, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_ACTION_TRY_TO_STEAL_100_COINS, 0x03, 0x03),
+    SCRIPT_OPERAND_SPEC(SAT_STOP_SPELL_EYE_CANDY, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_GRANT_ONE_FATE_POINT, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_CAST_FREE_SPELL, 0x07, 0x05),
+    SCRIPT_OPERAND_SPEC(SAT_SET_PC_QUEST_UNBOTCHED, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_PLAY_SCRIPT_EYE_CANDY, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_ACTION_CAST_UNRESISTABLE_SPELL, 0x07, 0x05),
+    SCRIPT_OPERAND_SPEC(SAT_ACTION_CAST_FREE_UNRESISTABLE_SPELL, 0x07, 0x05),
+    SCRIPT_OPERAND_SPEC(SAT_TOUCH_ART, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_STOP_SCRIPT_EYE_CANDY, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_REMOVE_SCRIPT_CALL, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_DESTROY_ITEM_NAMED, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_TOGGLE_ITEM_INVENTORY_DISPLAY, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_HEAL_POISON, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_START_SCHEMATIC_UI, 0x01, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_STOP_SPELL, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_QUEUE_SLIDE, 0x01, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_END_GAME_AND_PLAY_SLIDES, 0x00, 0x00),
+    SCRIPT_OPERAND_SPEC(SAT_SET_ROTATION, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_SET_FACTION, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_DRAIN_CHARGES, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_CAST_UNRESISTABLE_SPELL, 0x03, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_ADJUST_STAT, 0x07, 0x02),
+    SCRIPT_OPERAND_SPEC(SAT_APPLY_UNRESISTABLE_DAMAGE, 0x07, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_SET_AUTOLEVEL_SCHEME, 0x03, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_SET_DAY_STANDPOINT_EX, 0x0F, 0x01),
+    SCRIPT_OPERAND_SPEC(SAT_SET_NIGHT_STANDPOINT_EX, 0x0F, 0x01),
+};
+
+#undef SCRIPT_OPERAND_SPEC
 
 static int script_execute_condition(ScriptCondition* condition, int line, ScriptState* state);
 static int script_execute_action(ScriptAction* action, int line, ScriptState* state);
-static bool sub_44AFF0(TimeEvent* timeevent);
-static void sub_44B030(ScriptAction* action, ScriptState* state);
-static void sub_44B170(ScriptAction* action, ScriptState* state);
+static bool script_file_validate(ScriptFile* script_file, int script_id, ScriptOperandError* error);
+static bool script_validate_condition(ScriptCondition* condition, int line, ScriptOperandError* error);
+static bool script_validate_action(ScriptAction* action, int line, const char* branch, ScriptOperandError* error);
+static bool script_execute_file(ScriptInvocation* invocation, ScriptFile* script_file,
+    ScriptFlags flags, ScriptState* state);
+static void script_report_operand_error(const ScriptOperandError* error);
+static bool script_resolve_index(ScriptValueType type, int operand, int minimum, int maximum,
+    ScriptState* state, int line, const char* branch, const char* instruction,
+    int slot, const char* domain, int* value_ptr);
+static bool script_timeevent_check(TimeEvent* timeevent);
+static void script_call_script(ScriptAction* action, ScriptState* state);
+static void script_call_script_ex(ScriptAction* action, ScriptState* state);
 static void script_float_line(ScriptAction* action, ScriptState* state);
 static void script_print_line(ScriptAction* action, ScriptState* state);
 static int script_resolve_focus_obj(ScriptFocusObject type, int index, ScriptState* state, int64_t* objs, ObjectList* l);
-static void sub_44B8F0(ScriptFocusObject type, ObjectList* l);
+static void script_release_focus_objs(ScriptFocusObject type, ObjectList* l);
 static int64_t script_get_obj(ScriptFocusObject type, int index, ScriptState* state);
 static void script_set_obj(ScriptFocusObject type, int index, ScriptState* state, int64_t obj);
 static int script_get_value(ScriptValueType type, int index, ScriptState* state);
 static void script_set_value(ScriptValueType type, int index, ScriptState* state, int value);
-static int sub_44BC60(ScriptState* state);
-static bool sub_44C140(Script* scr, unsigned int index, ScriptCondition* entry);
-static bool sub_44C1B0(ScriptFile* script_file, unsigned int index, ScriptCondition* entry);
+static int script_skip_to_loop_end(ScriptState* state);
+static bool script_entry_get(Script* scr, unsigned int index, ScriptCondition* entry);
+static bool script_file_entry_get(ScriptFile* script_file, unsigned int index, ScriptCondition* entry);
 static ScriptFile* script_lock(int script_id);
 static void script_unlock(int script_id);
 static bool script_file_create(ScriptFile** script_file_ptr);
@@ -95,8 +345,13 @@ static bool script_file_destroy(ScriptFile* script_file);
 static bool cache_add(int cache_entry_id, int script_id);
 static void cache_remove(int cache_entry_id);
 static int cache_find(int script_id);
-static bool script_file_load_hdr(TigFile* stream, ScriptHeader* hdr);
-static bool script_file_load_code(TigFile* stream, ScriptFile* script_file);
+// Declared in `script.h` rather than here (card H6): these two turn a `.scr`
+// file's bytes into a `ScriptFile`, and `tests/fuzz_probe.c` points malformed
+// files at them. Both definitions below were already written without
+// `static`; only these forward declarations gave them internal linkage, so
+// this changes what can link to them and nothing about what they do.
+bool script_file_load_hdr(TigFile* stream, ScriptHeader* hdr);
+bool script_file_load_code(TigFile* stream, ScriptFile* script_file);
 static void script_fx_play(int64_t obj, int fx_id);
 static void script_fx_stop(int64_t obj, int fx_id);
 
@@ -104,7 +359,7 @@ static void script_fx_stop(int64_t obj, int fx_id);
 static mes_file_handle_t script_story_state_mes_file = MES_FILE_HANDLE_INVALID;
 
 // 0x5A5700
-int dword_5A5700[3] = {
+int script_slide_nums[3] = {
     997,
     998,
     999,
@@ -132,7 +387,7 @@ static bool script_editor;
 static IsoRedrawFunc* script_iso_window_draw;
 
 // 0x5E2FE4
-static int dword_5E2FE4;
+static int script_timeevent_match_num;
 
 // 0x5E2FE8
 static ScriptFloatLineFunc script_float_line_func;
@@ -143,8 +398,15 @@ static ScriptStartDialogFunc script_start_dialog_func;
 // 0x5E2FF0
 static ScriptCacheEntry* script_cache_entries;
 
+// CE (card HW1): the number of entries `script_cache_entries` holds.
+static int script_cache_capacity;
+// The production target is always script_execute. The focused VM suite swaps
+// it briefly so SAT_CALL_SCRIPT can exercise a supplied accepted child file
+// without inventing a second cache or filesystem implementation.
+static bool (*script_nested_execute_func)(ScriptInvocation*) = script_execute;
+
 // 0x5E2FF8
-static int64_t qword_5E2FF8;
+static int64_t script_timeevent_match_obj;
 
 // 0x4446E0
 bool script_init(GameInitInfo* init_info)
@@ -152,11 +414,12 @@ bool script_init(GameInitInfo* init_info)
     int index;
 
     script_editor = init_info->editor;
-    script_cache_entries = (ScriptCacheEntry*)CALLOC(MAX_CACHE_ENTRIES, sizeof(ScriptCacheEntry));
+    script_cache_capacity = SCRIPT_CACHE_INITIAL_CAPACITY;
+    script_cache_entries = (ScriptCacheEntry*)CALLOC(script_cache_capacity, sizeof(ScriptCacheEntry));
     script_global_vars = (int*)CALLOC(MAX_GLOBAL_VARS, sizeof(int));
     script_global_flags = (int*)CALLOC(MAX_GLOBAL_FLAGS, sizeof(int));
 
-    for (index = 0; index < MAX_CACHE_ENTRIES; index++) {
+    for (index = 0; index < script_cache_capacity; index++) {
         script_cache_entries[index].script_id = 0;
     }
 
@@ -196,7 +459,7 @@ void script_reset(void)
 {
     int index;
 
-    for (index = 0; index < MAX_CACHE_ENTRIES; index++) {
+    for (index = 0; index < script_cache_capacity; index++) {
         cache_remove(index);
     }
 
@@ -216,12 +479,13 @@ void script_exit(void)
 {
     int index;
 
-    for (index = 0; index < MAX_CACHE_ENTRIES; index++) {
+    for (index = 0; index < script_cache_capacity; index++) {
         cache_remove(index);
     }
 
     script_story_state = 0;
     FREE(script_cache_entries);
+    script_cache_capacity = 0;
     FREE(script_global_vars);
     FREE(script_global_flags);
 
@@ -274,6 +538,339 @@ void script_set_callbacks(ScriptStartDialogFunc start_dialog_func, ScriptFloatLi
     script_float_line_func = float_line_func;
 }
 
+static bool script_operand_error_set(ScriptOperandError* error,
+    const char* instruction,
+    const char* branch,
+    const char* domain,
+    int line,
+    int slot,
+    int value,
+    int minimum,
+    int maximum)
+{
+    if (error != NULL) {
+        error->instruction = instruction;
+        error->branch = branch;
+        error->domain = domain;
+        error->line = line;
+        error->slot = slot;
+        error->value = value;
+        error->minimum = minimum;
+        error->maximum = maximum;
+    }
+    return false;
+}
+
+static void script_operand_error_set_context(ScriptOperandError* error,
+    int script_id,
+    const char* script_name)
+{
+    if (error != NULL) {
+        error->script_id = script_id;
+        error->script_name = script_name;
+    }
+}
+
+static bool script_validate_record(int type,
+    const uint8_t op_type[8],
+    const int op_value[8],
+    const ScriptOperandSpec* specs,
+    int specs_length,
+    const char* record_kind,
+    const char* branch,
+    int line,
+    ScriptOperandError* error)
+{
+    const ScriptOperandSpec* spec;
+
+    if (type < 0 || type >= specs_length || specs[type].name == NULL) {
+        return script_operand_error_set(error,
+            record_kind,
+            branch,
+            "opcode",
+            line,
+            -1,
+            type,
+            0,
+            specs_length - 1);
+    }
+
+    spec = &(specs[type]);
+    for (int slot = 0; slot < 8; slot++) {
+        int value;
+        int value_type;
+
+        if ((spec->used_slots & (1u << slot)) == 0) {
+            continue;
+        }
+
+        value_type = op_type[slot];
+        value = op_value[slot];
+        if ((spec->focus_slots & (1u << slot)) != 0) {
+            if (value_type < SFO_TRIGGERER || value_type > SFO_ANY_ITEM_IN_VICINITY) {
+                return script_operand_error_set(error,
+                    spec->name,
+                    branch,
+                    "focus object type",
+                    line,
+                    slot,
+                    value_type,
+                    SFO_TRIGGERER,
+                    SFO_ANY_ITEM_IN_VICINITY);
+            }
+            if (value_type == SFO_LOCAL_OBJECT
+                && (value < 0 || value >= (int)(sizeof(((ScriptState*)0)->lc_objs) / sizeof(int64_t)))) {
+                return script_operand_error_set(error,
+                    spec->name,
+                    branch,
+                    "local object index",
+                    line,
+                    slot,
+                    value,
+                    0,
+                    (int)(sizeof(((ScriptState*)0)->lc_objs) / sizeof(int64_t)) - 1);
+            }
+            continue;
+        }
+
+        if (value_type < SVT_COUNTER || value_type > SVT_PC_FLAG) {
+            return script_operand_error_set(error,
+                spec->name,
+                branch,
+                "operand type",
+                line,
+                slot,
+                value_type,
+                SVT_COUNTER,
+                SVT_PC_FLAG);
+        }
+
+        switch (value_type) {
+        case SVT_COUNTER:
+            if (value < 0 || value >= (int)sizeof(((ScriptHeader*)0)->counters)) {
+                return script_operand_error_set(error, spec->name, branch,
+                    "counter index", line, slot, value, 0,
+                    (int)sizeof(((ScriptHeader*)0)->counters) - 1);
+            }
+            break;
+        case SVT_GL_VAR:
+            if (value < 0 || value >= MAX_GLOBAL_VARS) {
+                return script_operand_error_set(error, spec->name, branch,
+                    "global variable index", line, slot, value, 0, MAX_GLOBAL_VARS - 1);
+            }
+            break;
+        case SVT_LC_VAR:
+            if (value < 0 || value >= (int)(sizeof(((ScriptState*)0)->lc_vars) / sizeof(int))) {
+                return script_operand_error_set(error, spec->name, branch,
+                    "local variable index", line, slot, value, 0,
+                    (int)(sizeof(((ScriptState*)0)->lc_vars) / sizeof(int)) - 1);
+            }
+            break;
+        case SVT_GL_FLAG:
+            if (value < 0 || value >= MAX_GLOBAL_FLAGS * 32) {
+                return script_operand_error_set(error, spec->name, branch,
+                    "global flag index", line, slot, value, 0, MAX_GLOBAL_FLAGS * 32 - 1);
+            }
+            break;
+        case SVT_PC_VAR:
+        case SVT_PC_FLAG: {
+            int focus_type = (int)(((uint32_t)value) >> 16);
+            if (focus_type < SFO_TRIGGERER || focus_type > SFO_ANY_ITEM_IN_VICINITY) {
+                return script_operand_error_set(error, spec->name, branch,
+                    "embedded focus object type", line, slot, focus_type,
+                    SFO_TRIGGERER, SFO_ANY_ITEM_IN_VICINITY);
+            }
+            break;
+        }
+        case SVT_NUMBER:
+            break;
+        }
+
+        if (value_type == SVT_NUMBER) {
+            const char* domain = NULL;
+            int minimum = 0;
+            int maximum = 0;
+
+            if (specs == script_condition_operand_specs) {
+                if (type == SCT_LOCAL_FLAG && slot == 0) {
+                    domain = "local flag bit";
+                    maximum = 31;
+                } else if (type == SCT_GLOBAL_FLAG && slot == 0) {
+                    domain = "global flag index";
+                    maximum = MAX_GLOBAL_FLAGS * 32 - 1;
+                }
+            } else {
+                if ((type == SAT_SET_LOCAL_FLAG || type == SAT_CLEAR_LOCAL_FLAG)
+                    && slot == 0) {
+                    domain = "local flag bit";
+                    maximum = 31;
+                } else if ((type == SAT_SET_GLOBAL_FLAG || type == SAT_CLEAR_GLOBAL_FLAG)
+                    && slot == 0) {
+                    domain = "global flag index";
+                    maximum = MAX_GLOBAL_FLAGS * 32 - 1;
+                } else if (type == SAT_CHANGE_SCRIPT && slot == 1) {
+                    domain = "attachment point";
+                    minimum = SAP_EXAMINE;
+                    maximum = SAP_CRITICAL_MISS;
+                }
+            }
+
+            if (domain != NULL && (value < minimum || value > maximum)) {
+                return script_operand_error_set(error, spec->name, branch,
+                    domain, line, slot, value, minimum, maximum);
+            }
+        }
+    }
+
+    return true;
+}
+
+static bool script_validate_condition(ScriptCondition* condition, int line, ScriptOperandError* error)
+{
+    return script_validate_record(condition->type,
+        condition->op_type,
+        condition->op_value,
+        script_condition_operand_specs,
+        sizeof(script_condition_operand_specs) / sizeof(script_condition_operand_specs[0]),
+        "condition",
+        "if",
+        line,
+        error);
+}
+
+static bool script_validate_action(ScriptAction* action, int line, const char* branch, ScriptOperandError* error)
+{
+    return script_validate_record(action->type,
+        action->op_type,
+        action->op_value,
+        script_action_operand_specs,
+        sizeof(script_action_operand_specs) / sizeof(script_action_operand_specs[0]),
+        "action",
+        branch,
+        line,
+        error);
+}
+
+static bool script_file_validate(ScriptFile* script_file, int script_id, ScriptOperandError* error)
+{
+    for (int line = 0; line < script_file->num_entries; line++) {
+        ScriptCondition* condition = &(script_file->entries[line]);
+        if (!script_validate_condition(condition, line, error)
+            || !script_validate_action(&(condition->action), line, "then", error)
+            || !script_validate_action(&(condition->els), line, "else", error)) {
+            script_operand_error_set_context(error, script_id, script_file->description);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void script_report_operand_error(const ScriptOperandError* error)
+{
+    tig_debug_printf(
+        "Script: invalid operand: script %d \"%.40s\", line %d, %s %s slot %d: "
+        "%s value %d is outside %d..%d; invocation refused\n",
+        error->script_id,
+        error->script_name != NULL ? error->script_name : "",
+        error->line,
+        error->branch,
+        error->instruction,
+        error->slot,
+        error->domain,
+        error->value,
+        error->minimum,
+        error->maximum);
+}
+
+static bool script_resolve_index(ScriptValueType type,
+    int operand,
+    int minimum,
+    int maximum,
+    ScriptState* state,
+    int line,
+    const char* branch,
+    const char* instruction,
+    int slot,
+    const char* domain,
+    int* value_ptr)
+{
+    int value = script_get_value(type, operand, state);
+    if (value < minimum || value > maximum) {
+        state->invalid_operand = true;
+        script_operand_error_set(&(state->operand_error), instruction, branch,
+            domain, line, slot, value, minimum, maximum);
+        return false;
+    }
+    *value_ptr = value;
+    return true;
+}
+
+// Executes one already-loaded, already-validated script file. Keeping the
+// interpreter loop separate from cache lookup makes its accepted-file path,
+// invalid-invocation stop behavior, and original 1000-step budget directly
+// testable without replacing the VM with a test implementation.
+static bool script_execute_file(ScriptInvocation* invocation,
+    ScriptFile* script_file,
+    ScriptFlags flags,
+    ScriptState* state)
+{
+    ScriptCondition statement;
+    bool run_default = false;
+    int line = invocation->line;
+
+    // NOTE: Original code is probably different.
+    for (int iter = 0; iter < 1000; iter++) {
+        int next;
+
+        if (!script_file_entry_get(script_file, line, &statement)) {
+            run_default = false;
+            break;
+        }
+
+        next = script_execute_condition(&statement, line, state);
+        if (next == INVALID_OPERAND) {
+            script_operand_error_set_context(&(state->operand_error),
+                invocation->script->num, script_file->description);
+            run_default = false;
+            break;
+        }
+        if (next == NEXT) {
+            if (line < script_file->num_entries - 1) {
+                line++;
+            } else {
+                next = RETURN_AND_SKIP_DEFAULT;
+            }
+        } else {
+            line = next;
+        }
+
+        if (next == RETURN_AND_SKIP_DEFAULT
+            || next == RETURN_AND_RUN_DEFAULT
+            || next == -4) {
+            if ((flags & SF_AUTO_REMOVING) != 0) {
+                invocation->script->num = 0;
+            }
+
+            if (next == RETURN_AND_RUN_DEFAULT || next == -4) {
+                run_default = true;
+            }
+            break;
+        }
+    }
+
+    return run_default;
+}
+
+// CE (card PG1): every script run, counted, so a caller that keeps an
+// answer across code that may run one (`ai_find_target`) can tell when it
+// went stale: a script can change anything.
+static unsigned int script_execute_runs;
+
+unsigned int script_execute_count(void)
+{
+    return script_execute_runs;
+}
+
 // 0x4449B0
 bool script_execute(ScriptInvocation* invocation)
 {
@@ -283,17 +880,15 @@ bool script_execute(ScriptInvocation* invocation)
     int saved_script_num;
     ScriptState state;
     ScriptFile* script_file;
-    int iter;
-    int line;
-    int next;
-    ScriptCondition statement;
     bool run_default;
+
+    script_execute_runs++;
 
     if (tig_net_is_active()
         && !tig_net_is_host()) {
         // NOTE: Script at index 1 is not being checked, probably a bug.
-        if (invocation->script->num != dword_5A5700[0]
-            && invocation->script->num != dword_5A5700[2]) {
+        if (invocation->script->num != script_slide_nums[0]
+            && invocation->script->num != script_slide_nums[2]) {
             return false;
         }
     }
@@ -302,7 +897,6 @@ bool script_execute(ScriptInvocation* invocation)
         return false;
     }
 
-    iter = 0;
     run_default = false;
 
     if (!script_flags(invocation->script, &flags)) {
@@ -343,41 +937,15 @@ bool script_execute(ScriptInvocation* invocation)
     state.current_loop_obj = OBJ_HANDLE_NULL;
     memset(state.lc_vars, 0, sizeof(state.lc_vars));
     memset(state.lc_objs, 0, sizeof(state.lc_objs));
+    state.invalid_operand = false;
+    memset(&(state.operand_error), 0, sizeof(state.operand_error));
 
     script_file = script_lock(invocation->script->num);
     if (script_file != NULL) {
-        line = invocation->line;
+        run_default = script_execute_file(invocation, script_file, flags, &state);
 
-        // NOTE: Original code is probably different.
-        for (iter = 0; iter < 1000; iter++) {
-            if (!sub_44C1B0(script_file, line, &statement)) {
-                run_default = false;
-                break;
-            }
-
-            next = script_execute_condition(&statement, line, &state);
-            if (next == NEXT) {
-                if (line < script_file->num_entries - 1) {
-                    line++;
-                } else {
-                    next = RETURN_AND_SKIP_DEFAULT;
-                }
-            } else {
-                line = next;
-            }
-
-            if (next == RETURN_AND_SKIP_DEFAULT
-                || next == RETURN_AND_RUN_DEFAULT
-                || next == -4) {
-                if ((flags & SF_AUTO_REMOVING) != 0) {
-                    invocation->script->num = 0;
-                }
-
-                if (next == RETURN_AND_RUN_DEFAULT || next == -4) {
-                    run_default = true;
-                }
-                break;
-            }
+        if (state.invalid_operand) {
+            script_report_operand_error(&(state.operand_error));
         }
 
         script_unlock(invocation->script->num);
@@ -394,7 +962,7 @@ bool script_execute(ScriptInvocation* invocation)
     }
 
     if (state.loop_cnt != 0) {
-        sub_44B8F0(state.field_398, &(state.objects));
+        script_release_focus_objs(state.field_398, &(state.objects));
     }
 
     return run_default;
@@ -415,14 +983,14 @@ void script_global_var_set(int index, int value)
 // 0x444CF0
 int script_global_flag_get(int index)
 {
-    return (script_global_flags[index / 32] >> (index % 32)) & 1;
+    return ((unsigned int)script_global_flags[index / 32] >> (index % 32)) & 1u;
 }
 
 // 0x444D20
 void script_global_flag_set(int index, int value)
 {
-    script_global_flags[index / 32] &= ~(1 << (index % 32));
-    script_global_flags[index / 32] |= value << (index % 32);
+    script_global_flags[index / 32] &= ~(1u << (index % 32));
+    script_global_flags[index / 32] |= (unsigned int)value << (index % 32);
 }
 
 // 0x444DB0
@@ -450,7 +1018,7 @@ int script_pc_flag_get(int64_t obj, int index)
 
     if (obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_PC) {
         flags = obj_arrayfield_uint32_get(obj, OBJ_F_PC_GLOBAL_FLAGS, index / 32);
-        return (flags >> (index % 32)) & 1;
+        return ((unsigned int)flags >> (index % 32)) & 1u;
     }
 
     return 0;
@@ -463,8 +1031,8 @@ void script_pc_flag_set(int64_t obj, int index, int value)
 
     if (obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_PC) {
         flags = obj_arrayfield_uint32_get(obj, OBJ_F_PC_GLOBAL_FLAGS, index / 32);
-        flags &= ~(1 << (index % 32));
-        flags |= value << (index % 32);
+        flags &= ~(1u << (index % 32));
+        flags |= (unsigned int)value << (index % 32);
         obj_arrayfield_uint32_set(obj, OBJ_F_PC_GLOBAL_FLAGS, index / 32, flags);
     }
 }
@@ -476,21 +1044,31 @@ bool script_local_flag_get(int64_t obj, int index, int flag)
 
     obj_arrayfield_script_get(obj, OBJ_F_SCRIPTS_IDX, index, &scr);
 
-    return scr.num != 0 ? (scr.hdr.flags & (1 << flag)) != 0 : false;
+    // NOTE: the original shifts by the flag unchecked (0x444F48 `shl eax,cl`),
+    // and x86 takes the count mod 32, so `lf61` reads flag 29 and `lf241`
+    // flag 17. Masked here, since a shift past the width is undefined in C.
+    return scr.num != 0 ? (scr.hdr.flags & (1u << (flag & 31))) != 0 : false;
 }
 
 // 0x444F60
-void script_local_flag_set(int64_t obj, int index, int flag, bool enabled)
+void script_local_flag_set(int64_t obj, int index, int flag, int value)
 {
     Script scr;
 
     obj_arrayfield_script_get(obj, OBJ_F_SCRIPTS_IDX, index, &scr);
 
     if (scr.num != 0) {
-        if (enabled) {
-            scr.hdr.flags |= 1 << flag;
+        // FIX (porting bug #378): the value is an int, ORed in shifted, with
+        // no clear first (0x444F8C-0x444F9A `shl eax,cl; or`), so 2 sets the
+        // next flag up and leaves this one as it was; 0 clears it
+        // (0x444FA0-0x444FB3). CE took a bool. Latent: shipped data passes
+        // only 0 and 1.
+        // NOTE: the count is masked as x86 masks the original's (0x444F98,
+        // 0x444FAD `shl ...,cl`), as in the getter.
+        if (value) {
+            scr.hdr.flags |= (unsigned int)value << (flag & 31);
         } else {
-            scr.hdr.flags &= ~(1 << flag);
+            scr.hdr.flags &= ~(1u << (flag & 31));
         }
 
         obj_arrayfield_script_set(obj, OBJ_F_SCRIPTS_IDX, index, &scr);
@@ -504,7 +1082,15 @@ int script_local_counter_get(int64_t obj, int index, int counter)
 
     obj_arrayfield_script_get(obj, OBJ_F_SCRIPTS_IDX, index, &scr);
 
-    return scr.num != 0 ? (scr.hdr.counters >> (8 * counter)) : 0;
+    // FIX (porting bug #70): one byte per counter. The original masks the
+    // shifted word (0x44500C `and $0xff,%eax`); CE returned every higher
+    // counter with it, so `lc 2 N` failed whenever counter 3 was set - the
+    // dice game's roll options never appeared (01620, 01952, 02017, 02098).
+    // NOTE: the original shifts by `8 * counter` unchecked (0x445007 `shl
+    // ecx,3`, 0x44500A `shr eax,cl`), and x86 takes the count mod 32, so
+    // `lc4` reads counter 0 and `lc21` counter 1. Masked here, since a shift
+    // past the width is undefined in C; unsigned, as `shl ecx,3` wraps.
+    return scr.num != 0 ? (scr.hdr.counters >> ((8u * counter) & 31)) & 0xFF : 0;
 }
 
 // 0x445020
@@ -515,8 +1101,10 @@ void script_local_counter_set(int64_t obj, int index, int counter, int value)
     obj_arrayfield_script_get(obj, OBJ_F_SCRIPTS_IDX, index, &scr);
 
     if (scr.num) {
-        scr.hdr.counters &= ~(0xFF << (8 * counter));
-        scr.hdr.counters |= value << (8 * counter);
+        // NOTE: the shifts are masked as x86 masks the original's (0x44505C,
+        // 0x44506B `shl ...,cl` by `8 * counter`), as in the getter.
+        scr.hdr.counters &= ~(0xFFu << ((8u * counter) & 31));
+        scr.hdr.counters |= (unsigned int)(value & 0xFF) << ((8u * counter) & 31);
 
         obj_arrayfield_script_set(obj, OBJ_F_SCRIPTS_IDX, index, &scr);
     }
@@ -585,6 +1173,13 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
     int cnt;
     int index;
     int matched;
+    ScriptOperandError error;
+
+    if (!script_validate_condition(condition, line, &error)) {
+        state->invalid_operand = true;
+        state->operand_error = error;
+        return INVALID_OPERAND;
+    }
 
     switch (condition->type) {
     case SCT_TRUE:
@@ -610,7 +1205,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -621,8 +1216,12 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
     case SCT_LOCAL_FLAG:
         // local flag (num) is set
 
-        value = script_get_value(condition->op_type[0], condition->op_value[0], state);
-        if ((state->invocation->script->hdr.flags & (1 << value)) != 0) {
+        if (!script_resolve_index(condition->op_type[0], condition->op_value[0],
+                0, 31, state, line, "if", "SCT_LOCAL_FLAG", 0,
+                "local flag bit", &value)) {
+            return INVALID_OPERAND;
+        }
+        if ((state->invocation->script->hdr.flags & (1u << value)) != 0) {
             rc = script_execute_action(&(condition->action), line, state);
         } else {
             rc = script_execute_action(&(condition->els), line, state);
@@ -662,7 +1261,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -697,7 +1296,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -718,7 +1317,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -747,7 +1346,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -765,7 +1364,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -783,7 +1382,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -801,7 +1400,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -819,7 +1418,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -837,7 +1436,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -858,7 +1457,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -893,7 +1492,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -915,7 +1514,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -943,7 +1542,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 }
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -961,7 +1560,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -986,7 +1585,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1016,7 +1615,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1031,7 +1630,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
         matched = 0;
         for (index = 0; index < cnt; index++) {
             if (obj_field_int32_get(objs[index], OBJ_F_TYPE) == OBJ_TYPE_NPC) {
-                if (sub_4C1110(objs[index])) {
+                if (reaction_current_pc_get(objs[index])) {
                     matched++;
                 }
             } else {
@@ -1040,7 +1639,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 }
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1058,7 +1657,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1071,7 +1670,9 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
 
         objs[0] = script_get_obj(condition->op_type[0], condition->op_value[0], state);
         objs[1] = script_get_obj(condition->op_type[1], condition->op_value[1], state);
-        if (ai_can_see(objs[0], objs[1]) == 0) {
+        // CE (DB-3): stock sight, whatever the overhaul's switches (zsogg's
+        // rule 7): quests and dialogue were written against it.
+        if (ai_can_see_stock(objs[0], objs[1]) == 0) {
             rc = script_execute_action(&(condition->action), line, state);
         } else {
             rc = script_execute_action(&(condition->els), line, state);
@@ -1082,7 +1683,8 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
 
         objs[0] = script_get_obj(condition->op_type[0], condition->op_value[0], state);
         objs[1] = script_get_obj(condition->op_type[1], condition->op_value[1], state);
-        if (ai_can_hear(objs[0], objs[1], LOUDNESS_NORMAL) == 0) {
+        // CE (DB-3): stock hearing, as "can see" keeps stock sight.
+        if (ai_can_hear_stock(objs[0], objs[1], LOUDNESS_NORMAL) == 0) {
             rc = script_execute_action(&(condition->action), line, state);
         } else {
             rc = script_execute_action(&(condition->els), line, state);
@@ -1098,7 +1700,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1116,7 +1718,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1155,7 +1757,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1196,7 +1798,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1239,7 +1841,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1258,7 +1860,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1277,7 +1879,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1322,7 +1924,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1335,7 +1937,11 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
 
         int num;
 
-        num = script_get_value(condition->op_type[0], condition->op_value[0], state);
+        if (!script_resolve_index(condition->op_type[0], condition->op_value[0],
+                0, MAX_GLOBAL_FLAGS * 32 - 1, state, line, "if",
+                "SCT_GLOBAL_FLAG", 0, "global flag index", &num)) {
+            return INVALID_OPERAND;
+        }
         if (script_global_flag_get(num)) {
             rc = script_execute_action(&(condition->action), line, state);
         } else {
@@ -1395,7 +2001,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1416,7 +2022,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1437,7 +2043,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1462,7 +2068,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1481,7 +2087,7 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
                 matched++;
             }
         }
-        sub_44B8F0(condition->op_type[0], &objects);
+        script_release_focus_objs(condition->op_type[0], &objects);
         if (matched != 0
             && (matched == cnt || sfo_is_any(condition->op_type[0]))) {
             rc = script_execute_action(&(condition->action), line, state);
@@ -1496,12 +2102,56 @@ int script_execute_condition(ScriptCondition* condition, int line, ScriptState* 
     return rc;
 }
 
+// CE: define the wrap the original's three wrapping arithmetic opcodes already
+// produce, instead of leaving C's undefined signed overflow in the VM.
+//
+// `add eax,ebx` at 0x44745D, `sub edi,eax` at 0x447484 and `imul eax,ebx` at
+// 0x4474AD each set the overflow flag and **nothing reads it** - the next
+// instruction is a PUSH or a JMP in all three cases - so an overflowing script
+// statement stores the two's-complement wrap and execution continues.
+//
+// C does not: signed overflow is undefined, so a shipped or authored script
+// could make the compiler emit anything, and under the project's ASan/UBSan
+// preset (`-fno-sanitize-recover=undefined`) it terminates the engine. The
+// same repair as porting bug #45's `INT_MIN / -1`, applied to the three
+// neighbours that kept it: compute the wrap explicitly, through unsigned
+// arithmetic, which is defined. Converting the result back is
+// implementation-defined rather than undefined, and every compiler CE targets
+// defines it as the reinterpretation these opcodes already produce.
+//
+// This is not operand validation (card R5) and not a range check: no value is
+// refused, no invocation stops, and a correctly formed script cannot tell the
+// difference. It only names the answer the original already gives.
+static int script_wrap_add(int value1, int value2)
+{
+    return (int)((unsigned int)value1 + (unsigned int)value2);
+}
+
+static int script_wrap_subtract(int value1, int value2)
+{
+    return (int)((unsigned int)value1 - (unsigned int)value2);
+}
+
+static int script_wrap_multiply(int value1, int value2)
+{
+    return (int)((unsigned int)value1 * (unsigned int)value2);
+}
+
 // 0x447220
 int script_execute_action(ScriptAction* action, int line, ScriptState* state)
 {
     ObjectList objects;
     int64_t handles[100];
     CombatContext combat;
+    ScriptOperandError error;
+
+    if (!script_validate_action(action, line, "action", &error)) {
+        if (state != NULL) {
+            state->invalid_operand = true;
+            state->operand_error = error;
+        }
+        return INVALID_OPERAND;
+    }
 
     switch (action->type) {
     case SAT_RETURN_AND_SKIP_DEFAULT:
@@ -1520,7 +2170,11 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
 
             if (scr.hdr.flags != state->invocation->script->hdr.flags
                 || scr.hdr.counters != state->invocation->script->hdr.counters) {
-                scr.hdr.flags = state->invocation->script->hdr.counters;
+                // FIX (porting bug #72): flags to flags. The original copies
+                // the two header words one to one (0x4472F1-0x4472FA); CE
+                // wrote the counters word into the stored flags, which the
+                // first dialog screen then tested.
+                scr.hdr.flags = state->invocation->script->hdr.flags;
                 scr.hdr.counters = state->invocation->script->hdr.counters;
                 obj_arrayfield_script_set(state->invocation->attachee_obj, OBJ_F_SCRIPTS_IDX, state->invocation->attachment_point, &scr);
             }
@@ -1539,16 +2193,26 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         state->script_num = script_get_value(action->op_type[0], action->op_value[0], state);
         return NEXT;
     case SAT_CALL_SCRIPT:
-        sub_44B030(action, state);
+        script_call_script(action, state);
         return NEXT;
     case SAT_SET_LOCAL_FLAG: {
-        int flag = script_get_value(action->op_type[0], action->op_value[0], state);
-        state->invocation->script->hdr.flags |= 1 << flag;
+        int flag;
+        if (!script_resolve_index(action->op_type[0], action->op_value[0],
+                0, 31, state, line, "action", "SAT_SET_LOCAL_FLAG", 0,
+                "local flag bit", &flag)) {
+            return INVALID_OPERAND;
+        }
+        state->invocation->script->hdr.flags |= 1u << flag;
         return NEXT;
     }
     case SAT_CLEAR_LOCAL_FLAG: {
-        int flag = script_get_value(action->op_type[0], action->op_value[0], state);
-        state->invocation->script->hdr.flags &= ~(1 << flag);
+        int flag;
+        if (!script_resolve_index(action->op_type[0], action->op_value[0],
+                0, 31, state, line, "action", "SAT_CLEAR_LOCAL_FLAG", 0,
+                "local flag bit", &flag)) {
+            return INVALID_OPERAND;
+        }
+        state->invocation->script->hdr.flags &= ~(1u << flag);
         return NEXT;
     }
     case SAT_ASSIGN_NUM:
@@ -1561,7 +2225,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         script_set_value(action->op_type[0],
             action->op_value[0],
             state,
-            value1 + value2);
+            script_wrap_add(value1, value2));
         return NEXT;
     }
     case SAT_SUBTRACT: {
@@ -1570,7 +2234,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         script_set_value(action->op_type[0],
             action->op_value[0],
             state,
-            value1 - value2);
+            script_wrap_subtract(value1, value2));
         return NEXT;
     }
     case SAT_MULTIPLY: {
@@ -1579,17 +2243,40 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         script_set_value(action->op_type[0],
             action->op_value[0],
             state,
-            value1 * value2);
+            script_wrap_multiply(value1, value2));
         return NEXT;
     }
     case SAT_DIVIDE: {
         int value1 = script_get_value(action->op_type[1], action->op_value[1], state);
         int value2 = script_get_value(action->op_type[2], action->op_value[2], state);
         if (value2 != 0) {
+            int quotient;
+
+            // FIX (porting bug #45): this stored `value1 + value2` - the
+            // SAT_ADD case above with a zero guard added, and one of the two
+            // pastes was never edited. The original divides: at 0x4474FE it
+            // does `mov eax,ebx ; cdq ; idiv ecx`, which is signed division
+            // truncating toward zero, exactly what C's `/` gives.
+            //
+            // The zero divisor above is faithful, not defensive: `test
+            // ecx,ecx ; je 0x44ADB0` at 0x4474F6 skips the store entirely, so
+            // the destination keeps whatever it held.
+            if (value1 == INT_MIN && value2 == -1) {
+                // NOTE: the one case with no faithful answer to copy. `idiv`
+                // raises #DE here because the quotient is unrepresentable, so
+                // the original faults; C says the expression is undefined,
+                // which would let the compiler do anything at all. Neither is
+                // acceptable in a port, so the result is defined as the
+                // two's-complement wrap and execution continues.
+                quotient = INT_MIN;
+            } else {
+                quotient = value1 / value2;
+            }
+
             script_set_value(action->op_type[0],
                 action->op_value[0],
                 state,
-                value1 + value2);
+                quotient);
         }
         return NEXT;
     }
@@ -1610,7 +2297,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
                 state->invocation->attachee_obj);
         }
 
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_SET_QUEST_GLOBAL_STATE: {
@@ -1638,8 +2325,8 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
             return NEXT;
         }
 
-        sub_44B8F0(state->field_398, &(state->objects));
-        return sub_44BC60(state);
+        script_release_focus_objs(state->field_398, &(state->objects));
+        return script_skip_to_loop_end(state);
     case SAT_LOOP_END:
         if (state->loop_cnt <= 0) {
             tig_debug_printf("Script: script_execute_action: sat_loop_end: ERROR: Not in a loop!\n");
@@ -1652,7 +2339,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         }
 
         state->loop_cnt = 0;
-        sub_44B8F0(state->field_398, &(state->objects));
+        script_release_focus_objs(state->field_398, &(state->objects));
         return NEXT;
     case SAT_LOOP_BREAK:
         if (state->loop_cnt <= 0) {
@@ -1661,8 +2348,8 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         }
 
         state->loop_cnt = 0;
-        sub_44B8F0(state->field_398, &(state->objects));
-        return sub_44BC60(state);
+        script_release_focus_objs(state->field_398, &(state->objects));
+        return script_skip_to_loop_end(state);
     case SAT_CRITTER_FOLLOW: {
         int64_t follower_obj = script_get_obj(action->op_type[0], action->op_value[0], state);
         int64_t leader_obj = script_get_obj(action->op_type[1], action->op_value[1], state);
@@ -1686,7 +2373,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         for (int idx = 0; idx < cnt; idx++) {
             bless_add(handles[idx], bless);
         }
-        sub_44B8F0(action->op_type[1], &objects);
+        script_release_focus_objs(action->op_type[1], &objects);
         return NEXT;
     }
     case SAT_REMOVE_BLESSING: {
@@ -1695,7 +2382,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         for (int idx = 0; idx < cnt; idx++) {
             bless_remove(handles[idx], bless);
         }
-        sub_44B8F0(action->op_type[1], &objects);
+        script_release_focus_objs(action->op_type[1], &objects);
         return NEXT;
     }
     case SAT_ADD_CURSE: {
@@ -1704,7 +2391,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         for (int idx = 0; idx < cnt; idx++) {
             curse_add(handles[idx], curse);
         }
-        sub_44B8F0(action->op_type[1], &objects);
+        script_release_focus_objs(action->op_type[1], &objects);
         return NEXT;
     }
     case SAT_REMOVE_CURSE: {
@@ -1713,7 +2400,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         for (int idx = 0; idx < cnt; idx++) {
             curse_remove(handles[idx], curse);
         }
-        sub_44B8F0(action->op_type[1], &objects);
+        script_release_focus_objs(action->op_type[1], &objects);
         return NEXT;
     }
     case SAT_GET_REACTION: {
@@ -1726,7 +2413,10 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
     case SAT_SET_REACTION: {
         int64_t npc_obj = script_get_obj(action->op_type[0], action->op_value[0], state);
         int64_t pc_obj = script_get_obj(action->op_type[1], action->op_value[1], state);
-        int reaction = script_get_value(action->op_type[2], action->op_value[1], state);
+        // FIX (porting bug #71): the third operand's own value. The original
+        // pairs type byte 6 with op_value[2] (0x447AE3-0x447AEB); CE read
+        // op_value[1], the PC operand's index (18 shipped uses).
+        int reaction = script_get_value(action->op_type[2], action->op_value[2], state);
         reaction_adj(npc_obj, pc_obj, reaction - reaction_get(npc_obj, pc_obj));
         return NEXT;
     }
@@ -1777,7 +2467,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         for (int idx = 0; idx < cnt; idx++) {
             ai_attack(target_obj, handles[idx], LOUDNESS_NORMAL, 2);
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_RANDOM: {
@@ -1837,7 +2527,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
 
             art_id = obj_field_int32_get(new_obj, OBJ_F_CURRENT_AID);
             art_id = tig_art_id_rotation_set(art_id, rotation);
-            sub_4EDCE0(new_obj, art_id);
+            mp_object_set_current_aid(new_obj, art_id);
 
             obj_type = obj_field_int32_get(new_obj, OBJ_F_TYPE);
             if (obj_type_is_critter(obj_type)) {
@@ -1845,7 +2535,13 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
                 critter_fatigue_damage_set(new_obj, fatigue_damage);
             }
 
-            if (obj_type_is_item(obj_type)) {
+            // FIX (porting bug #64): only into a parent that exists. The
+            // original skips the transfer when the old object had none
+            // (0x4480A6-0x4480AA `or`/`je` past the call at 0x4480BC); CE
+            // called `item_transfer(new_obj, OBJ_HANDLE_NULL)` whenever a
+            // critter became an item - the hopbot and spider-bot `_talk`
+            // scripts - and handle 0 resolves to object pool slot 0.
+            if (obj_type_is_item(obj_type) && parent_obj != OBJ_HANDLE_NULL) {
                 item_transfer(new_obj, parent_obj);
             }
         }
@@ -1916,6 +2612,13 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
             ? tech_skill_level(obj, GET_TECH_SKILL(skill))
             : basic_skill_level(obj, GET_BASIC_SKILL(skill));
         script_set_value(action->op_type[2], action->op_value[2], state, value);
+        // FIX (porting bug #62): the original returns here - its case
+        // (0x448374, through the jump table at 0x44ADBC) ends in `ret` at
+        // 0x4483DC. CE fell through into SAT_CAST_SPELL, casting with the
+        // skill query's operands reread as a caster, a spell and a target;
+        // with no follower, the caster came from an uninitialised stack
+        // slot. 36 shipped uses, every gambler among them.
+        return NEXT;
     }
     case SAT_CAST_SPELL: {
         int64_t source_obj = script_get_obj(action->op_type[0], action->op_value[0], state);
@@ -1924,7 +2627,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
 
         MagicTechInvocation mt_invocation;
         magictech_invocation_init(&mt_invocation, source_obj, spell);
-        sub_4440E0(target_obj, &(mt_invocation.target_obj));
+        object_ref_init(target_obj, &(mt_invocation.target_obj));
         magictech_invocation_run(&mt_invocation);
         return NEXT;
     }
@@ -1951,13 +2654,18 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
     case SAT_CREATE_OBJECT: {
         int proto = script_get_value(action->op_type[0], action->op_value[0], state);
         int64_t near_obj = script_get_obj(action->op_type[1], action->op_value[1], state);
-        int64_t loc = -1;
-        for (int attempt = 0; attempt < 10; attempt++) {
+        int64_t loc;
+        int attempt;
+        for (attempt = 0; attempt < 10; attempt++) {
             if (target_find_displacement_loc(near_obj, random_between(1, 3), &loc)) {
                 break;
             }
         }
-        if (loc == -1) {
+        // FIX (porting bug #382): after ten failed tries the object goes on
+        // the anchor's own tile (0x4485A0 `cmp [esp+0x14],0xa`, 0x4485B3 the
+        // location read). CE tested `loc == -1`, but a failed try writes 0
+        // first (0x4F4E77), so the object was created at tile (0,0).
+        if (attempt == 10) {
             loc = obj_field_int64_get(near_obj, OBJ_F_LOCATION);
         }
 
@@ -1988,9 +2696,9 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
 
         DateTime datetime;
         if (action->type == SAT_CALL_SCRIPT_AT) {
-            datetime = sub_45A7C0();
+            datetime = timeevent_current_datetime();
             datetime.milliseconds += 86400000;
-            datetime_sub_milliseconds(&datetime, sub_45AD70());
+            datetime_sub_milliseconds(&datetime, datetime_start_time_in_milliseconds_get());
 
             int v1 = datetime_seconds_since_reference_date(&datetime) % 86400;
             seconds = seconds % 86400 - v1 + (seconds % 86400 - v1 < 0 ? 86400 : 0);
@@ -2003,7 +2711,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         timeevent.params[2].object_value = triggerer_obj;
         timeevent.params[3].object_value = attachee_obj;
 
-        sub_45A950(&datetime, 1000 * seconds);
+        datetime_from_milliseconds(&datetime, 1000 * seconds);
 
         if (action->type == SAT_CALL_SCRIPT_IN) {
             datetime.milliseconds *= 8;
@@ -2022,7 +2730,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
                 object_flags_set(handles[idx], OF_OFF);
             }
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_TOGGLE_INVULNERABILITY: {
@@ -2034,7 +2742,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
                 object_flags_set(handles[idx], OF_INVULNERABLE);
             }
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_KILL: {
@@ -2042,7 +2750,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         for (int idx = 0; idx < cnt; idx++) {
             critter_kill(handles[idx]);
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_CHANGE_ART_NUM: {
@@ -2056,7 +2764,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
                 object_set_current_aid(handles[idx], art_id);
             }
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_DAMAGE: {
@@ -2065,11 +2773,11 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         int damage = script_get_value(action->op_type[1], action->op_value[1], state);
         int type = script_get_value(action->op_type[2], action->op_value[2], state);
         for (int idx = 0; idx < cnt; idx++) {
-            sub_4B2210(OBJ_HANDLE_NULL, handles[idx], &combat);
+            combat_context_init(OBJ_HANDLE_NULL, handles[idx], &combat);
             combat.dam[type] = damage;
             combat_dmg(&combat);
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_CAST_SPELL_ON: {
@@ -2078,7 +2786,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
 
         MagicTechInvocation mt_invocation;
         magictech_invocation_init(&mt_invocation, OBJ_HANDLE_NULL, spell);
-        sub_4440E0(target_obj, &(mt_invocation.target_obj));
+        object_ref_init(target_obj, &(mt_invocation.target_obj));
         magictech_invocation_run(&mt_invocation);
 
         return NEXT;
@@ -2139,7 +2847,10 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         int64_t obj = script_get_obj(action->op_type[0], action->op_value[0], state);
         int64_t weapon_obj = item_wield_get(obj, ITEM_INV_LOC_WEAPON);
         int weapon_type = weapon_obj != OBJ_HANDLE_NULL
-            ? tig_art_item_id_subtype_get(obj_field_int32_get(weapon_obj, OBJ_F_ITEM_INV_AID))
+            // FIX (porting bug #73): the use-art fragment, field 0x5F (0x448DEE
+            // `push $0x5f`), as every other weapon-type read does; CE read the
+            // inventory art (OBJ_F_ITEM_INV_AID, 93).
+            ? tig_art_item_id_subtype_get(obj_field_int32_get(weapon_obj, OBJ_F_ITEM_USE_AID_FRAGMENT))
             : TIG_ART_WEAPON_TYPE_UNARMED;
         script_set_value(action->op_type[1], action->op_value[1], state, weapon_type);
         return NEXT;
@@ -2157,7 +2868,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         for (int idx = 0; idx < cnt; idx++) {
             reputation_add(handles[idx], num);
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_REMOVE_REPUTATION: {
@@ -2166,7 +2877,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         for (int idx = 0; idx < cnt; idx++) {
             reputation_remove(handles[idx], num);
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_ACTION_RUN_TO: {
@@ -2180,11 +2891,11 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         int cnt = script_resolve_focus_obj(action->op_type[0], action->op_value[0], state, handles, &objects);
         int value = script_get_value(action->op_type[1], action->op_value[1], state);
         for (int idx = 0; idx < cnt; idx++) {
-            sub_4B2210(OBJ_HANDLE_NULL, handles[idx], &combat);
+            combat_context_init(OBJ_HANDLE_NULL, handles[idx], &combat);
             combat.dam[DAMAGE_TYPE_NORMAL] = value;
             combat_heal(&combat);
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_HEAL_FATIGUE: {
@@ -2203,7 +2914,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
                 anim_goal_get_up(handles[idx]);
             }
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_ADD_EFFECT: {
@@ -2213,7 +2924,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         for (int idx = 0; idx < cnt; idx++) {
             effect_add(handles[idx], effect, cause);
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_REMOVE_EFFECT: {
@@ -2222,7 +2933,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         for (int idx = 0; idx < cnt; idx++) {
             effect_remove_one_typed(handles[idx], effect);
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_ACTION_USE_ITEM: {
@@ -2239,12 +2950,12 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         int64_t item_obj = script_get_obj(action->op_type[1], action->op_value[1], state);
         int64_t source_obj = script_get_obj(action->op_type[2], action->op_value[2], state);
         int64_t target_obj = script_get_obj(action->op_type[3], action->op_value[3], state);
-        int ratio = sub_461620(item_obj, source_obj, target_obj);
+        int ratio = item_adjust_magic_target(item_obj, source_obj, target_obj);
         script_set_value(action->op_type[4], action->op_value[4], state, value * (100 - ratio) / 100);
         return NEXT;
     }
     case SAT_CALL_SCRIPT_EX:
-        sub_44B170(action, state);
+        script_call_script_ex(action, state);
         return NEXT;
     case SAT_PLAY_SOUND: {
         int sound_id = script_get_value(action->op_type[0], action->op_value[0], state);
@@ -2270,14 +2981,19 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         return NEXT;
     }
     case SAT_FLOAT_NEWSPAPER_HEADLINE: {
-        // FIXME: Probably wrong, takes obj from param 2 (at index 1), but this
-        // opcode accepts just 1 param. Check.
+        // NOTE: The original also reads the NPC from op_type[1]/op_value[1]
+        // despite the opcode declaring one param (0x447220 case 0x56:
+        // script_get_obj((char)*(param_1 + 5), param_1[4], ...)). Faithful.
         int64_t npc_obj = script_get_obj(action->op_type[1], action->op_value[1], state);
         char str[MAX_STRING];
         ui_written_newspaper_headline(newspaper_get(NEWSPAPER_CURRENT), str);
         size_t len = strlen(str);
         if (len > 0) {
-            if (str[len] != '.' && str[len] != '?' && str[len] != '!') {
+            // FIX (porting bug #18): the original checks the LAST character
+            // (str[len - 1]); an earlier transcription checked str[len], the
+            // NUL terminator, so headlines already ending in punctuation
+            // gained a stray '.'.
+            if (str[len - 1] != '.' && str[len - 1] != '?' && str[len - 1] != '!') {
                 str[len++] = '.';
             }
             str[len++] = ' ';
@@ -2338,7 +3054,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         for (int idx = 0; idx < cnt; idx++) {
             anim_goal_make_knockdown(handles[idx]);
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_SET_WRITTEN_START: {
@@ -2366,21 +3082,26 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         return NEXT;
     }
     case SAT_GET_CURRENT_HOUR: {
-        DateTime datetime = sub_45A7C0();
+        DateTime datetime = timeevent_current_datetime();
         int hour = datetime_get_hour(&datetime);
         script_set_value(action->op_type[0], action->op_value[0], state, hour);
         return NEXT;
     }
     case SAT_GET_CURRENT_MINUTE: {
-        DateTime datetime = sub_45A7C0();
+        DateTime datetime = timeevent_current_datetime();
         int minute = datetime_get_minute(&datetime);
         script_set_value(action->op_type[0], action->op_value[0], state, minute);
         return NEXT;
     }
     case SAT_CHANGE_SCRIPT: {
         int64_t obj = script_get_obj(action->op_type[0], action->op_value[0], state);
-        int sap = script_get_value(action->op_type[1], action->op_value[1], state);
+        int sap;
         int num = script_get_value(action->op_type[2], action->op_value[2], state);
+        if (!script_resolve_index(action->op_type[1], action->op_value[1],
+                SAP_EXAMINE, SAP_CRITICAL_MISS, state, line, "action",
+                "SAT_CHANGE_SCRIPT", 1, "attachment point", &sap)) {
+            return INVALID_OPERAND;
+        }
         if (state->invocation->attachee_obj == obj
             && state->invocation->attachment_point == sap) {
             state->script_num = num;
@@ -2393,12 +3114,22 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         return NEXT;
     }
     case SAT_SET_GLOBAL_FLAG: {
-        int flag = script_get_value(action->op_type[0], action->op_value[0], state);
+        int flag;
+        if (!script_resolve_index(action->op_type[0], action->op_value[0],
+                0, MAX_GLOBAL_FLAGS * 32 - 1, state, line, "action",
+                "SAT_SET_GLOBAL_FLAG", 0, "global flag index", &flag)) {
+            return INVALID_OPERAND;
+        }
         script_global_flag_set(flag, 1);
         return NEXT;
     }
     case SAT_CLEAR_GLOBAL_FLAG: {
-        int flag = script_get_value(action->op_type[0], action->op_value[0], state);
+        int flag;
+        if (!script_resolve_index(action->op_type[0], action->op_value[0],
+                0, MAX_GLOBAL_FLAGS * 32 - 1, state, line, "action",
+                "SAT_CLEAR_GLOBAL_FLAG", 0, "global flag index", &flag)) {
+            return INVALID_OPERAND;
+        }
         script_global_flag_set(flag, 0);
         return NEXT;
     }
@@ -2424,8 +3155,13 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
                 teleport_data.flags |= TELEPORT_SOUND;
             }
 
+            // FIX (porting bug #386): a movie is any non-zero number, tested
+            // unsigned (0x449B82 `cmp eax,ebx`, 0x449B88 `jbe`), and it plays
+            // with no movie flags (0x449B8E stores 0); CE tested `> 0` and left
+            // `movie_flags1` as the stack had it.
             teleport_data.movie1 = script_get_value(action->op_type[2], action->op_value[2], state);
-            if (teleport_data.movie1 > 0) {
+            if (teleport_data.movie1 != 0) {
+                teleport_data.movie_flags1 = 0;
                 teleport_data.flags |= TELEPORT_MOVIE1;
             }
 
@@ -2458,7 +3194,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
 
             if (teleport_data.time > 0) {
                 DateTime datetime;
-                sub_45A950(&datetime, 1000 * teleport_data.time);
+                datetime_from_milliseconds(&datetime, 1000 * teleport_data.time);
                 timeevent_inc_datetime(&datetime);
             }
 
@@ -2466,7 +3202,10 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
                 teleport_data.flags |= TELEPORT_SOUND;
             }
 
-            if (teleport_data.movie1 > 0) {
+            // FIX (porting bug #386): the movie is tested unsigned, so any
+            // non-zero number plays (0x449D36 `cmp eax,ebx`, 0x449D38 `jbe`);
+            // CE tested `> 0`.
+            if (teleport_data.movie1 != 0) {
                 if (teleport_data.sound_id > 0) {
                     gmovie_play(teleport_data.movie1, 0, teleport_data.sound_id);
                 } else {
@@ -2483,7 +3222,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
                 TimeEvent timeevent;
                 DateTime datetime;
 
-                sub_4BBC10();
+                li_enable();
 
                 timeevent.type = TIMEEVENT_TYPE_FADE;
                 timeevent.params[0].integer_value = 1;
@@ -2491,7 +3230,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
                 timeevent.params[2].float_value = 2.0f;
                 timeevent.params[3].integer_value = 48;
 
-                sub_45A950(&datetime, 1000 * delay);
+                datetime_from_milliseconds(&datetime, 1000 * delay);
                 timeevent_add_delay(&timeevent, &datetime);
             } else {
                 teleport_data.fade_in.flags = FADE_IN;
@@ -2512,9 +3251,15 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         return NEXT;
     }
     case SAT_GET_HOURS_SINCE_STARTUP: {
-        DateTime datetime = sub_45A7C0();
+        DateTime datetime = timeevent_current_datetime();
         int hours = datetime_get_hour_since_reference_date(&datetime);
         script_set_value(action->op_type[0], action->op_value[0], state, hours);
+        // FIX (porting bug #63): the original returns here - its case
+        // (0x449EC6) ends in `ret` at 0x449EFD. CE fell through into
+        // SAT_TOGGLE_SECTOR_BLOCKED and flipped the saved blocked flag of the
+        // sector at (hours, op1). Every innkeeper and inn bed asks for the
+        // hour (15 shipped uses).
+        return NEXT;
     }
     case SAT_TOGGLE_SECTOR_BLOCKED: {
         int x = script_get_value(action->op_type[0], action->op_value[0], state);
@@ -2608,7 +3353,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         int64_t target_obj = script_get_obj(action->op_type[2], action->op_value[2], state);
         MagicTechInvocation mt_invocation;
         magictech_invocation_init(&mt_invocation, source_obj, spell);
-        sub_4440E0(target_obj, &(mt_invocation.target_obj));
+        object_ref_init(target_obj, &(mt_invocation.target_obj));
         mt_invocation.flags |= MAGICTECH_INVOCATION_FREE;
         magictech_invocation_run(&mt_invocation);
         return NEXT;
@@ -2619,7 +3364,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         for (int idx = 0; idx < cnt; idx++) {
             quest_unbotch(handles[idx], num);
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_PLAY_SCRIPT_EYE_CANDY: {
@@ -2634,7 +3379,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         int64_t target_obj = script_get_obj(action->op_type[2], action->op_value[2], state);
         MagicTechInvocation mt_invocation;
         magictech_invocation_init(&mt_invocation, source_obj, spell);
-        sub_4440E0(target_obj, &(mt_invocation.target_obj));
+        object_ref_init(target_obj, &(mt_invocation.target_obj));
         mt_invocation.flags |= MAGICTECH_INVOCATION_UNRESISTABLE;
         magictech_invocation_run(&mt_invocation);
         return NEXT;
@@ -2645,7 +3390,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         int64_t target_obj = script_get_obj(action->op_type[2], action->op_value[2], state);
         MagicTechInvocation mt_invocation;
         magictech_invocation_init(&mt_invocation, source_obj, spell);
-        sub_4440E0(target_obj, &(mt_invocation.target_obj));
+        object_ref_init(target_obj, &(mt_invocation.target_obj));
         mt_invocation.flags |= MAGICTECH_INVOCATION_FREE;
         mt_invocation.flags |= MAGICTECH_INVOCATION_UNRESISTABLE;
         magictech_invocation_run(&mt_invocation);
@@ -2663,9 +3408,9 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         return NEXT;
     }
     case SAT_REMOVE_SCRIPT_CALL: {
-        dword_5E2FE4 = script_get_value(action->op_type[0], action->op_value[0], state);
-        qword_5E2FF8 = script_get_obj(action->op_type[1], action->op_value[1], state);
-        timeevent_clear_one_ex(TIMEEVENT_TYPE_SCRIPT, sub_44AFF0);
+        script_timeevent_match_num = script_get_value(action->op_type[0], action->op_value[0], state);
+        script_timeevent_match_obj = script_get_obj(action->op_type[1], action->op_value[1], state);
+        timeevent_clear_one_ex(TIMEEVENT_TYPE_SCRIPT, script_timeevent_check);
         return NEXT;
     }
     case SAT_DESTROY_ITEM_NAMED: {
@@ -2679,6 +3424,11 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
     }
     case SAT_TOGGLE_ITEM_INVENTORY_DISPLAY: {
         int64_t item_obj = script_get_obj(action->op_type[0], action->op_value[0], state);
+        // FIX (porting bug #387): a null object does nothing (0x44A6B7 `or
+        // ecx,edx`, 0x44A6C1 `je`); CE read its type through pool slot 0.
+        if (item_obj == OBJ_HANDLE_NULL) {
+            return NEXT;
+        }
         if (obj_type_is_item(obj_field_int32_get(item_obj, OBJ_F_TYPE))) {
             unsigned int flags = obj_field_int32_get(item_obj, OBJ_F_ITEM_FLAGS);
             if ((flags & OIF_NO_DISPLAY) != 0) {
@@ -2700,18 +3450,18 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
             }
             stat_base_set(handles[idx], STAT_POISON_LEVEL, new_value);
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_START_SCHEMATIC_UI: {
         int64_t obj = script_get_obj(action->op_type[0], action->op_value[0], state);
         if (obj != OBJ_HANDLE_NULL) {
             if (obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_PC) {
-                sub_460B50(obj, obj);
+                ui_open_schematic(obj, obj);
             } else {
                 int64_t leader_obj = critter_pc_leader_get(obj);
                 if (leader_obj != OBJ_HANDLE_NULL) {
-                    sub_460B50(obj, leader_obj);
+                    ui_open_schematic(obj, leader_obj);
                 }
             }
         }
@@ -2739,7 +3489,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         int rotation = script_get_value(action->op_type[1], action->op_value[1], state);
         tig_art_id_t art_id = obj_field_int32_get(obj, OBJ_F_CURRENT_AID);
         art_id = tig_art_id_rotation_set(art_id, rotation);
-        sub_4EDCE0(obj, art_id);
+        mp_object_set_current_aid(obj, art_id);
         return NEXT;
     }
     case SAT_SET_FACTION: {
@@ -2759,7 +3509,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         int64_t target_obj = script_get_obj(action->op_type[1], action->op_value[1], state);
         MagicTechInvocation mt_invocation;
         magictech_invocation_init(&mt_invocation, OBJ_HANDLE_NULL, spell);
-        sub_4440E0(target_obj, &(mt_invocation.target_obj));
+        object_ref_init(target_obj, &(mt_invocation.target_obj));
         mt_invocation.flags |= MAGICTECH_INVOCATION_UNRESISTABLE;
         magictech_invocation_run(&mt_invocation);
         return NEXT;
@@ -2778,12 +3528,12 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         int damage = script_get_value(action->op_type[1], action->op_value[1], state);
         int type = script_get_value(action->op_type[2], action->op_value[2], state);
         for (int idx = 0; idx < cnt; idx++) {
-            sub_4B2210(OBJ_HANDLE_NULL, handles[idx], &combat);
+            combat_context_init(OBJ_HANDLE_NULL, handles[idx], &combat);
             combat.dam[type] = damage;
             combat.dam_flags |= CDF_IGNORE_RESISTANCE;
             combat_dmg(&combat);
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_SET_AUTOLEVEL_SCHEME: {
@@ -2792,7 +3542,7 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
         for (int idx = 0; idx < cnt; idx++) {
             auto_level_scheme_set(handles[idx], scheme);
         }
-        sub_44B8F0(action->op_type[0], &objects);
+        script_release_focus_objs(action->op_type[0], &objects);
         return NEXT;
     }
     case SAT_SET_DAY_STANDPOINT_EX: {
@@ -2824,15 +3574,28 @@ int script_execute_action(ScriptAction* action, int line, ScriptState* state)
     }
 }
 
+// Predicate for SAT_REMOVE_SCRIPT_CALL: matches the pending script timeevent
+// with a given script number on a given object.
+//
+// The two globals it reads exist only because `timeevent_clear_one_ex` takes a
+// bare predicate with no user data - they are the missing parameters, set
+// immediately before the call and read only here. Not stale state.
+//
 // 0x44AFF0
-bool sub_44AFF0(TimeEvent* timeevent)
+bool script_timeevent_check(TimeEvent* timeevent)
 {
-    return timeevent->params[0].integer_value == dword_5E2FE4
-        && timeevent->params[3].object_value == qword_5E2FF8;
+    return timeevent->params[0].integer_value == script_timeevent_match_num
+        && timeevent->params[3].object_value == script_timeevent_match_obj;
 }
 
+// SAT_CALL_SCRIPT: runs another script by number, starting at a given line.
+//
+// Both the triggerer and the attachee operands resolve to *lists*, and the
+// script is run once for every pair - so a call naming a group on both sides
+// executes triggerers x attachees times, not once.
+//
 // 0x44B030
-void sub_44B030(ScriptAction* action, ScriptState* state)
+void script_call_script(ScriptAction* action, ScriptState* state)
 {
     Script scr;
     ScriptInvocation invocation;
@@ -2868,16 +3631,19 @@ void sub_44B030(ScriptAction* action, ScriptState* state)
             invocation.extra_obj = OBJ_HANDLE_NULL;
             invocation.triggerer_obj = triggerer_objs[triggerer_idx];
             invocation.attachee_obj = attachee_objs[attachee_idx];
-            script_execute(&invocation);
+            script_nested_execute_func(&invocation);
         }
     }
 
-    sub_44B8F0(action->op_type[2], &triggerers);
-    sub_44B8F0(action->op_type[3], &attachees);
+    script_release_focus_objs(action->op_type[2], &triggerers);
+    script_release_focus_objs(action->op_type[3], &attachees);
 }
 
+// SAT_CALL_SCRIPT_EX: fires an object's own script at a chosen attachment
+// point, rather than invoking a script by number as SAT_CALL_SCRIPT does.
+//
 // 0x44B170
-void sub_44B170(ScriptAction* action, ScriptState* state)
+void script_call_script_ex(ScriptAction* action, ScriptState* state)
 {
     object_script_execute(script_get_obj(action->op_type[3], action->op_value[3], state),
         script_get_obj(action->op_type[0], action->op_value[0], state),
@@ -2927,11 +3693,11 @@ void script_float_line(ScriptAction* action, ScriptState* state)
     cnt = script_resolve_focus_obj(action->op_type[1], action->op_value[1], state, objs, &objects);
     for (index = 0; index < cnt; index++) {
         v1.npc_obj = objs[index];
-        sub_413A30(&v1, true);
+        dialog_build_line(&v1, true);
         script_float_line_func(objs[index], v1.pc_obj, v1.reply, v1.speech_id);
     }
 
-    sub_44B8F0(action->op_type[1], &objects);
+    script_release_focus_objs(action->op_type[1], &objects);
     dialog_unload(v1.dlg);
 }
 
@@ -2963,13 +3729,18 @@ void script_print_line(ScriptAction* action, ScriptState* state)
     v1.pc_obj = state->invocation->triggerer_obj;
     v1.num = script_get_value(action->op_type[0], action->op_value[0], state);
     v1.script_num = state->invocation->script->num;
-    sub_413A30(&v1, true);
+    dialog_build_line(&v1, true);
 
     ui_message.type = script_get_value(action->op_type[1], action->op_value[1], state);
     ui_message.str = v1.reply;
     ui_message.field_8 = 0;
 
-    // TODO: Refactor.
+    // NOTE: Verified against 0x44B481-0x44B4CE: the original's host-player
+    // (player == 0) path falls through to the shared display + unload.
+    //
+    // FIX (porting bug #21): on the multiplayer path an earlier
+    // transcription left that path empty, so the host never saw the line
+    // and the dialog leaked.
     if (tig_net_is_active()) {
         player = multiplayer_find_slot_from_obj(state->invocation->triggerer_obj);
         if (player == -1) {
@@ -2978,14 +3749,14 @@ void script_print_line(ScriptAction* action, ScriptState* state)
         }
 
         if (player != 0) {
-            sub_4EDA60(&ui_message, player, 0);
+            mp_send_ui_message(&ui_message, player, 0);
             dialog_unload(v1.dlg);
             return;
         }
-    } else {
-        ui_display_msg(&ui_message);
-        dialog_unload(v1.dlg);
     }
+
+    ui_display_msg(&ui_message);
+    dialog_unload(v1.dlg);
 }
 
 // 0x44B4E0
@@ -3061,13 +3832,17 @@ int script_resolve_focus_obj(ScriptFocusObject type, int index, ScriptState* sta
     case SFO_ANYONE_IN_GROUP:
         object_list_followers(state->invocation->triggerer_obj, l);
 
+        // FIX: the original fills 100 followers and then writes the
+        // triggerer at objs[100] unconditionally (0x44B6FB-0x44B70A), one
+        // past every caller's array: in ScriptState it lands on `objects`.
+        // The last slot is kept for the triggerer, so a group of 100 or more
+        // followers keeps its leader and drops the 100th follower (card HW1).
         node = l->head;
-        while (node != NULL && cnt < 100) {
+        while (node != NULL && cnt < 99) {
             objs[cnt++] = node->obj;
             node = node->next;
         }
 
-        // FIXME: Possible overflow when cnt == 100.
         objs[cnt++] = state->invocation->triggerer_obj;
         break;
     case SFO_EVERY_SCENERY_IN_VICINITY:
@@ -3147,7 +3922,7 @@ int script_resolve_focus_obj(ScriptFocusObject type, int index, ScriptState* sta
 }
 
 // 0x44B8F0
-void sub_44B8F0(ScriptFocusObject type, ObjectList* l)
+void script_release_focus_objs(ScriptFocusObject type, ObjectList* l)
 {
     switch (type) {
     case SFO_EVERY_FOLLOWER:
@@ -3184,7 +3959,7 @@ int64_t script_get_obj(ScriptFocusObject type, int index, ScriptState* state)
     int64_t objs[100];
 
     script_resolve_focus_obj(type, index, state, objs, &l);
-    sub_44B8F0(type, &l);
+    script_release_focus_objs(type, &l);
 
     return objs[0];
 }
@@ -3247,8 +4022,8 @@ void script_set_value(ScriptValueType type, int index, ScriptState* state, int v
 
     switch (type) {
     case SVT_COUNTER:
-        state->invocation->script->hdr.counters &= ~(0xFF << (8 * index));
-        state->invocation->script->hdr.counters |= value << (8 * index);
+        state->invocation->script->hdr.counters &= ~(0xFFu << (8 * index));
+        state->invocation->script->hdr.counters |= (unsigned int)(value & 0xFF) << (8 * index);
         break;
     case SVT_GL_VAR:
         script_global_var_set(index, value);
@@ -3273,15 +4048,23 @@ void script_set_value(ScriptValueType type, int index, ScriptState* state, int v
     }
 }
 
+// Returns the line just past the matching SAT_LOOP_END, which is where both
+// "the loop had nothing to iterate" and SAT_LOOP_BREAK need to continue from.
+//
+// The scan takes the first *unconditional* LOOP_END it finds (`condition.type
+// == 0`), so it does not pair loops by nesting depth - a nested loop inside
+// the body would end the scan early. The scripts this runs are authored in
+// ScrMaker, which does not offer nesting.
+//
 // 0x44BC60
-int sub_44BC60(ScriptState* state)
+int script_skip_to_loop_end(ScriptState* state)
 {
     unsigned int index;
     ScriptCondition condition;
 
     index = state->field_C;
-    while (sub_44C140(state->invocation->script, index, &condition)) {
-        if (condition.type == 0 && condition.action.type == 19) {
+    while (script_entry_get(state->invocation->script, index, &condition)) {
+        if (condition.type == 0 && condition.action.type == SAT_LOOP_END) {
             break;
         }
         index++;
@@ -3312,15 +4095,18 @@ bool script_load_hdr(Script* scr)
     return rc;
 }
 
+// Reads one entry out of a script, locking the script file around the access.
+// Mirrors `script_flags`.
+//
 // 0x44C140
-bool sub_44C140(Script* scr, unsigned int index, ScriptCondition* entry)
+bool script_entry_get(Script* scr, unsigned int index, ScriptCondition* entry)
 {
     ScriptFile* script_file;
     bool success;
 
     script_file = script_lock(scr->num);
     if (script_file != NULL) {
-        success = sub_44C1B0(script_file, index, entry);
+        success = script_file_entry_get(script_file, index, entry);
         script_unlock(scr->num);
         return success;
     }
@@ -3328,8 +4114,14 @@ bool sub_44C140(Script* scr, unsigned int index, ScriptCondition* entry)
     return false;
 }
 
+// Reads one entry out of an already-locked script file.
+//
+// The bounds check compares against `num_entries` cast to unsigned, so a
+// negative entry count would let any index through. Faithful, and the count
+// comes from a file the game ships.
+//
 // 0x44C1B0
-bool sub_44C1B0(ScriptFile* script_file, unsigned int index, ScriptCondition* entry)
+bool script_file_entry_get(ScriptFile* script_file, unsigned int index, ScriptCondition* entry)
 {
     // NOTE: Unsigned math.
     if (index < (unsigned int)script_file->num_entries) {
@@ -3368,7 +4160,7 @@ ScriptFile* script_lock(int script_id)
     cache_entry_id = cache_find(script_id);
     if (script_cache_entries[cache_entry_id].script_id == script_id) {
         script_cache_entries[cache_entry_id].ref_count++;
-        script_cache_entries[cache_entry_id].datetime = sub_45A7C0();
+        script_cache_entries[cache_entry_id].datetime = timeevent_current_datetime();
         return script_cache_entries[cache_entry_id].file;
     }
 
@@ -3378,7 +4170,7 @@ ScriptFile* script_lock(int script_id)
 
     if (cache_add(cache_entry_id, script_id)) {
         script_cache_entries[cache_entry_id].ref_count++;
-        script_cache_entries[cache_entry_id].datetime = sub_45A7C0();
+        script_cache_entries[cache_entry_id].datetime = timeevent_current_datetime();
         return script_cache_entries[cache_entry_id].file;
     }
 
@@ -3390,7 +4182,13 @@ void script_unlock(int script_id)
 {
     int cache_entry_id;
 
-    if (!script_editor) {
+    // FIX (porting bug #397): only the editor returns here (0x44C450 `cmp
+    // [0x5E2FDC],1; je ret`); the game releases the script. CE had the test
+    // inverted since the baseline import, so no script was ever released, and
+    // the 101st different script since a load or new game found the cache full
+    // of scripts in use and quit the game (`cache_find`'s exit): zsogg's silent
+    // crashes of 2026-11-08 and 2026-11-10 (BR1, BR2, card HW1).
+    if (script_editor) {
         return;
     }
 
@@ -3432,6 +4230,7 @@ bool cache_add(int cache_entry_id, int script_id)
     char path[TIG_MAX_PATH];
     TigFile* stream;
     ScriptHeader hdr;
+    ScriptOperandError operand_error;
 
     if (!script_name_build_scr_name(script_id, path, sizeof(path))) {
         tig_debug_printf("Script: cache_add: ERROR: Failed to build script name: %d!\n", script_id);
@@ -3446,19 +4245,36 @@ bool cache_add(int cache_entry_id, int script_id)
 
     if (!script_file_load_hdr(stream, &hdr)) {
         tig_debug_printf("Script: cache_add: ERROR: Failed to load script variables: %d!\n", script_id);
-        // FIXME: Leaking stream.
+        // NOTE: Verified against 0x44C532/0x44C5D6 - original returns false
+        // without fclose; original leak.
         return false;
     }
 
     if (!script_file_create(&(script_cache_entries[cache_entry_id].file))) {
         tig_debug_printf("Script: cache_add: ERROR: Failed to build script code: %d!\n", script_id);
-        // FIXME: Leaking stream.
+        // NOTE: Verified against 0x44C557/0x44C5BC - original returns false
+        // without fclose; original leak.
         return false;
     }
 
     if (!script_file_load_code(stream, script_cache_entries[cache_entry_id].file)) {
         tig_debug_printf("Script: cache_add: ERROR: Failed to load script code: %d!\n", script_id);
-        // FIXME: Leaking stream.
+        // NOTE: Verified against 0x44C56F/0x44C5A2 - original returns false
+        // without fclose; original leak.
+        return false;
+    }
+
+    // CE (card R5): framing-valid bytes are not necessarily runnable. Validate the
+    // opcode and only the physical operand slots each instruction consumes
+    // before the file enters the cache. The separate scrfile/forensic tools
+    // may still inspect and round-trip these bytes.
+    if (!script_file_validate(script_cache_entries[cache_entry_id].file,
+            script_id,
+            &operand_error)) {
+        script_report_operand_error(&operand_error);
+        script_file_destroy(script_cache_entries[cache_entry_id].file);
+        script_cache_entries[cache_entry_id].file = NULL;
+        tig_file_fclose(stream);
         return false;
     }
 
@@ -3486,7 +4302,7 @@ int cache_find(int script_id)
     int candidate = -1;
     int best_candidate = -1;
 
-    for (idx = 0; idx < MAX_CACHE_ENTRIES; idx++) {
+    for (idx = 0; idx < script_cache_capacity; idx++) {
         if (script_cache_entries[idx].script_id == script_id) {
             return idx;
         }
@@ -3516,8 +4332,17 @@ int cache_find(int script_id)
         return candidate;
     }
 
-    tig_debug_printf("cache_find: Error: failed to find cache item!\n");
-    exit(EXIT_SUCCESS); // FIXME: Should be `EXIT_FAILURE`.
+    // FIX: the table grows. The original quits here with 0 (0x44C706/0x44C708
+    // `push 0; call exit`), closing the game with no message and no save. With
+    // `script_unlock` releasing scripts this needs every entry in use at once,
+    // which nesting does not reach; were it reached, a log line is better than
+    // the desktop (card HW1).
+    idx = script_cache_capacity;
+    script_cache_capacity += SCRIPT_CACHE_GROW;
+    script_cache_entries = (ScriptCacheEntry*)REALLOC(script_cache_entries, sizeof(*script_cache_entries) * script_cache_capacity);
+    memset(&(script_cache_entries[idx]), 0, sizeof(*script_cache_entries) * SCRIPT_CACHE_GROW);
+    tig_debug_printf("cache_find: every one of %d cached scripts is in use; grown to %d\n", idx, script_cache_capacity);
+    return idx;
 }
 
 // 0x44C710
@@ -3541,10 +4366,34 @@ bool script_file_load_code(TigFile* stream, ScriptFile* script_file)
         return false;
     }
 
+    // CE (card H6): refuse counts that do not agree, instead of allocating
+    // from one and reading with the other.
+    //
+    // `num_entries` and `max_entries` both come off disk, the allocation is
+    // sized from `max_entries` and the read counts `num_entries`, so a `.scr`
+    // declaring more entries than capacity wrote past the buffer - measured
+    // at 3,960 bytes under ASan. **The original does the same**, 0x44C730:
+    // `calloc(max_entries, 0x84)` then `fread(..., num_entries, ...)`. See
+    // MODDING-NOTES.md quirk 40.
+    //
+    // A deliberate departure from a faithful transcription, under
+    // FIDELITY-CONTRACT.md's exception for reader bounds checks. Troika's own
+    // compiler wrote consistent counts, so no shipped script can reach this.
+    if (script_file->num_entries < 0
+        || script_file->max_entries < 0
+        || script_file->num_entries > script_file->max_entries
+        || script_file->max_entries > (int)(INT_MAX / sizeof(ScriptCondition))) {
+        script_file->num_entries = 0;
+        script_file->max_entries = 0;
+        script_file->entries = NULL;
+        return false;
+    }
+
     if (script_file->num_entries > 0) {
         script_file->entries = (ScriptCondition*)CALLOC(script_file->max_entries, sizeof(ScriptCondition));
         if (tig_file_fread(script_file->entries, sizeof(ScriptCondition), script_file->num_entries, stream) != script_file->num_entries) {
-            // FIXME: Leaks entries.
+            // NOTE: Verified against 0x44C762/0x44C784 - original also leaks the
+            // entries buffer on fread failure.
             return false;
         }
     } else {
@@ -3559,7 +4408,7 @@ void script_fx_play(int64_t obj, int fx_id)
 {
     AnimFxNode fx;
 
-    sub_4CCD20(&script_eye_candies, &fx, obj, -1, fx_id);
+    animfx_node_init(&script_eye_candies, &fx, obj, -1, fx_id);
     fx.rotation = tig_art_id_rotation_get(obj_field_int32_get(obj, OBJ_F_CURRENT_AID));
     fx.animate = true;
     animfx_add(&fx);

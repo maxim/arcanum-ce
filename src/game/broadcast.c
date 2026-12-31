@@ -4,6 +4,7 @@
 #include "game/anim.h"
 #include "game/critter.h"
 #include "game/dialog.h"
+#include "game/highres_config.h"
 #include "game/mes.h"
 #include "game/party.h"
 #include "game/player.h"
@@ -35,7 +36,7 @@ typedef struct BroadcastCommand {
 
 static int broadcast_match_str_to_base_type(const char* str);
 static int broadcast_match_str_to_cmd_type(const char* str);
-static void sub_4C3B90(void);
+static void broadcast_messages_load(void);
 
 // 0x5FDC4C
 static char* broadcast_cmd_type_lookup[BROADCAST_CMD_TYPE_COUNT];
@@ -50,7 +51,7 @@ static BroadcastFloatLineFunc broadcast_float_line_func;
 static mes_file_handle_t broadcast_multiplayer_mes_file;
 
 // 0x5FDC90
-static char byte_5FDC90[6][1000];
+static char broadcast_messages[6][1000];
 
 // 0x5FF400
 static bool broadcast_initialized;
@@ -119,7 +120,7 @@ bool broadcast_init(GameInitInfo* init_info)
         tig_debug_printf("broadcast_init: ERROR: couldn't unload message file: bcRuleMessID!\n");
     }
 
-    sub_4C3B90();
+    broadcast_messages_load();
 
     if (!text_filter_init()) {
         return false;
@@ -165,7 +166,7 @@ int broadcast_match_str_to_base_type(const char* str)
     int index;
 
     for (index = 0; index < BROADCAST_CMD_TYPE_COUNT; index++) {
-        if (SDL_strcasecmp(str, broadcast_cmd_type_lookup[index]) == 0) {
+        if (tig_strcasecmp(str, broadcast_cmd_type_lookup[index]) == 0) {
             return index;
         }
     }
@@ -232,7 +233,9 @@ void broadcast_msg_client(int64_t pc_obj, Broadcast* bcast)
                 candidate_obj = followers[idx];
                 if (candidate_obj != OBJ_HANDLE_NULL) {
                     int64_t candidate_loc = obj_field_int64_get(candidate_obj, OBJ_F_LOCATION);
-                    if (location_dist(loc, candidate_loc) <= 10) {
+                    // Stock 10 tiles, the literal the high resolution patch
+                    // overwrites at 0x4C339E. Default matches stock.
+                    if (location_dist(loc, candidate_loc) <= highres_config_get()->broadcast_limit) {
                         char candidate_follower_name[MAX_STRING];
 
                         object_examine(candidate_obj, pc_obj, candidate_follower_name);
@@ -240,7 +243,7 @@ void broadcast_msg_client(int64_t pc_obj, Broadcast* bcast)
                         if (bcast_str[0] == '#') {
                             found = true;
                             pos = 1;
-                        } else if (SDL_strncasecmp(bcast_str, candidate_follower_name, pos) == 0) {
+                        } else if (tig_strncasecmp(bcast_str, candidate_follower_name, pos) == 0) {
                             found = true;
                             done = true;
                         }
@@ -275,7 +278,7 @@ void broadcast_msg_client(int64_t pc_obj, Broadcast* bcast)
                             dialog_copy_npc_order_ok_msg(candidate_obj, pc_obj, str, &speech_id);
                             broadcast_float_line_func(candidate_obj, pc_obj, str, speech_id);
                         }
-                        sub_424070(candidate_obj, PRIORITY_3, false, true);
+                        anim_interrupt_all_goals_of_obj(candidate_obj, PRIORITY_3, false, true);
                         ai_npc_wait(candidate_obj);
                     }
                     break;
@@ -339,10 +342,15 @@ void broadcast_msg_client(int64_t pc_obj, Broadcast* bcast)
                     break;
                 case BROADCAST_CMD_TYPE_ATTACK:
                     target_obj = object_hover_obj_get();
+                    // FIX (porting bug #299): outside combat a follower will
+                    // not attack one of the player's own party
+                    // (0x4c37aa-0x4c37b8 compare the target's leader with the
+                    // PC); CE compared it with the follower, which is never a
+                    // leader, so the order was always carried out.
                     if (target_obj != OBJ_HANDLE_NULL
                         && (combat_critter_is_combat_mode_active(pc_obj)
-                            || critter_pc_leader_get(target_obj) != candidate_obj)) {
-                        sub_4AA580(candidate_obj);
+                            || critter_pc_leader_get(target_obj) != pc_obj)) {
+                        ai_allow_attacking(candidate_obj);
                         ai_attack(candidate_obj, target_obj, LOUDNESS_LOUD, 0x4);
                     }
                     break;
@@ -400,7 +408,7 @@ void broadcast_msg_client(int64_t pc_obj, Broadcast* bcast)
                     if (*bcast_str == '#') {
                         found = true;
                         pos = 1;
-                    } else if (SDL_strncasecmp(bcast_str, candidate_pc_name, pos) == 0) {
+                    } else if (tig_strncasecmp(bcast_str, candidate_pc_name, pos) == 0) {
                         found = true;
                         done = true;
                     }
@@ -474,7 +482,7 @@ int broadcast_match_str_to_cmd_type(const char* str)
     }
 
     for (index = 0; index < num_broadcast_commands; index++) {
-        if (SDL_strcasecmp(str, broadcast_commands[index].str) == 0) {
+        if (tig_strcasecmp(str, broadcast_commands[index].str) == 0) {
             return broadcast_commands[index].type;
         }
     }
@@ -483,7 +491,7 @@ int broadcast_match_str_to_cmd_type(const char* str)
 }
 
 // 0x4C3B90
-void sub_4C3B90(void)
+void broadcast_messages_load(void)
 {
     int index;
     MesFileEntry mes_file_entry;
@@ -491,18 +499,18 @@ void sub_4C3B90(void)
     for (index = 0; index < 6; index++) {
         mes_file_entry.num = 500 + index;
         mes_get_msg(broadcast_mes_file, &mes_file_entry);
-        strncpy(byte_5FDC90[index], mes_file_entry.str, 1000);
+        strncpy(broadcast_messages[index], mes_file_entry.str, 1000);
     }
 }
 
 // 0x4C3BE0
-void sub_4C3BE0(unsigned int a1, int64_t loc)
+void broadcast_send(int index, int64_t loc)
 {
     Broadcast bcast;
 
-    if (a1 < 6) {
+    if (index < 6) {
         bcast.loc = loc;
-        strcpy(bcast.str, byte_5FDC90[a1]);
+        strcpy(bcast.str, broadcast_messages[index]);
         broadcast_msg(player_get_local_pc_obj(), &bcast);
     }
 }

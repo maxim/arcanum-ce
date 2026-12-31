@@ -9,6 +9,7 @@
 #include "game/description.h"
 #include "game/effect.h"
 #include "game/gsound.h"
+#include "game/highres_config.h"
 #include "game/item.h"
 #include "game/location.h"
 #include "game/logbook.h"
@@ -353,6 +354,30 @@ static bool logbook_ui_initialized;
 static bool logbook_ui_created;
 
 /**
+ * Switch the logbook to the patch's larger text.
+ *
+ * `LogbookFont = 1` swaps interface art 229 for 230 and widens the page rects
+ * to suit; the patch does it by rewriting the same three tables this rewrites,
+ * at 0x5C34B8, 0x5C34D8 and 0x5C34F8. The values are absolute rather than
+ * offsets, so re-running this is harmless.
+ */
+static void logbook_ui_apply_font_size(void)
+{
+    if (highres_config_get()->logbook_font != 1) {
+        return;
+    }
+
+    logbook_ui_page_content_rects[0] = (TigRect) { 218, 61, 223, 288 };
+    logbook_ui_page_content_rects[1] = (TigRect) { 463, 61, 223, 288 };
+    logbook_ui_page_header_rects[0].y = 37;
+    logbook_ui_page_header_rects[1].y = 37;
+    logbook_ui_page_footer_rects[0].y = 349;
+    logbook_ui_page_footer_rects[0].height = 16;
+    logbook_ui_page_footer_rects[1].y = 349;
+    logbook_ui_page_footer_rects[1].height = 16;
+}
+
+/**
  * Called when the game is initialized.
  *
  * 0x53EB10
@@ -361,8 +386,15 @@ bool logbook_ui_init(GameInitInfo* init_info)
 {
     TigFont font_info;
     int index;
+    int logbook_font_art;
 
     (void)init_info;
+
+    // LogbookFont: art 229 is the stock size-12 face, 230 the patch's size-14.
+    // The patch rewrites all seven of this function's font creates, which is
+    // exactly the seven below; the header's art 27 is left alone there too.
+    logbook_font_art = highres_config_get()->logbook_font == 1 ? 230 : 229;
+    logbook_ui_apply_font_size();
 
     // Load UI messages (required).
     if (!mes_load("mes\\logbk_ui.mes", &logbook_ui_mes_file)) {
@@ -376,21 +408,21 @@ bool logbook_ui_init(GameInitInfo* init_info)
 
     // Plain black - default body text.
     font_info.flags = 0;
-    tig_art_interface_id_create(229, 0, 0, 0, &(font_info.art_id));
+    tig_art_interface_id_create(logbook_font_art, 0, 0, 0, &(font_info.art_id));
     font_info.str = NULL;
     font_info.color = tig_color_make(0, 0, 0);
     tig_font_create(&font_info, &logbook_ui_font_default);
 
     // Centred black - page numbers in the footer.
     font_info.flags = TIG_FONT_CENTERED;
-    tig_art_interface_id_create(229, 0, 0, 0, &(font_info.art_id));
+    tig_art_interface_id_create(logbook_font_art, 0, 0, 0, &(font_info.art_id));
     font_info.str = NULL;
     font_info.color = tig_color_make(0, 0, 0);
     tig_font_create(&font_info, &logbook_ui_font_page_numbers);
 
     // Black strikethrough - quelled rumors and healed injuries.
     font_info.flags = TIG_FONT_STRIKE_THROUGH;
-    tig_art_interface_id_create(229, 0, 0, 0, &(font_info.art_id));
+    tig_art_interface_id_create(logbook_font_art, 0, 0, 0, &(font_info.art_id));
     font_info.str = NULL;
     font_info.color = tig_color_make(0, 0, 0);
     font_info.strike_through_color = font_info.color;
@@ -398,7 +430,7 @@ bool logbook_ui_init(GameInitInfo* init_info)
 
     // Green strikethrough - quests completed by the player's party.
     font_info.flags = TIG_FONT_STRIKE_THROUGH;
-    tig_art_interface_id_create(229, 0, 0, 0, &(font_info.art_id));
+    tig_art_interface_id_create(logbook_font_art, 0, 0, 0, &(font_info.art_id));
     font_info.str = NULL;
     font_info.color = tig_color_make(0, 120, 0);
     font_info.strike_through_color = font_info.color;
@@ -406,7 +438,7 @@ bool logbook_ui_init(GameInitInfo* init_info)
 
     // Red strikethrough - quests that were botched or completed by others.
     font_info.flags = TIG_FONT_STRIKE_THROUGH;
-    tig_art_interface_id_create(229, 0, 0, 0, &(font_info.art_id));
+    tig_art_interface_id_create(logbook_font_art, 0, 0, 0, &(font_info.art_id));
     font_info.str = NULL;
     font_info.color = tig_color_make(150, 0, 0);
     font_info.strike_through_color = font_info.color;
@@ -421,14 +453,14 @@ bool logbook_ui_init(GameInitInfo* init_info)
 
     // Blue - active quests and blessings currently in effect.
     font_info.flags = 0;
-    tig_art_interface_id_create(229, 0, 0, 0, &(font_info.art_id));
+    tig_art_interface_id_create(logbook_font_art, 0, 0, 0, &(font_info.art_id));
     font_info.str = NULL;
     font_info.color = tig_color_make(0, 0, 150);
     tig_font_create(&font_info, &logbook_ui_font_active);
 
     // Red - active curses currently in effect.
     font_info.flags = 0;
-    tig_art_interface_id_create(229, 0, 0, 0, &(font_info.art_id));
+    tig_art_interface_id_create(logbook_font_art, 0, 0, 0, &(font_info.art_id));
     font_info.str = NULL;
     font_info.color = tig_color_make(150, 0, 0);
     tig_font_create(&font_info, &logbook_ui_font_curse);
@@ -579,7 +611,8 @@ void logbook_ui_create(void)
 
     if (!intgame_big_window_lock(logbook_ui_message_filter, &logbook_ui_window)) {
         tig_debug_printf("logbk_ui_create: ERROR: intgame_big_window_lock failed!\n");
-        exit(EXIT_SUCCESS); // FIXME: Should be EXIT_FAILURE.
+        // NOTE: Verified against 0x53F116-0x53F117 - original pushes the zeroed EBX and calls exit(0); transcription faithful.
+        exit(EXIT_SUCCESS);
     }
 
     // Hidden easter egg: holding Left Ctrl + Left Alt while opening logbook
@@ -807,7 +840,7 @@ void logbook_ui_draw_panel(int border_art_num, bool preserve_page)
 
     // Reveal all tab buttons (they were hidden at creation time) and determine
     // which one is currently selected so we can restore it after the redraw.
-    selected_button_handle = sub_538730(logbook_ui_tab_buttons[0].button_handle);
+    selected_button_handle = tig_button_group_selected_get(logbook_ui_tab_buttons[0].button_handle);
     selected_button_index = 0;
 
     for (index = 0; index < LOGBOOK_UI_TAB_COUNT; index++) {
@@ -862,8 +895,11 @@ void logbook_ui_switch_tab(int tab, bool preserve_page)
  */
 void logbook_ui_turn_page_right(void)
 {
+    // FIX: the next spread must fit the 100 starts. The original tests the
+    // current spread (`cmp $0x64; jge` at 0x53F65F) and then writes the next,
+    // so turning past spread 99 wrote one past the array (card HW1).
     if (logbook_ui_last_visible_entry < logbook_ui_entry_count - 1
-        && (logbook_ui_current_page - 1) / 2 < 100) {
+        && (logbook_ui_current_page - 1) / 2 + 1 < 100) {
         logbook_ui_current_page += 2;
         logbook_ui_page_spread_starts[(logbook_ui_current_page - 1) / 2] = logbook_ui_last_visible_entry + 1;
         logbook_ui_refresh();
@@ -1001,7 +1037,10 @@ int logbook_ui_draw_page_spread(int start_entry, int max_entry)
     while (entry_idx != step + max_entry) {
         entry_height = logbook_ui_draw_entry(entry_idx, &page_rect, dry_run, is_first_on_page);
         is_first_on_page = false;
-        if (entry_height > 0 && entry_height <= page_rect.height) {
+        // FIX (porting bug #220): an entry exactly as tall as the space left
+        // goes to the next page (0x53F8F0 `local_4 <= iVar3` is the no-fit
+        // test); CE kept it on this one.
+        if (entry_height > 0 && entry_height < page_rect.height) {
             // Entry fits, consume vertical space and move to the next entry.
             page_rect.y += entry_height;
             page_rect.height -= entry_height;
@@ -1237,8 +1276,8 @@ void logbook_ui_load_data(void)
     }
 
     if (logbook_ui_tab == LOGBOOK_UI_TAB_BLESSINGS_AND_CURSES) {
-        CurseLogbookEntry curses[100];
-        BlessLogbookEntry blessings[100];
+        CurseLogbookEntry curses[CURSE_LOGBOOK_MAX];
+        BlessLogbookEntry blessings[BLESS_LOGBOOK_MAX];
         int num_blessings;
         int num_curses;
         int bless_idx;
@@ -1255,7 +1294,10 @@ void logbook_ui_load_data(void)
         curse_idx = 0;
         for (idx = 0; idx < logbook_ui_entry_count; idx++) {
             if (bless_idx < num_blessings
-                && (curse_idx == num_curses || datetime_compare(&(blessings[bless_idx].datetime), &(curses[curse_idx].datetime)))) {
+                // FIX (porting bug #217): the blessing goes first when it is
+                // not later than the curse (0x53FBB0 `datetime_compare(...) < 1`);
+                // CE took any non-zero comparison, so the later one went first.
+                && (curse_idx == num_curses || datetime_compare(&(blessings[bless_idx].datetime), &(curses[curse_idx].datetime)) <= 0)) {
                 logbook_ui_entry_ids[idx] = blessings[bless_idx].id;
                 logbook_ui_entry_datetimes[idx] = blessings[bless_idx].datetime;
                 logbook_ui_entry_fonts[idx] = logbook_ui_font_active;
@@ -1325,8 +1367,13 @@ void logbook_ui_load_data(void)
             }
         }
 
+        // FIX (porting bug #218): the two arm scans share one index, the
+        // second starting below the first's match (0x54007F and 0x5400A8 both
+        // `dec ecx` on it), so two crippled arms leave two arm entries
+        // unstruck; CE restarted the second scan and found the same entry.
+        index = logbook_ui_entry_count;
         if ((flags & OCF_CRIPPLED_ARMS_BOTH) != 0) {
-            for (index = logbook_ui_entry_count - 1; index >= 9; index--) {
+            for (index = index - 1; index >= 9; index--) {
                 if (logbook_ui_entry_datetimes[index].milliseconds == LBI_CRIPPLED_ARM) {
                     logbook_ui_entry_fonts[index] = logbook_ui_font_default;
                     break;
@@ -1335,7 +1382,7 @@ void logbook_ui_load_data(void)
         }
 
         if ((flags & OCF_CRIPPLED_ARMS_ONE) != 0) {
-            for (index = logbook_ui_entry_count - 1; index >= 9; index--) {
+            for (index = index - 1; index >= 9; index--) {
                 if (logbook_ui_entry_datetimes[index].milliseconds == LBI_CRIPPLED_ARM) {
                     logbook_ui_entry_fonts[index] = logbook_ui_font_default;
                     break;
@@ -1344,14 +1391,18 @@ void logbook_ui_load_data(void)
         }
 
         // Special case - scarring is also in the logbook ego array, but it is
-        // managed as effect, rather than being stored in the flags. Actual
-        // count of scarring effects does not matter.
+        // managed as effect, rather than being stored in the flags.
+        // FIX (porting bug #219): one scar entry is unstruck per scarring
+        // effect (0x53FBB0's loop decrements the count on each match and stops
+        // at 0); CE unstruck only the latest.
         cnt = effect_count_effects_of_type(logbook_ui_obj, EFFECT_SCARRING);
         if (cnt > 0) {
             for (index = logbook_ui_entry_count - 1; index >= 9; index--) {
                 if (logbook_ui_entry_datetimes[index].milliseconds == LBI_SCARRED) {
                     logbook_ui_entry_fonts[index] = logbook_ui_font_default;
-                    break;
+                    if (--cnt == 0) {
+                        break;
+                    }
                 }
             }
         }
@@ -1743,7 +1794,7 @@ void logbook_ui_check(void)
     TigRect rect;
 
     // Retrieve current in-game time.
-    logbook_ui_entry_datetimes[0] = sub_45A7C0();
+    logbook_ui_entry_datetimes[0] = timeevent_current_datetime();
 
     // Note that the maximum number of rumors is 2000, but this check was
     // probably either future-proof, or was completed before rumor limit was

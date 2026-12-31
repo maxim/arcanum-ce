@@ -171,7 +171,10 @@ bool is_in_queue(int num)
 {
     int index;
 
-    for (index = 0; index < QUEUE_SIZE; index++) {
+    // FIX (porting bug #296): only today's paper and the coming ones are
+    // searched (0x4bf1da mov eax,4); CE also searched the four past ones,
+    // so a story paper already shown could not be queued again.
+    for (index = NEWSPAPER_CURRENT; index < QUEUE_SIZE; index++) {
         if (newspaper_queue[index] == num) {
             return true;
         }
@@ -204,7 +207,7 @@ int64_t newspaper_create(int num, int64_t loc)
     int64_t obj;
 
     // Retrieve "Tarant Newspaper" prototype.
-    prototype_obj = sub_4685A0(BP_TARANT_NEWSPAPER);
+    prototype_obj = proto_get_by_description(BP_TARANT_NEWSPAPER);
 
     // Create the newspaper object at the specified location.
     if (!object_create(prototype_obj, loc, &obj)) {
@@ -233,7 +236,7 @@ bool newspaper_timeevent_process(TimeEvent* timeevent)
 
     // Schedule the next rotation event in 24 hours.
     next_timeevent.type = TIMEEVENT_TYPE_NEWSPAPERS;
-    sub_45A950(&datetime, 86400000);
+    datetime_from_milliseconds(&datetime, 86400000);
     timeevent_add_delay(&next_timeevent, &datetime);
 
     return true;

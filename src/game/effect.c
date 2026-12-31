@@ -7,11 +7,17 @@
 #include "game/skill.h"
 #include "game/stat.h"
 #include "game/tech.h"
+#include "game/uap.h"
 
 /**
  * Defines the maximum number of effects per effect type.
  */
 #define EFFECT_LIST_CAPACITY 400
+
+// UAP (0x4E9A0F): the patch raises the effect id range from 400 to 1000 so
+// that its own entries in `rules\\effect.mes` have somewhere to live. Both the
+// allocation and the parse loop move together.
+#define UAP_EFFECT_LIST_CAPACITY 1000
 
 typedef enum EffectSpecial {
     EFFECT_SPECIAL_MAX_HIT_POINTS,
@@ -266,16 +272,18 @@ bool effect_init(GameInitInfo* init_info)
         return false;
     }
 
-    // Allocate memory for typed effect arrays.
-    effect_stat_effects = (Effect*)CALLOC(EFFECT_LIST_CAPACITY, sizeof(*effect_stat_effects));
-    effect_basic_skill_effects = (Effect*)CALLOC(EFFECT_LIST_CAPACITY, sizeof(*effect_basic_skill_effects));
-    effect_tech_skill_effects = (Effect*)CALLOC(EFFECT_LIST_CAPACITY, sizeof(*effect_tech_skill_effects));
-    effect_resistance_effects = (Effect*)CALLOC(EFFECT_LIST_CAPACITY, sizeof(*effect_resistance_effects));
-    effect_tech_effects = (Effect*)CALLOC(EFFECT_LIST_CAPACITY, sizeof(*effect_tech_effects));
-    effect_special_effects = (Effect*)CALLOC(EFFECT_LIST_CAPACITY, sizeof(*effect_special_effects));
+    int capacity = uap_fixes_enabled() ? UAP_EFFECT_LIST_CAPACITY : EFFECT_LIST_CAPACITY;
 
-    // Parse effects from engine-wide range (50-400).
-    for (mes_file_entry.num = 50; mes_file_entry.num < 400; mes_file_entry.num++) {
+    // Allocate memory for typed effect arrays.
+    effect_stat_effects = (Effect*)CALLOC(capacity, sizeof(*effect_stat_effects));
+    effect_basic_skill_effects = (Effect*)CALLOC(capacity, sizeof(*effect_basic_skill_effects));
+    effect_tech_skill_effects = (Effect*)CALLOC(capacity, sizeof(*effect_tech_skill_effects));
+    effect_resistance_effects = (Effect*)CALLOC(capacity, sizeof(*effect_resistance_effects));
+    effect_tech_effects = (Effect*)CALLOC(capacity, sizeof(*effect_tech_effects));
+    effect_special_effects = (Effect*)CALLOC(capacity, sizeof(*effect_special_effects));
+
+    // Parse effects from engine-wide range (50 to the capacity).
+    for (mes_file_entry.num = 50; mes_file_entry.num < capacity; mes_file_entry.num++) {
         if (mes_search(mes_file, &mes_file_entry)) {
             effect_parse(mes_file_entry.num, mes_file_entry.str);
         }
@@ -380,7 +388,7 @@ static void effect_parse(int num, char* text)
             case 0:
                 // Check stats.
                 for (index = 0; index < STAT_COUNT; index++) {
-                    if (SDL_strcasecmp(tok, effect_stat_lookup_tbl[index]) == 0) {
+                    if (tig_strcasecmp(tok, effect_stat_lookup_tbl[index]) == 0) {
                         effect_info = &(effect_stat_effects[num]);
                         effect_info->ids[effect_info->count] = index;
                         break;
@@ -390,7 +398,7 @@ static void effect_parse(int num, char* text)
             case 1:
                 // Check basic skills.
                 for (index = 0; index < BASIC_SKILL_COUNT; index++) {
-                    if (SDL_strcasecmp(tok, effect_basic_skill_lookup_tbl[index]) == 0) {
+                    if (tig_strcasecmp(tok, effect_basic_skill_lookup_tbl[index]) == 0) {
                         effect_info = &(effect_basic_skill_effects[num]);
                         effect_info->ids[effect_info->count] = index;
                         break;
@@ -400,7 +408,7 @@ static void effect_parse(int num, char* text)
             case 2:
                 // Check tech skills.
                 for (index = 0; index < TECH_SKILL_COUNT; index++) {
-                    if (SDL_strcasecmp(tok, effect_tech_skill_lookup_tbl[index]) == 0) {
+                    if (tig_strcasecmp(tok, effect_tech_skill_lookup_tbl[index]) == 0) {
                         effect_info = &(effect_tech_skill_effects[num]);
                         effect_info->ids[effect_info->count] = index;
                         break;
@@ -410,7 +418,7 @@ static void effect_parse(int num, char* text)
             case 3:
                 // Check resistance types.
                 for (index = 0; index < RESISTANCE_TYPE_COUNT; index++) {
-                    if (SDL_strcasecmp(tok, effect_resistance_lookup_tbl[index]) == 0) {
+                    if (tig_strcasecmp(tok, effect_resistance_lookup_tbl[index]) == 0) {
                         effect_info = &(effect_resistance_effects[num]);
                         effect_info->ids[effect_info->count] = index;
                         break;
@@ -420,7 +428,7 @@ static void effect_parse(int num, char* text)
             case 4:
                 // Check tech disciplines.
                 for (index = 0; index < TECH_COUNT; index++) {
-                    if (SDL_strcasecmp(tok, effect_tech_discipline_lookup_tbl[index]) == 0) {
+                    if (tig_strcasecmp(tok, effect_tech_discipline_lookup_tbl[index]) == 0) {
                         effect_info = &(effect_tech_effects[num]);
                         effect_info->ids[effect_info->count] = index;
                         break;
@@ -430,7 +438,7 @@ static void effect_parse(int num, char* text)
             case 5:
                 // Check special attributes.
                 for (index = 0; index < EFFECT_SPECIAL_COUNT; index++) {
-                    if (SDL_strcasecmp(tok, effect_special_attributes_lookup_tbl[index]) == 0) {
+                    if (tig_strcasecmp(tok, effect_special_attributes_lookup_tbl[index]) == 0) {
                         effect_info = &(effect_special_effects[num]);
                         effect_info->ids[effect_info->count] = index;
                         break;
@@ -448,7 +456,7 @@ static void effect_parse(int num, char* text)
 
         // Parse operator and associated parameter.
         tok = strtok(NULL, " ,");
-        if (SDL_strcasecmp(tok, "min") == 0 || SDL_strcasecmp(tok, "max") == 0) {
+        if (tig_strcasecmp(tok, "min") == 0 || tig_strcasecmp(tok, "max") == 0) {
             // FIX: Force lowercase.
             if (SDL_tolower(tok[1]) == 'i') {
                 effect_info->operators[effect_info->count] = EFFECT_OPERATOR_MIN;
@@ -466,11 +474,17 @@ static void effect_parse(int num, char* text)
                 effect_info->operators[effect_info->count] = EFFECT_OPERATOR_PERCENT;
             }
         } else if (tok[0] == '*') {
+            // FIX (porting bug #60): the number follows the operator. The
+            // original steps past it before `atoi` for both `*` and `/`
+            // (0x4E9E6D `inc %eax`, then `call 0x589CAD`); CE read the
+            // operator itself, so every `*N` was x0 and every `/N` a
+            // division by zero in `effect_adjust_func` (Flow Reaper's
+            // `resistmagic /2`, rules/effect.mes {218}).
             effect_info->operators[effect_info->count] = EFFECT_OPERATOR_MULTIPLY;
-            effect_info->params[effect_info->count] = atoi(tok);
+            effect_info->params[effect_info->count] = atoi(tok + 1);
         } else if (tok[0] == '/') {
             effect_info->operators[effect_info->count] = EFFECT_OPERATOR_DIVIDE;
-            effect_info->params[effect_info->count] = atoi(tok);
+            effect_info->params[effect_info->count] = atoi(tok + 1);
         } else {
             tig_debug_printf("Effect: ERROR: Invalid symbol: %s.\n", tok);
         }
@@ -890,6 +904,53 @@ int effect_adjust_tech_skill_level(int64_t obj, int skill, int value)
 int effect_adjust_resistance(int64_t obj, int resistance, int value)
 {
     return effect_adjust_func(obj, resistance, value, effect_resistance_effects, false);
+}
+
+// CE (turn-based rebalance, armor milestone 3): a resistance's effects split
+// in two for the armor rules (`penetration.h`), which add a creature's natural
+// protection everywhere and its magical protection last.
+//
+// `*innate` is the additions of the innate effects - race, background, class,
+// gender: the half-ogre's +10, the ogre's +20, tough hide, the lunatic. Every
+// shipped innate resistance effect is an addition; any other operator on an
+// innate effect is not counted. `*magical` is every other effect - spells,
+// potions, blessings, items - applied to nothing, so additions add and the
+// "Body of" spells' floors (min 50, min 95) stand as a minimum.
+void effect_resistance_split(int64_t obj, int resistance, int* innate, int* magical)
+{
+    int cnt;
+    int index;
+    unsigned int effect;
+    int cause;
+    int change;
+    Effect* meta;
+
+    *innate = 0;
+    *magical = effect_adjust_func(obj, resistance, 0, effect_resistance_effects, true);
+
+    if (!obj_type_is_critter(obj_field_int32_get(obj, OBJ_F_TYPE))) {
+        return;
+    }
+
+    cnt = obj_arrayfield_length_get(obj, OBJ_F_CRITTER_EFFECTS_IDX);
+    for (index = 0; index < cnt; index++) {
+        cause = obj_arrayfield_uint32_get(obj, OBJ_F_CRITTER_EFFECT_CAUSE_IDX, index);
+        if (cause != EFFECT_CAUSE_RACE
+            && cause != EFFECT_CAUSE_BACKGROUND
+            && cause != EFFECT_CAUSE_CLASS
+            && cause != EFFECT_CAUSE_GENDER) {
+            continue;
+        }
+
+        effect = obj_arrayfield_uint32_get(obj, OBJ_F_CRITTER_EFFECTS_IDX, index);
+        meta = &(effect_resistance_effects[effect]);
+        for (change = 0; change < meta->count; change++) {
+            if (meta->ids[change] == resistance
+                && meta->operators[change] == EFFECT_OPERATOR_ADD) {
+                *innate += meta->params[change];
+            }
+        }
+    }
 }
 
 /**

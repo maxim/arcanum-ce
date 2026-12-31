@@ -6,6 +6,7 @@
 #include "game/anim.h"
 #include "game/combat.h"
 #include "game/critter.h"
+#include "game/feature.h"
 #include "game/gamelib.h"
 #include "game/gmovie.h"
 #include "game/gsound.h"
@@ -15,10 +16,13 @@
 #include "game/obj_private.h"
 #include "game/object.h"
 #include "game/player.h"
+#include "game/random.h"
 #include "game/reaction.h"
 #include "game/roof.h"
+#include "game/target.h"
 #include "game/tb.h"
 #include "game/tf.h"
+#include "game/tile.h"
 #include "game/ui.h"
 #include "game/wallcheck.h"
 
@@ -34,11 +38,12 @@ typedef struct TeleportObjectNode {
 } TeleportObjectNode;
 
 static bool teleport_process(TeleportData* teleport_data);
+static void teleport_party_spread(int64_t pc_obj);
 static bool schedule_teleport_obj_recursively(int64_t obj, int64_t loc);
-static bool sub_4D39A0(TeleportData* teleport_data);
-static void sub_4D3D60(int64_t obj);
-static void sub_4D3E20(int64_t obj);
-static void sub_4D3E80(void);
+static bool teleport_run(TeleportData* teleport_data);
+static void teleport_obj_prepare(int64_t obj);
+static void teleport_obj_move_map(int64_t obj);
+static void teleport_obj_nodes_destroy(void);
 static TeleportObjectNode* teleport_obj_node_create(void);
 static void teleport_obj_node_destroy(TeleportObjectNode* node);
 static void teleport_obj_node_reserve(void);
@@ -184,7 +189,7 @@ bool teleport_process(TeleportData* teleport_data)
     if ((teleport_data->flags & TELEPORT_TIME) != 0) {
         DateTime datetime;
 
-        sub_45A950(&datetime, 1000 * teleport_data->time);
+        datetime_from_milliseconds(&datetime, 1000 * teleport_data->time);
         timeevent_inc_datetime(&datetime);
     }
 
@@ -216,12 +221,12 @@ bool teleport_process(TeleportData* teleport_data)
     }
 
     if (teleport_data->map != map && player_is_pc_obj(teleport_data->obj)) {
-        sub_459F50();
-        sub_437980();
+        magictech_mt_ai_reset();
+        anim_notify_pc_teleported();
         timeevent_notify_pc_teleported(teleport_data->map);
     }
 
-    if (!sub_4D39A0(teleport_data)) {
+    if (!teleport_run(teleport_data)) {
         return false;
     }
 
@@ -244,7 +249,7 @@ bool teleport_process(TeleportData* teleport_data)
             }
 
             location_origin_set(teleport_data->loc);
-            sub_40D860();
+            player_pc_obj_relookup();
         }
 
         if (oid.type != OID_TYPE_NULL) {
@@ -263,6 +268,10 @@ bool teleport_process(TeleportData* teleport_data)
             if (critter_is_unconscious(obj)) {
                 anim_goal_knockdown(obj);
             }
+
+            if (obj != OBJ_HANDLE_NULL && player_get_local_pc_obj() == obj) {
+                teleport_party_spread(obj);
+            }
         }
     }
 
@@ -274,6 +283,50 @@ bool teleport_process(TeleportData* teleport_data)
     }
 
     return true;
+}
+
+// CE (`party spread`, zsogg 2026-11-12): stock puts every follower on the
+// player's tile and leaves it there (MODDING-NOTES 72). Each one still there
+// steps to a free tile one to three away along a path it could walk
+// (`target_find_displacement_loc`), so not into a wall or blocking scenery;
+// ten tries, as `SAT_CREATE_OBJECT` makes, and with none it stays, as stock.
+static void teleport_party_spread(int64_t pc_obj)
+{
+    int64_t pc_loc;
+    ObjectList followers;
+    ObjectList critters;
+    ObjectNode* node;
+
+    if (!feature_enabled(FEATURE_PARTY_SPREAD)) {
+        return;
+    }
+
+    pc_loc = obj_field_int64_get(pc_obj, OBJ_F_LOCATION);
+    object_list_all_followers(pc_obj, &followers);
+    for (node = followers.head; node != NULL; node = node->next) {
+        int64_t loc;
+        int tries;
+
+        if (obj_field_int64_get(node->obj, OBJ_F_LOCATION) != pc_loc) {
+            continue;
+        }
+
+        for (tries = 0; tries < 10; tries++) {
+            if (!target_find_displacement_loc(node->obj, random_between(1, 3), &loc)
+                || loc == pc_loc
+                || tile_is_blocking(loc, false)) {
+                continue;
+            }
+            object_list_location(loc, OBJ_TM_CRITTER, &critters);
+            if (critters.head == NULL) {
+                object_list_destroy(&critters);
+                object_move_to(node->obj, loc, 0, 0);
+                break;
+            }
+            object_list_destroy(&critters);
+        }
+    }
+    object_list_destroy(&followers);
 }
 
 // 0x4D3760
@@ -366,7 +419,7 @@ bool schedule_teleport_obj_recursively(int64_t obj, int64_t loc)
 }
 
 // 0x4D39A0
-bool sub_4D39A0(TeleportData* teleport_data)
+bool teleport_run(TeleportData* teleport_data)
 {
     int curr_map;
     char* curr_map_name;
@@ -399,7 +452,7 @@ bool sub_4D39A0(TeleportData* teleport_data)
 
         node = teleport_obj_node_head;
         while (node != NULL) {
-            sub_4D3E20(node->obj);
+            teleport_obj_move_map(node->obj);
             node = node->next;
         }
 
@@ -412,9 +465,7 @@ bool sub_4D39A0(TeleportData* teleport_data)
         node = teleport_obj_node_head;
         while (node != NULL) {
             flags = obj_field_int32_get(node->obj, OBJ_F_FLAGS);
-            flags |= OF_DYNAMIC;
-            flags |= OF_TELEPORTED;
-            obj_field_int32_set(node->obj, OBJ_F_FLAGS, flags);
+            obj_field_int32_set(node->obj, OBJ_F_FLAGS, flags | OF_DYNAMIC | OF_TELEPORTED);
             obj_field_int64_set(node->obj, OBJ_F_LOCATION, teleport_data->loc);
             obj_field_int32_set(node->obj, OBJ_F_OFFSET_X, 0);
             obj_field_int32_set(node->obj, OBJ_F_OFFSET_Y, 0);
@@ -426,16 +477,18 @@ bool sub_4D39A0(TeleportData* teleport_data)
             }
 
             if (!obj_write(stream, node->obj)) {
-                // FIXME: Leaking file.
+                // NOTE: Verified against 0x4CD3F5-0x4CD3F7 - original returns false on obj_write failure without fclose; transcription faithful.
                 return false;
             }
 
             tig_file_fclose(stream);
-            flags &= ~OF_DYNAMIC;
-            flags &= ~OF_TELEPORTED;
-            flags |= OF_DESTROYED;
-            flags |= OF_EXTINCT;
-            obj_field_int32_set(node->obj, OBJ_F_FLAGS, flags);
+            // FIX (porting bug #292): the source map's copy keeps the flags it
+            // had, now destroyed and extinct (0x4d3c5b keeps them in edi,
+            // only the written copy gets 0x40002000 at 0x4d3c62, 0x4d3d09 or
+            // edi,0x800001); CE cleared dynamic and teleported, so an object
+            // already dynamic (the PC, a follower) was appended to the
+            // source map's mobile.des on every cross-map teleport.
+            obj_field_int32_set(node->obj, OBJ_F_FLAGS, flags | OF_DESTROYED | OF_EXTINCT);
 
             node = node->next;
         }
@@ -446,14 +499,14 @@ bool sub_4D39A0(TeleportData* teleport_data)
             node = node->next;
         }
 
-        sub_4D3E80();
+        teleport_obj_nodes_destroy();
         return true;
     }
 
     node = teleport_obj_node_head;
     while (node != NULL) {
         if ((obj_field_int32_get(node->obj, OBJ_F_FLAGS) & OF_INVENTORY) == 0) {
-            sub_4D3D60(node->obj);
+            teleport_obj_prepare(node->obj);
 
             if (player_is_local_pc_obj(node->obj)) {
                 wallcheck_flush();
@@ -464,28 +517,28 @@ bool sub_4D39A0(TeleportData* teleport_data)
                 location_origin_set(node->loc);
             }
 
-            sub_43E770(node->obj, node->loc, 0, 0);
+            object_move_to(node->obj, node->loc, 0, 0);
         }
         node = node->next;
     }
 
-    sub_4D3E80();
+    teleport_obj_nodes_destroy();
 
     return true;
 }
 
 // 0x4D3D60
-void sub_4D3D60(int64_t obj)
+void teleport_obj_prepare(int64_t obj)
 {
     int type;
 
     type = obj_field_int32_get(obj, OBJ_F_TYPE);
-    sub_424070(obj, 5, 0, 1);
+    anim_interrupt_all_goals_of_obj(obj, 5, 0, 1);
 
     // NOTE: Conditions looks odd, check (note fallthrough from npc block).
     switch (type) {
     case OBJ_TYPE_NPC:
-        sub_45F710(obj);
+        critter_teleport_map_ensure(obj);
         obj_field_handle_set(obj, OBJ_F_NPC_COMBAT_FOCUS, OBJ_HANDLE_NULL);
         obj_field_handle_set(obj, OBJ_F_NPC_WHO_HIT_ME_LAST, OBJ_HANDLE_NULL);
         obj_field_reset(obj, OBJ_F_NPC_SHIT_LIST_IDX);
@@ -493,29 +546,29 @@ void sub_4D3D60(int64_t obj)
     case OBJ_TYPE_PC:
         obj_field_handle_set(obj, OBJ_F_CRITTER_FLEEING_FROM, OBJ_HANDLE_NULL);
         if (player_is_local_pc_obj(obj)) {
-            sub_460B20();
+            ui_drop_dragged_item();
         }
     }
 
-    sub_4D9990(obj);
-    sub_4D9A90(obj);
+    light_obj_fields_sync(obj);
+    light_destroy_for_obj(obj);
 }
 
 // 0x4D3E20
-void sub_4D3E20(int64_t obj)
+void teleport_obj_move_map(int64_t obj)
 {
-    sub_4D3D60(obj);
+    teleport_obj_prepare(obj);
     combat_critter_deactivate_combat_mode(obj);
     if (obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_NPC) {
-        sub_45F710(obj);
+        critter_teleport_map_ensure(obj);
     }
     ai_timeevent_clear(obj);
-    sub_4601D0(obj);
-    sub_43CF70(obj);
+    ui_notify_object_destroyed(obj);
+    object_remove_from_sector(obj);
 }
 
 // 0x4D3E80
-void sub_4D3E80(void)
+void teleport_obj_nodes_destroy(void)
 {
     TeleportObjectNode* next;
 

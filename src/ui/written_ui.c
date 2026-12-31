@@ -12,6 +12,7 @@
 #include "game/proto.h"
 #include "game/snd.h"
 #include "game/tech.h"
+#include "game/uap.h"
 #include "ui/intgame.h"
 #include "ui/types.h"
 
@@ -449,7 +450,7 @@ void written_ui_start_obj(int64_t written_obj, int64_t pc_obj)
     } else {
         // Determine if the newspaper is "The Vendigroth Times" (affects
         // background).
-        written_ui_is_vendigroth_times = sub_49B290(written_obj) == BP_VENDIGROTH_NEWSPAPER;
+        written_ui_is_vendigroth_times = proto_get_description(written_obj) == BP_VENDIGROTH_NEWSPAPER;
 
         // Proceed to starting the written UI.
         mp_ui_written_start_type(pc_obj, subtype, start);
@@ -563,7 +564,8 @@ void written_ui_create(void)
     window_data.flags = TIG_WINDOW_MESSAGE_FILTER;
     window_data.rect = written_ui_frame;
     window_data.message_filter = written_ui_message_filter;
-    hrp_apply(&(window_data.rect), GRAVITY_CENTER_HORIZONTAL | GRAVITY_CENTER_VERTICAL);
+    // MenuPosition: written_ui_frame is one of the patch's HeightBonus rects.
+    hrp_apply(&(window_data.rect), GRAVITY_CENTER_HORIZONTAL | hrp_menu_gravity());
 
     if (tig_window_create(&window_data, &written_ui_window) != TIG_OK) {
         tig_debug_printf("written_ui_create: ERROR: window create failed!\n");
@@ -582,7 +584,12 @@ void written_ui_create(void)
     // Enable the PC lens.
     pc_lens.window_handle = written_ui_window;
     pc_lens.rect = &written_ui_lens_rect;
-    tig_art_interface_id_create(231, 0, 0, 0, &(pc_lens.art_id));
+
+    // UAP (0x56BD72): art 198 instead of 231, so the lens frame matches this
+    // screen's background. The same substitution CE already makes
+    // unconditionally in `charedit_open` (198 -> 222 there) and that UAP also
+    // makes in `schematic_ui_create` (231 -> 367).
+    tig_art_interface_id_create(uap_fixes_enabled() ? 198 : 231, 0, 0, 0, &(pc_lens.art_id));
     intgame_pc_lens_do(PC_LENS_MODE_PASSTHROUGH, &pc_lens);
 
     switch (written_ui_type) {
@@ -1077,7 +1084,11 @@ bool written_ui_draw_paragraph(char* str, int font_num, int centered, TigRect* r
                     break;
                 }
 
-                truncate_pos = pos;
+                // FIX (porting bug #201): the page ends just AFTER the space
+                // or newline (0x56C800 stores `pos + 1`), so the next page
+                // starts on the word, not on the separator. CE stored the
+                // separator's own position: a leading space or blank line.
+                truncate_pos = pos + 1;
             }
         }
 

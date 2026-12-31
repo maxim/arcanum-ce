@@ -35,12 +35,12 @@ typedef struct CompactUiComponent {
 } CompactUiComponent;
 
 static bool compact_ui_health_bar_init(CompactUiComponent* comp);
-static void sub_569050(void);
+static void compact_ui_health_bar_field_C_hook(void);
 static bool compact_ui_health_bar_message_filter(TigMessage* msg);
 static void compact_ui_health_bar_draw(int a1);
-static void sub_569550(tig_window_handle_t window_handle, TigRect* rect, int color);
+static void compact_ui_fill_rect(tig_window_handle_t window_handle, TigRect* rect, int color);
 static bool compact_ui_hotkey_bar_init(CompactUiComponent* comp);
-static void sub_569580(void);
+static void compact_ui_hotkey_bar_field_C_hook(void);
 static bool compact_ui_hotkey_bar_message_filter(TigMessage* msg);
 static void compact_ui_hotkey_bar_draw(int a1);
 
@@ -56,7 +56,7 @@ static CompactUiComponent compact_ui_components[MAX_COMPONENTS] = {
         "Health/Fatigue Bar",
         TIG_WINDOW_HANDLE_INVALID,
         compact_ui_health_bar_init,
-        sub_569050,
+        compact_ui_health_bar_field_C_hook,
         compact_ui_health_bar_message_filter,
         compact_ui_health_bar_draw,
         { 751, 498, 49, 102 },
@@ -70,7 +70,7 @@ static CompactUiComponent compact_ui_components[MAX_COMPONENTS] = {
         "Hotkey Bar",
         TIG_WINDOW_HANDLE_INVALID,
         compact_ui_hotkey_bar_init,
-        sub_569580,
+        compact_ui_hotkey_bar_field_C_hook,
         compact_ui_hotkey_bar_message_filter,
         compact_ui_hotkey_bar_draw,
         { 25, 25, 25, 25 },
@@ -132,7 +132,7 @@ bool compact_ui_create(void)
     TigWindowData window_data;
 
     if (!compact_ui_initialized) {
-        // FIXME: Should be false?
+        // NOTE: Verified against 0x568A40 - original returns true when compact_ui_initialized is false; transcription faithful.
         return true;
     }
 
@@ -148,6 +148,10 @@ bool compact_ui_create(void)
         window_data.rect = comp->rect;
         window_data.background_color = tig_color_make(0, 0, 0);
         window_data.color_key = tig_color_make(comp->r, comp->g, comp->b);
+        // FIX (porting bug #211): the component keeps its colour key
+        // (0x568B0A stores it at +0x34), which the health bar fills its window
+        // with so the background is transparent; CE left it 0, black.
+        comp->field_34 = window_data.color_key;
         window_data.message_filter = comp->message_filter;
         hrp_apply(&(window_data.rect), comp->gravity);
 
@@ -305,14 +309,16 @@ bool compact_ui_health_bar_init(CompactUiComponent* comp)
 }
 
 // 0x569050
-void sub_569050(void)
+// NOTE: The second component callback slot (`field_C`), never invoked in
+// either binary - bare `ret` in the original too.
+void compact_ui_health_bar_field_C_hook(void)
 {
 }
 
 // 0x569060
 bool compact_ui_health_bar_message_filter(TigMessage* msg)
 {
-    return sub_54B5D0(msg);
+    return intgame_process_message(msg);
 }
 
 // 0x569070
@@ -357,14 +363,18 @@ void compact_ui_health_bar_draw(int a1)
     rect1.x = 1;
     rect1.width = 23;
     rect1.y = 100 * (100 * object_hp_damage_get(pc_obj) / object_hp_max(pc_obj)) / 100 + 1;
+    // FIX (porting bug #212): the bar reaches row 100 below full damage
+    // (0x5691EB `100 - y`, then 0x5691FB `inc` when the damage is under
+    // 100%); CE stopped a row short.
+    rect1.height = 101 - rect1.y;
     if (rect1.y > 100) {
         rect1.y = 100;
+        rect1.height = 0;
     }
-    rect1.height = 100 - rect1.y;
 
     poison = stat_level_get(pc_obj, STAT_POISON_LEVEL);
     if (poison > 0) {
-        sub_569550(compact_ui_components[0].window_handle,
+        compact_ui_fill_rect(compact_ui_components[0].window_handle,
             &rect1,
             tig_color_make(0, 255, 0));
 
@@ -381,7 +391,7 @@ void compact_ui_health_bar_draw(int a1)
         tig_font_pop();
         rect1.y -= 40;
     } else {
-        sub_569550(compact_ui_components[0].window_handle,
+        compact_ui_fill_rect(compact_ui_components[0].window_handle,
             &rect1,
             tig_color_make(255, 0, 0));
     }
@@ -400,11 +410,15 @@ void compact_ui_health_bar_draw(int a1)
     rect1.x = 25;
     rect1.width = 23;
     rect1.y = 100 * (100 * critter_fatigue_damage_get(pc_obj) / critter_fatigue_max(pc_obj)) / 100 + 1;
+    // FIX (porting bug #212): as for the health bar (0x56943D, 0x56944D),
+    // and the fatigue bar's clamp is 101 (0x569434 `mov eax,0x65`), so a
+    // fully fatigued bar is empty and its number sits a row lower.
+    rect1.height = 101 - rect1.y;
     if (rect1.y > 100) {
-        rect1.y = 100;
+        rect1.y = 101;
+        rect1.height = -1;
     }
-    rect1.height = 100 - rect1.y;
-    sub_569550(compact_ui_components[0].window_handle,
+    compact_ui_fill_rect(compact_ui_components[0].window_handle,
         &rect1,
         tig_color_make(0, 0, 255));
 
@@ -423,7 +437,7 @@ void compact_ui_health_bar_draw(int a1)
 }
 
 // 0x569550
-void sub_569550(tig_window_handle_t window_handle, TigRect* rect, int color)
+void compact_ui_fill_rect(tig_window_handle_t window_handle, TigRect* rect, int color)
 {
     tig_window_fill(window_handle, rect, color);
 }
@@ -437,7 +451,9 @@ bool compact_ui_hotkey_bar_init(CompactUiComponent* comp)
 }
 
 // 0x569580
-void sub_569580(void)
+// NOTE: The second component callback slot (`field_C`), never invoked in
+// either binary - bare `ret` in the original too.
+void compact_ui_hotkey_bar_field_C_hook(void)
 {
 }
 

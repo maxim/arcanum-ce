@@ -2,9 +2,13 @@
 
 #include "game/anim.h"
 #include "game/background.h"
+#include "game/combat.h"
+#include "game/combat_observer.h"
+#include "game/creature_rules.h"
 #include "game/critter.h"
 #include "game/description.h"
 #include "game/descriptions.h"
+#include "game/feature.h"
 #include "game/invensource.h"
 #include "game/magictech.h"
 #include "game/mes.h"
@@ -19,7 +23,9 @@
 #include "game/proto.h"
 #include "game/random.h"
 #include "game/reaction.h"
+#include "game/reload.h"
 #include "game/resistance.h"
+#include "game/rt_budget.h"
 #include "game/script.h"
 #include "game/skill.h"
 #include "game/spell.h"
@@ -27,41 +33,43 @@
 #include "game/tf.h"
 #include "game/timeevent.h"
 #include "game/trap.h"
+#include "game/uap.h"
 #include "game/ui.h"
+#include "game/weapon_rules.h"
 
 #define FIRST_AMMUNITION_TYPE_ID 0
 #define FIRST_ARMOR_COVERAGE_TYPE_ID (FIRST_AMMUNITION_TYPE_ID + TIG_ART_AMMO_TYPE_COUNT)
 
-static bool sub_461CA0(int64_t item_obj, int64_t critter_obj, int inventory_location);
+static bool item_transfer_to_critter(int64_t item_obj, int64_t critter_obj, int inventory_location);
 static bool item_check_sell(int64_t item_obj, int64_t seller_pc_obj, int64_t buyer_npc_obj);
 static bool item_check_buy(int64_t item_obj, int64_t seller_npc_obj, int64_t buyer_pc_obj);
-static bool sub_463240(int64_t critter_obj, int lock_id);
-static bool sub_463340(int lock_id, int key_id);
-static bool sub_464150(TimeEvent* timeevent);
+static bool item_critter_has_key(int64_t critter_obj, int lock_id);
+static bool item_key_id_matches(int lock_id, int key_id);
+static bool item_inventory_respawn_timeevent_match(TimeEvent* timeevent);
 static int64_t item_gold_obj(int64_t obj);
 static int64_t item_find_key_ring(int64_t critter_obj);
 static bool item_check_invensource_buy_list(int64_t item_obj, int64_t buyer_npc_obj);
-static int sub_465010(int64_t obj);
-static tig_art_id_t sub_4650D0(int64_t critter_obj);
+static int item_check_remove_worn(int64_t obj);
+static tig_art_id_t item_wield_attack_art_id(int64_t critter_obj);
 static int64_t item_ammo_obj(int64_t obj, int ammo_type);
-static bool sub_465AE0(int64_t a1, int64_t a2, tig_art_id_t* art_id_ptr);
-static bool sub_466A00(int64_t a1, int64_t key_obj);
-static void sub_466A50(int64_t key_obj, int64_t key_ring_obj);
-static void sub_466AA0(int64_t critter_obj, int64_t a2);
-static void sub_466BD0(int64_t key_ring_obj);
-static bool sub_466EF0(int64_t obj, int64_t loc);
+static bool item_armor_critter_aid(int64_t a1, int64_t a2, tig_art_id_t* art_id_ptr);
+static bool item_key_ring_add(int64_t parent_obj, int64_t key_obj);
+static void item_key_ring_absorb_key(int64_t key_obj, int64_t key_ring_obj);
+static void item_key_ring_merge(int64_t critter_obj, int64_t incoming_key_ring_obj);
+static void item_key_ring_refresh_art(int64_t key_ring_obj);
+static bool item_insert_into_junk_pile(int64_t obj, int64_t loc);
 static char* item_error_str(int reason);
 static int find_free_inv_loc_horizontal(int64_t item_obj, int64_t parent_obj, int* slots);
 static int find_free_inv_loc_vertical(int64_t item_obj, int64_t parent_obj, int* slots);
 static void item_equipped(int64_t item_obj, int64_t parent_obj, int inventory_location);
 static void item_unequipped(int64_t item_obj, int64_t parent_obj, int inventory_location);
-static bool sub_467E70(void);
+static bool item_force_remove_failed_get(void);
 static void item_recalc_light(int64_t item_obj, int64_t parent_obj);
 static bool item_cancel_decay(int64_t obj);
 static bool item_decay_timeevent_check(TimeEvent* timeevent);
 
 // 0x5B32A0
-static int dword_5B32A0[TIG_ART_AMMO_TYPE_COUNT] = {
+static int item_ammo_type_to_field_tbl[TIG_ART_AMMO_TYPE_COUNT] = {
     /*  TIG_ART_AMMO_TYPE_ARROW */ OBJ_F_CRITTER_ARROWS,
     /* TIG_ART_AMMO_TYPE_BULLET */ OBJ_F_CRITTER_BULLETS,
     /* TIG_ART_AMMO_TYPE_CHARGE */ OBJ_F_CRITTER_POWER_CELLS,
@@ -69,7 +77,7 @@ static int dword_5B32A0[TIG_ART_AMMO_TYPE_COUNT] = {
 };
 
 // 0x5B32B0
-static int dword_5B32B0[TIG_ART_AMMO_TYPE_COUNT] = {
+static int item_ammo_type_to_proto_tbl[TIG_ART_AMMO_TYPE_COUNT] = {
     /*  TIG_ART_AMMO_TYPE_ARROW */ BP_ARROW,
     /* TIG_ART_AMMO_TYPE_BULLET */ BP_BULLET,
     /* TIG_ART_AMMO_TYPE_CHARGE */ BP_BATTERY,
@@ -92,10 +100,10 @@ static unsigned int item_race_to_armor_size_tbl[RACE_COUNT] = {
 };
 
 // 0x5B32EC
-static int dword_5B32EC = 15;
+static int item_attack_effectiveness_weight = 15;
 
 // 0x5B32F0
-static int dword_5B32F0[] = {
+static int item_attack_damage_weight_tbl[] = {
     12,
     12,
     18,
@@ -104,10 +112,10 @@ static int dword_5B32F0[] = {
 };
 
 // 0x5B3304
-static int dword_5B3304 = 24;
+static int item_defence_ac_weight = 24;
 
 // 0x5B3308
-static int dword_5B3308[RESISTANCE_TYPE_COUNT] = {
+static int item_defence_resistance_weight_tbl[RESISTANCE_TYPE_COUNT] = {
     /*     RESISTANCE_TYPE_NORMAL */ 25,
     /*       RESISTANCE_TYPE_FIRE */ 15,
     /* RESISTANCE_TYPE_ELECTRICAL */ 10,
@@ -140,10 +148,10 @@ static int item_decay_process_cnt;
 static TigRect item_iso_content_rect;
 
 // 0x5E8818
-static int64_t qword_5E8818;
+static int64_t item_respawn_test_obj;
 
 // 0x5E8820
-static bool dword_5E8820;
+static bool item_force_remove_failed;
 
 // 0x460E70
 bool item_init(GameInitInfo* init_info)
@@ -183,7 +191,7 @@ bool item_init(GameInitInfo* init_info)
     }
 
     in_rewield = 0;
-    dword_5E8820 = 0;
+    item_force_remove_failed = 0;
     item_decay_process_cnt = 1;
 
     return true;
@@ -215,7 +223,7 @@ void item_generate_inventory(int64_t critter_obj)
     int64_t proto_obj;
 
     loc = obj_field_int64_get(critter_obj, OBJ_F_LOCATION);
-    sub_463B30(critter_obj, false);
+    item_inventory_destroy_all(critter_obj, false);
     background_generate_inventory(critter_obj);
 
     cnt = obj_field_int32_get(critter_obj, OBJ_F_CRITTER_INVENTORY_NUM);
@@ -233,15 +241,15 @@ void item_generate_inventory(int64_t critter_obj)
             switch (item_armor_size(race)) {
             case OARF_SIZE_SMALL:
                 // "Small Ladies City Dweller Clothes"
-                proto_obj = sub_4685A0(BP_SMALL_LADIES_CITY_DWELLER_CLOTHES);
+                proto_obj = proto_get_by_description(BP_SMALL_LADIES_CITY_DWELLER_CLOTHES);
                 break;
             case OARF_SIZE_MEDIUM:
                 // "Plain Dress"
-                proto_obj = sub_4685A0(BP_PLAIN_DRESS);
+                proto_obj = proto_get_by_description(BP_PLAIN_DRESS);
                 break;
             case OARF_SIZE_LARGE:
                 // "Small Ladies City Dweller Clothes""
-                proto_obj = sub_4685A0(BP_LARGE_LADIES_CITY_DWELLER_CLOTHES);
+                proto_obj = proto_get_by_description(BP_LARGE_LADIES_CITY_DWELLER_CLOTHES);
                 break;
             default:
                 // Should be unreachable.
@@ -251,15 +259,15 @@ void item_generate_inventory(int64_t critter_obj)
             switch (item_armor_size(race)) {
             case OARF_SIZE_SMALL:
                 // "Small Nice Suit"
-                proto_obj = sub_4685A0(BP_SMALL_NICE_SUIT);
+                proto_obj = proto_get_by_description(BP_SMALL_NICE_SUIT);
                 break;
             case OARF_SIZE_MEDIUM:
                 // "Nice Suit"
-                proto_obj = sub_4685A0(BP_NICE_SUIT);
+                proto_obj = proto_get_by_description(BP_NICE_SUIT);
                 break;
             case OARF_SIZE_LARGE:
                 // "Large Nice Suit"
-                proto_obj = sub_4685A0(BP_LARGE_NICE_SUIT);
+                proto_obj = proto_get_by_description(BP_LARGE_NICE_SUIT);
                 break;
             default:
                 // Should be unreachable.
@@ -270,21 +278,29 @@ void item_generate_inventory(int64_t critter_obj)
         if (object_create(proto_obj, loc, &item_obj)) {
             item_transfer(item_obj, critter_obj);
 
-            if (sub_464D20(item_obj, ITEM_INV_LOC_ARMOR, critter_obj)) {
+            if (item_check_wield(item_obj, ITEM_INV_LOC_ARMOR, critter_obj)) {
                 object_destroy(item_obj);
 
                 switch (item_armor_size(race)) {
                 case OARF_SIZE_SMALL:
                     // "Small Jacket"
-                    proto_obj = sub_4685A0(BP_SMALL_JACKET);
+                    proto_obj = proto_get_by_description(BP_SMALL_JACKET);
                     break;
                 case OARF_SIZE_MEDIUM:
+                    // UAP (0x4611AC, Race Mod): "Orcs are given Barbarian
+                    // Clothes during character creation, since they can't
+                    // wear suits." Any medium-size character that cannot wear
+                    // its starting clothes gets them.
+                    if (uap_race_mod_enabled()) {
+                        proto_obj = proto_get_by_description(BP_RED_BARBARIAN_CLOTHES);
+                        break;
+                    }
                     // "Jacket"
-                    proto_obj = sub_4685A0(BP_JACKET);
+                    proto_obj = proto_get_by_description(BP_JACKET);
                     break;
                 case OARF_SIZE_LARGE:
                     // "Rags"
-                    proto_obj = sub_4685A0(BP_LARGE_JACKET);
+                    proto_obj = proto_get_by_description(BP_LARGE_JACKET);
                     break;
                 default:
                     // Should be unreachable.
@@ -300,7 +316,7 @@ void item_generate_inventory(int64_t critter_obj)
 
     if (tech_skill_points_get(critter_obj, TECH_SKILL_PICK_LOCKS) > 0) {
         // "Crude Lockpicks"
-        proto_obj = sub_4685A0(BP_CRUDE_LOCKPICKS);
+        proto_obj = proto_get_by_description(BP_CRUDE_LOCKPICKS);
         if (object_create(proto_obj, loc, &item_obj)) {
             item_transfer(item_obj, critter_obj);
         }
@@ -308,7 +324,7 @@ void item_generate_inventory(int64_t critter_obj)
 
     if (basic_skill_points_get(critter_obj, BASIC_SKILL_HEAL) > 0) {
         // "Bandages"
-        proto_obj = sub_4685A0(BP_BANDAGES);
+        proto_obj = proto_get_by_description(BP_BANDAGES);
         if (object_create(proto_obj, loc, &item_obj)) {
             item_transfer(item_obj, critter_obj);
         }
@@ -356,7 +372,7 @@ bool item_is_item(int64_t obj)
 // 0x461340
 int item_inventory_location_get(int64_t obj)
 {
-    // FIXME: Result is not used.
+    // NOTE: Verified against 0x46134A/0x46134E - original also discards item_parent(obj, NULL).
     item_parent(obj, NULL);
     return obj_field_int32_get(obj, OBJ_F_ITEM_INV_LOCATION);
 }
@@ -372,15 +388,21 @@ int item_weight(int64_t item_obj, int64_t owner_obj)
         return 0;
     }
 
-    weight = obj_field_int32_get(item_obj, OBJ_F_ITEM_WEIGHT);
+    // CE (turn-based rebalance): a weapon's `rules/weapons.mes` Weight replaces
+    // its base weight; magic still adjusts it.
+    weight = weapon_rules_weight(item_obj, obj_field_int32_get(item_obj, OBJ_F_ITEM_WEIGHT));
 
     if (owner_obj != OBJ_HANDLE_NULL) {
         weight_adj = obj_field_int32_get(item_obj, OBJ_F_ITEM_MAGIC_WEIGHT_ADJ);
         weight += item_adjust_magic(item_obj, owner_obj, weight_adj);
     }
 
-    if (sub_462410(item_obj, &quantity_fld) != -1) {
-        weight *= obj_field_int32_get(item_obj, quantity_fld) / 4;
+    if (item_stack_fields_get(item_obj, &quantity_fld) != -1) {
+        // FIX (porting bug #107): the stack's weight is quarter of the
+        // product, `(weight * qty) / 4` (0x4613ED `imul`, then the signed
+        // shift by 2); CE divided the quantity first. Equal for stock ammo,
+        // which weighs 1.
+        weight = weight * obj_field_int32_get(item_obj, quantity_fld) / 4;
     }
 
     return weight;
@@ -427,6 +449,18 @@ int item_effective_power(int64_t item_obj, int64_t parent_obj)
     }
 
     effective_power = (complexity + stat_level_get(parent_obj, STAT_MAGICK_TECH_APTITUDE)) / 2;
+
+    // CE (`aptitude balance`, zsogg 2026-11-12; card AP1): a technologist
+    // keeps the half of a magick item a neutral user has at aptitude 0,
+    // falling evenly to none at -100, whatever the item; stock takes it away
+    // as fast as the aptitude grows past the item's complexity.
+    if (complexity > 0 && feature_enabled(FEATURE_APTITUDE_BALANCE)) {
+        int aptitude = stat_level_get(parent_obj, STAT_MAGICK_TECH_APTITUDE);
+        if (aptitude < 0) {
+            return complexity * (aptitude > -100 ? 100 + aptitude : 0) / 200;
+        }
+    }
+
     if (complexity < 0) {
         // Item is technological, check if the owner is too much magician to use
         // this item.
@@ -501,7 +535,7 @@ int item_adjust_magic(int64_t item_obj, int64_t owner_obj, int value)
 }
 
 // 0x461620
-int sub_461620(int64_t item_obj, int64_t owner_obj, int64_t a3)
+int item_adjust_magic_target(int64_t item_obj, int64_t owner_obj, int64_t a3)
 {
     int complexity;
     int aptitude1;
@@ -570,7 +604,24 @@ int item_aptitude_crit_failure_chance(int64_t item_obj, int64_t owner_obj)
     // Calculate the penalty based the owner's profiency in magick: the better
     // the magician, the higher the chance of a critical failure (up to the
     // techinical complexity of the item itself).
-    return -complexity * aptitude / 100;
+    // CE (`aptitude balance`, zsogg 2026-11-12; card AP1): over 250, not 100.
+    return -complexity * aptitude / (feature_enabled(FEATURE_APTITUDE_BALANCE) ? 250 : 100);
+}
+
+// CE (`aptitude balance`, zsogg 2026-11-12; card AP1): the share of damage a
+// weapon loses, or a friendly spell's effect, against a creature of the
+// opposite lean whose `strength` (0-100) is what
+// `item_adjust_magic_target` gives: 0.3% a point to 50, then 0.4%, so 15% at
+// 50 and 35% at 100.
+int item_aptitude_cut(int strength)
+{
+    if (strength <= 0) {
+        return 0;
+    }
+    if (strength > 100) {
+        strength = 100;
+    }
+    return strength <= 50 ? 3 * strength / 10 : 15 + 4 * (strength - 50) / 10;
 }
 
 // 0x461780
@@ -620,8 +671,8 @@ bool item_transfer_ex(int64_t item_obj, int64_t critter_obj, int inventory_locat
         Packet28 pkt;
 
         pkt.type = 28;
-        sub_4F0640(item_obj, &(pkt.item_oid));
-        sub_4F0640(critter_obj, &(pkt.critter_oid));
+        mp_obj_to_oid(item_obj, &(pkt.item_oid));
+        mp_obj_to_oid(critter_obj, &(pkt.critter_oid));
         pkt.inventory_location = inventory_location;
         tig_net_send_app_all(&pkt, sizeof(pkt));
 
@@ -629,7 +680,7 @@ bool item_transfer_ex(int64_t item_obj, int64_t critter_obj, int inventory_locat
     }
 
     if (item_parent(item_obj, NULL)) {
-        return sub_461CA0(item_obj, critter_obj, inventory_location);
+        return item_transfer_to_critter(item_obj, critter_obj, inventory_location);
     }
 
     if (!object_script_execute(critter_obj, item_obj, OBJ_HANDLE_NULL, SAP_GET, 0)) {
@@ -715,7 +766,7 @@ bool item_drop_ex(int64_t item_obj, int distance)
         Packet26 pkt;
 
         pkt.type = 26;
-        sub_4F0640(item_obj, &(pkt.oid));
+        mp_obj_to_oid(item_obj, &(pkt.oid));
         pkt.field_20 = distance;
         tig_net_send_app_all(&pkt, sizeof(pkt));
         return true;
@@ -749,7 +800,7 @@ bool item_drop_ex(int64_t item_obj, int distance)
     }
 
     item_remove(item_obj);
-    sub_466E50(item_obj, loc);
+    item_drop_at_loc(item_obj, loc);
 
     if (obj_type == OBJ_TYPE_NPC) {
         switch (obj_field_int32_get(item_obj, OBJ_F_TYPE)) {
@@ -770,7 +821,7 @@ bool item_drop_ex(int64_t item_obj, int distance)
 }
 
 // 0x461CA0
-bool sub_461CA0(int64_t item_obj, int64_t critter_obj, int inventory_location)
+bool item_transfer_to_critter(int64_t item_obj, int64_t critter_obj, int inventory_location)
 {
     int64_t parent_obj;
     int64_t existing_item_obj;
@@ -784,6 +835,24 @@ bool sub_461CA0(int64_t item_obj, int64_t critter_obj, int inventory_location)
     }
 
     if (!object_script_execute(parent_obj, critter_obj, item_obj, SAP_TRANSFER, 0)) {
+        return false;
+    }
+
+    // FIX (porting bug #108): an item that may not leave its holder does not.
+    // The original asks `item_check_remove` here (0x461D31) and refuses with
+    // the reason shown to whichever side is the PC (0x461D4B-0x461D88); CE
+    // dropped the check, so steals, scripts, AI and barter moved no-drop
+    // items.
+    rc = item_check_remove(item_obj);
+    if (rc != ITEM_CANNOT_OK) {
+        if (obj_field_int32_get(parent_obj, OBJ_F_TYPE) == OBJ_TYPE_PC) {
+            item_error_msg(parent_obj, rc);
+        }
+
+        if (obj_field_int32_get(critter_obj, OBJ_F_TYPE) == OBJ_TYPE_PC) {
+            item_error_msg(critter_obj, rc);
+        }
+
         return false;
     }
 
@@ -848,7 +917,8 @@ int item_worth(int64_t item_id)
         return 300;
     }
 
-    worth = obj_field_int32_get(item_id, OBJ_F_ITEM_WORTH);
+    // CE (turn-based rebalance): a weapon's `rules/weapons.mes` Worth.
+    worth = weapon_rules_worth(item_id, obj_field_int32_get(item_id, OBJ_F_ITEM_WORTH));
     if (worth < 2) {
         worth = 2;
     }
@@ -857,9 +927,9 @@ int item_worth(int64_t item_id)
 }
 
 // 0x461F60
-bool sub_461F60(int64_t item_id)
+bool item_is_worthless(int64_t item_id)
 {
-    return obj_field_int32_get(item_id, OBJ_F_ITEM_WORTH) == 0;
+    return weapon_rules_worth(item_id, obj_field_int32_get(item_id, OBJ_F_ITEM_WORTH)) == 0;
 }
 
 // 0x461F80
@@ -918,7 +988,7 @@ int item_cost(int64_t item_obj, int64_t seller_obj, int64_t buyer_obj, bool a4)
 
         mult = obj_field_int32_get(seller_obj, OBJ_F_NPC_RETAIL_PRICE_MULTIPLIER);
         haggle = basic_skill_effectiveness(buyer_obj, BASIC_SKILL_HAGGLE, item_obj);
-        cost = sub_4C1150(seller_obj, buyer_obj, worth + worth * mult * (100 - haggle) / 10000);
+        cost = reaction_price_scale(seller_obj, buyer_obj, worth + worth * mult * (100 - haggle) / 10000);
 
         if (cost <= worth) {
             cost = worth + 1;
@@ -935,7 +1005,7 @@ int item_cost(int64_t item_obj, int64_t seller_obj, int64_t buyer_obj, bool a4)
 // 0x462170
 bool item_check_sell(int64_t item_obj, int64_t seller_pc_obj, int64_t buyer_npc_obj)
 {
-    if (sub_461F60(item_obj)) {
+    if (item_is_worthless(item_obj)) {
         return false;
     }
 
@@ -1013,8 +1083,11 @@ void item_damage_min_max(int64_t item_obj, int damage_type, int* min_damage, int
 
     if (obj_field_int32_get(item_obj, OBJ_F_TYPE) == OBJ_TYPE_WEAPON
         && (obj_field_int32_get(item_obj, OBJ_F_WEAPON_FLAGS) & OWF_THROWABLE) != 0) {
-        *min_damage = obj_arrayfield_int32_get(item_obj, OBJ_F_WEAPON_DAMAGE_LOWER_IDX, damage_type);
-        *max_damage = obj_arrayfield_int32_get(item_obj, OBJ_F_WEAPON_DAMAGE_UPPER_IDX, damage_type);
+        // CE (turn-based rebalance): `rules/weapons.mes` damage.
+        *min_damage = weapon_rules_damage(item_obj, damage_type, false,
+            obj_arrayfield_int32_get(item_obj, OBJ_F_WEAPON_DAMAGE_LOWER_IDX, damage_type));
+        *max_damage = weapon_rules_damage(item_obj, damage_type, true,
+            obj_arrayfield_int32_get(item_obj, OBJ_F_WEAPON_DAMAGE_UPPER_IDX, damage_type));
         return;
     }
 
@@ -1034,9 +1107,8 @@ void item_damage_min_max(int64_t item_obj, int damage_type, int* min_damage, int
 }
 
 // 0x462410
-int sub_462410(int64_t item_id, int* quantity_field_ptr)
+int item_stack_fields_get(int64_t item_id, int* quantity_field_ptr)
 {
-    // TODO: Rename.
     int rc = -1;
     int quantity_field;
     int ammo_type;
@@ -1048,7 +1120,7 @@ int sub_462410(int64_t item_id, int* quantity_field_ptr)
         break;
     case OBJ_TYPE_AMMO:
         ammo_type = obj_field_int32_get(item_id, OBJ_F_AMMO_TYPE);
-        rc = dword_5B32A0[ammo_type];
+        rc = item_ammo_type_to_field_tbl[ammo_type];
         quantity_field = OBJ_F_AMMO_QUANTITY;
         break;
     default:
@@ -1101,7 +1173,7 @@ int64_t item_find_by_name(int64_t obj, int name)
 }
 
 // 0x462540
-int64_t sub_462540(int64_t parent_obj, int64_t item_prototype_obj, unsigned int flags)
+int64_t item_find_by_proto(int64_t parent_obj, int64_t item_prototype_obj, unsigned int flags)
 {
     int inventory_num_fld;
     int inventory_list_fld;
@@ -1297,7 +1369,7 @@ int64_t item_find_first_matching_prototype(int64_t parent_obj, int64_t existing_
     int64_t prototype_obj;
     int64_t item_obj;
 
-    if (sub_49B290(existing_item_obj) == BP_GENERIC_ITEM_1A) {
+    if (proto_get_description(existing_item_obj) == BP_GENERIC_ITEM_1A) {
         return OBJ_HANDLE_NULL;
     }
 
@@ -1324,7 +1396,7 @@ int64_t item_find_first_matching_prototype(int64_t parent_obj, int64_t existing_
 }
 
 // 0x462A30
-int64_t sub_462A30(int64_t obj, int64_t a2)
+int64_t item_find_hotkeyed_of_prototype(int64_t obj, int64_t a2)
 {
     int inventory_num_fld;
     int inventory_list_fld;
@@ -1334,7 +1406,7 @@ int64_t sub_462A30(int64_t obj, int64_t a2)
     int64_t item_obj;
     int inventory_location;
 
-    if (sub_49B290(a2) == BP_GENERIC_ITEM_1A) {
+    if (proto_get_description(a2) == BP_GENERIC_ITEM_1A) {
         return OBJ_HANDLE_NULL;
     }
 
@@ -1374,7 +1446,7 @@ int item_count_items_matching_prototype(int64_t obj, int64_t a2)
     int64_t item_obj;
     int ret = 1;
 
-    if (sub_49B290(a2) == BP_GENERIC_ITEM_1A) {
+    if (proto_get_description(a2) == BP_GENERIC_ITEM_1A) {
         return ret;
     }
 
@@ -1401,7 +1473,7 @@ int item_count_items_matching_prototype(int64_t obj, int64_t a2)
 }
 
 // 0x462C30
-int sub_462C30(int64_t a1, int64_t a2)
+int item_check_usable(int64_t a1, int64_t a2)
 {
     if (a2 == OBJ_HANDLE_NULL
         || (obj_field_int32_get(a2, OBJ_F_ITEM_FLAGS) & OIF_CAN_USE_BOX) == 0) {
@@ -1411,11 +1483,179 @@ int sub_462C30(int64_t a1, int64_t a2)
     return ITEM_CANNOT_OK;
 }
 
+// CE (`real time restoratives`): the restoratives under way or waiting, one a
+// critter.
+#define ITEM_RESTORATIVE_MAX 16
+
+static struct {
+    int64_t source_obj;
+    int64_t item_obj;
+    int64_t target_obj;
+    bool started;
+} item_restoratives[ITEM_RESTORATIVE_MAX];
+
+// Set while a restorative whose time has passed is used for real.
+static bool item_restorative_completing;
+
+static int item_restorative_find(int64_t obj)
+{
+    int index;
+
+    if (obj == OBJ_HANDLE_NULL) {
+        return -1;
+    }
+
+    for (index = 0; index < ITEM_RESTORATIVE_MAX; index++) {
+        if (item_restoratives[index].source_obj == obj) {
+            return index;
+        }
+    }
+
+    return -1;
+}
+
+static void item_restorative_say(int64_t obj, const char* text)
+{
+    if (player_is_local_pc_obj(obj)) {
+        tf_add(obj, TF_TYPE_WHITE, text);
+    }
+}
+
+static void item_restorative_start(int index)
+{
+    int64_t source_obj = item_restoratives[index].source_obj;
+    int64_t item_obj = item_restoratives[index].item_obj;
+
+    if (rt_budget_begin_standing_action(source_obj, RT_BUDGET_ITEM,
+            combat_use_item_cost(source_obj, item_obj))) {
+        item_restoratives[index].started = true;
+        tig_debug_printf("item: a restorative under way, %d AP, standing\n",
+            combat_use_item_cost(source_obj, item_obj));
+    }
+}
+
+static void item_restorative_begin(int64_t source_obj, int64_t item_obj, int64_t target_obj)
+{
+    int index;
+
+    if (item_restorative_find(source_obj) != -1) {
+        item_restorative_say(source_obj, "Already using a restorative");
+        return;
+    }
+
+    if (rt_budget_is_moving_now(source_obj)) {
+        item_restorative_say(source_obj, "Stand still to use it");
+        return;
+    }
+
+    for (index = 0; index < ITEM_RESTORATIVE_MAX; index++) {
+        // A slot is free, or left by a critter gone or dead.
+        if (item_restoratives[index].source_obj == OBJ_HANDLE_NULL
+            || !obj_handle_is_valid(item_restoratives[index].source_obj)
+            || critter_is_dead(item_restoratives[index].source_obj)) {
+            break;
+        }
+    }
+    if (index == ITEM_RESTORATIVE_MAX) {
+        return;
+    }
+
+    item_restoratives[index].source_obj = source_obj;
+    item_restoratives[index].item_obj = item_obj;
+    item_restoratives[index].target_obj = target_obj;
+    item_restoratives[index].started = false;
+
+    // Refused while still recovering: it waits, and starts when ready.
+    item_restorative_start(index);
+    if (!item_restoratives[index].started) {
+        tig_debug_printf("item: a restorative waits for its user to be ready\n");
+    }
+}
+
+bool item_restorative_pending(int64_t obj)
+{
+    return item_restorative_find(obj) != -1;
+}
+
+void item_restorative_ready(int64_t obj)
+{
+    int index;
+
+    index = item_restorative_find(obj);
+    if (index == -1 || item_restoratives[index].started) {
+        return;
+    }
+
+    if (!obj_handle_is_valid(obj) || critter_is_dead(obj)) {
+        item_restoratives[index].source_obj = OBJ_HANDLE_NULL;
+        return;
+    }
+
+    // Waiting for readiness, the critter walked off: it is cancelled as a
+    // step cancels one under way.
+    if (rt_budget_is_moving_now(obj)) {
+        item_restoratives[index].source_obj = OBJ_HANDLE_NULL;
+        item_restorative_say(obj, "Restorative interrupted");
+        tig_debug_printf("item: a waiting restorative cancelled; its user moved\n");
+        return;
+    }
+
+    item_restorative_start(index);
+}
+
+void item_restorative_done(int64_t obj, bool completed)
+{
+    int index;
+    int64_t item_obj;
+    int64_t target_obj;
+    int64_t parent_obj;
+
+    index = item_restorative_find(obj);
+    if (index == -1) {
+        return;
+    }
+
+    item_obj = item_restoratives[index].item_obj;
+    target_obj = item_restoratives[index].target_obj;
+    item_restoratives[index].source_obj = OBJ_HANDLE_NULL;
+
+    if (!completed) {
+        item_restorative_say(obj, "Restorative interrupted");
+        tig_debug_printf("item: a restorative interrupted; the item is kept\n");
+        return;
+    }
+
+    // Checked again: it may have been dropped or given away, or its target
+    // may have died, while the critter stood.
+    if (!obj_handle_is_valid(item_obj)
+        || !item_parent(item_obj, &parent_obj)
+        || parent_obj != obj) {
+        return;
+    }
+    if (target_obj != OBJ_HANDLE_NULL
+        && (!obj_handle_is_valid(target_obj)
+            || (obj_type_is_critter(obj_field_int32_get(target_obj, OBJ_F_TYPE))
+                && critter_is_dead(target_obj)))) {
+        return;
+    }
+
+    tig_debug_printf("item: a restorative's time has passed; it takes effect\n");
+    item_restorative_completing = true;
+    item_use_on_obj(obj, item_obj, target_obj);
+    item_restorative_completing = false;
+}
+
+void item_restorative_forget_all(void)
+{
+    memset(item_restoratives, 0, sizeof(item_restoratives));
+}
+
 // 0x462CC0
 void item_use_on_obj(int64_t source_obj, int64_t item_obj, int64_t target_obj)
 {
     int64_t parent_obj;
     int item_type;
+    int use_cost;
     TargetDescriptor td;
 
     if (item_obj == OBJ_HANDLE_NULL) {
@@ -1442,32 +1682,77 @@ void item_use_on_obj(int64_t source_obj, int64_t item_obj, int64_t target_obj)
         return;
     }
 
+    // CE (review 2026-11-08, healing-6): the cost is read once, so a use is
+    // checked and charged at one Speed - under `restorative cost` it is capped
+    // at the user's turn, and the item's own script runs between the two.
+    use_cost = combat_use_item_cost(source_obj, item_obj);
+
+    // CE (`restorative cost`, combat AI milestone AI-4): a restorative's
+    // effect runs before its cost is charged, and a charge that fails is
+    // simply not made, so at 6 AP one could otherwise be drunk for free.
+    // Refused here instead, for the player and NPCs alike.
+    if (feature_enabled(FEATURE_RESTORATIVE_COST)
+        && item_type == OBJ_TYPE_FOOD
+        && !combat_can_pay_action_points(source_obj, use_cost)) {
+        if (player_is_local_pc_obj(source_obj)) {
+            tf_add(source_obj, TF_TYPE_WHITE, "Not enough action points");
+        }
+        return;
+    }
+
+    // CE (`real time restoratives`; zsogg, 2026-10-13): in real time a
+    // restorative takes its cost in time, as a reload does, and its effect
+    // comes at the end (`item_restorative_begin`). Stock (and the real-time
+    // budget alone) drank instantly.
+    if (feature_enabled(FEATURE_REAL_TIME_RESTORATIVES)
+        && item_type == OBJ_TYPE_FOOD
+        && rt_budget_active()
+        && !item_restorative_completing) {
+        item_restorative_begin(source_obj, item_obj, target_obj);
+        return;
+    }
+
     if (trap_is_trap_device(item_obj)) {
         trap_use_on_obj(source_obj, item_obj, target_obj);
         return;
     }
 
+    // CE (real-time session C): the shared cost, here and below - the
+    // original's 4.
     if (!object_script_execute(source_obj, item_obj, target_obj, SAP_USE, 0)) {
-        combat_consume_action_points(source_obj, 4);
+        combat_consume_action_points(source_obj, use_cost);
         return;
     }
 
     if (obj_field_int32_get(item_obj, OBJ_F_ITEM_SPELL_MANA_STORE) != 0
         || (obj_field_int32_get(item_obj, OBJ_F_ITEM_FLAGS) & OIF_IS_MAGICAL) != 0) {
+        // CE (`restorative cost`, combat AI milestone AI-4): a remedy whose
+        // effect is a spell, such as the Healing Salve, pays the cast cost
+        // when that spell is cast, in another animation that does not know
+        // the item. The rest of a restorative's cost is charged here, so the
+        // whole is the same cost a drunk potion has.
+        if (feature_enabled(FEATURE_RESTORATIVE_COST) && item_type == OBJ_TYPE_FOOD) {
+            // CE (magic, milestone MG-1): the cast is an item's, so it pays
+            // the item cost, and the whole stays the restorative cost.
+            combat_consume_action_points(source_obj,
+                use_cost
+                    - combat_spell_cast_cost(source_obj, mt_item_spell(item_obj, 0), item_obj));
+        }
+
         target_descriptor_set_obj(&td, target_obj);
-        sub_4605E0(item_obj, &td, mt_item_spell(item_obj, 0));
+        ui_item_spell_activate(item_obj, &td, mt_item_spell(item_obj, 0));
         mt_item_notify_used(item_obj, target_obj);
 
         if (item_type == OBJ_TYPE_FOOD
             || item_type == OBJ_TYPE_SCROLL) {
-            sub_4574D0(item_obj);
+            magictech_clear_source_refs(item_obj);
             object_destroy(item_obj);
         }
 
         return;
     }
 
-    combat_consume_action_points(source_obj, 4);
+    combat_consume_action_points(source_obj, use_cost);
 
     if (item_type == OBJ_TYPE_WRITTEN) {
         ui_written_start_obj(item_obj, source_obj);
@@ -1506,16 +1791,19 @@ void item_use_on_obj(int64_t source_obj, int64_t item_obj, int64_t target_obj)
             ui_message.type = UI_MSG_TYPE_EXCLAMATION;
             ui_message.str = mes_file_entry.str;
             ui_display_msg(&ui_message);
-
-            sub_4574D0(item_obj);
-            object_destroy(item_obj);
         }
+
+        // FIX (porting bug #110): used up whoever used it. The original
+        // shows the message to a PC and then destroys the item for any user
+        // (0x462F53 `jmp 0x462F9C`); CE destroyed it only for the PC.
+        magictech_clear_source_refs(item_obj);
+        object_destroy(item_obj);
 
         return;
     }
 
     if (item_type == OBJ_TYPE_SCROLL) {
-        sub_4574D0(item_obj);
+        magictech_clear_source_refs(item_obj);
         object_destroy(item_obj);
         return;
     }
@@ -1552,10 +1840,10 @@ void item_use_on_loc(int64_t obj, int64_t item_obj, int64_t target_loc)
     item_flags = obj_field_int32_get(item_obj, OBJ_F_ITEM_FLAGS);
     if (mana_store != 0 || (item_flags & OIF_IS_MAGICAL) != 0) {
         target_descriptor_set_loc(&td, target_loc);
-        sub_4605E0(item_obj, &td, mt_item_spell(item_obj, 0));
+        ui_item_spell_activate(item_obj, &td, mt_item_spell(item_obj, 0));
         mt_item_notify_used(item_obj, OBJ_HANDLE_NULL);
     } else {
-        combat_consume_action_points(obj, 4);
+        combat_consume_action_points(obj, combat_use_item_cost(obj, item_obj));
         if (obj_type == OBJ_TYPE_WRITTEN) {
             ui_written_start_obj(item_obj, obj);
             return;
@@ -1563,7 +1851,7 @@ void item_use_on_loc(int64_t obj, int64_t item_obj, int64_t target_loc)
     }
 
     if (obj_type == OBJ_TYPE_FOOD || obj_type == OBJ_TYPE_SCROLL) {
-        sub_4574D0(item_obj);
+        magictech_clear_source_refs(item_obj);
         object_destroy(item_obj);
     }
 }
@@ -1620,7 +1908,7 @@ int64_t item_find_key_ring(int64_t critter_obj)
 }
 
 // 0x463240
-bool sub_463240(int64_t critter_obj, int lock_id)
+bool item_critter_has_key(int64_t critter_obj, int lock_id)
 {
     int inv_cnt;
     int inv_idx;
@@ -1640,7 +1928,7 @@ bool sub_463240(int64_t critter_obj, int lock_id)
         switch (obj_field_int32_get(item_obj, OBJ_F_TYPE)) {
         case OBJ_TYPE_KEY:
             key_id = obj_field_int32_get(item_obj, OBJ_F_KEY_KEY_ID);
-            if (sub_463340(lock_id, key_id)) {
+            if (item_key_id_matches(lock_id, key_id)) {
                 return true;
             }
             break;
@@ -1648,7 +1936,7 @@ bool sub_463240(int64_t critter_obj, int lock_id)
             keyring_cnt = obj_arrayfield_length_get(item_obj, OBJ_F_KEY_RING_LIST_IDX);
             for (keyring_idx = 0; keyring_idx < keyring_cnt; keyring_idx++) {
                 key_id = obj_arrayfield_uint32_get(item_obj, OBJ_F_KEY_RING_LIST_IDX, keyring_idx);
-                if (sub_463340(lock_id, key_id)) {
+                if (item_key_id_matches(lock_id, key_id)) {
                     return true;
                 }
             }
@@ -1660,7 +1948,7 @@ bool sub_463240(int64_t critter_obj, int lock_id)
 }
 
 // 0x463340
-bool sub_463340(int lock_id, int key_id)
+bool item_key_id_matches(int lock_id, int key_id)
 {
     if (lock_id == 0 || key_id == 0) {
         return false;
@@ -1674,7 +1962,7 @@ bool sub_463340(int lock_id, int key_id)
 }
 
 // 0x463370
-bool sub_463370(int64_t obj, int key_id)
+bool item_party_has_key(int64_t obj, int key_id)
 {
     int64_t leader_obj;
     ObjectList objects;
@@ -1691,14 +1979,14 @@ bool sub_463370(int64_t obj, int key_id)
         }
     }
 
-    if (sub_463240(leader_obj, key_id)) {
+    if (item_critter_has_key(leader_obj, key_id)) {
         return true;
     }
 
     object_list_all_followers(leader_obj, &objects);
     node = objects.head;
     while (node != NULL) {
-        if (sub_463240(node->obj, key_id)) {
+        if (item_critter_has_key(node->obj, key_id)) {
             break;
         }
         node = node->next;
@@ -1711,10 +1999,17 @@ bool sub_463370(int64_t obj, int key_id)
 
     if (tig_net_is_active()
         && (tig_net_local_server_get_options() & TIG_NET_SERVER_KEY_SHARING) != 0) {
-        if (player_is_pc_obj(obj)) {
+        // FIX (porting bug #396): server option 0x80 picks the party-id
+        // search; without it only a PC searches its party (0x463446 `test
+        // al,0x80`, 0x4634E7 `player_is_pc_obj`). CE chose by
+        // `player_is_pc_obj` alone. Dead while `tig_net_is_active` is 0.
+        if ((tig_net_local_server_get_options() & 0x80) == 0) {
+            if (!player_is_pc_obj(obj)) {
+                return false;
+            }
             party_member_obj = party_find_first(obj, &iter);
             while (party_member_obj != OBJ_HANDLE_NULL) {
-                if (sub_463240(party_member_obj, key_id)) {
+                if (item_critter_has_key(party_member_obj, key_id)) {
                     return true;
                 }
                 party_member_obj = party_find_next(&iter);
@@ -1726,7 +2021,7 @@ bool sub_463370(int64_t obj, int key_id)
                 node = objects.head;
                 while (node != NULL) {
                     if (party_id_from_obj(node->obj) == player
-                        && sub_463240(node->obj, key_id)) {
+                        && item_critter_has_key(node->obj, key_id)) {
                         break;
                     }
                     node = node->next;
@@ -1744,27 +2039,31 @@ bool sub_463370(int64_t obj, int key_id)
 }
 
 // 0x463540
-bool sub_463540(int64_t container_obj)
+// A junk pile that has been emptied down to one item or none stops being worth
+// having: with none it is destroyed, with one the item is dropped loose in its
+// place. Anything else is left alone. `item_junk_pile_collapsing` is a
+// reentrancy guard - the drop path can land back here.
+bool item_junk_pile_collapse(int64_t container_obj)
 {
     // 0x5E8824
-    static bool dword_5E8824;
+    static bool item_junk_pile_collapsing;
 
     bool rc = false;
     int cnt;
     int64_t item_obj;
     int64_t loc;
 
-    if (dword_5E8824) {
+    if (item_junk_pile_collapsing) {
         return false;
     }
 
     if (tig_net_is_active()
-        && sub_4A5460(container_obj)) {
+        && multiplayer_substitute_inventory_count(container_obj)) {
         return false;
     }
 
-    dword_5E8824 = true;
-    if (sub_49B290(container_obj) == BP_JUNK_PILE) {
+    item_junk_pile_collapsing = true;
+    if (proto_get_description(container_obj) == BP_JUNK_PILE) {
         cnt = obj_field_int32_get(container_obj, OBJ_F_CONTAINER_INVENTORY_NUM);
         if (cnt == 0) {
             object_destroy(container_obj);
@@ -1775,17 +2074,17 @@ bool sub_463540(int64_t container_obj)
 
             loc = obj_field_int64_get(container_obj, OBJ_F_LOCATION);
             object_destroy(container_obj);
-            sub_466E50(item_obj, loc);
+            item_drop_at_loc(item_obj, loc);
             rc = true;
         }
     }
-    dword_5E8824 = false;
+    item_junk_pile_collapsing = false;
 
     return rc;
 }
 
 // 0x463630
-void sub_463630(int64_t obj)
+void item_inventory_mark_summoned(int64_t obj)
 {
     int inventory_num_fld;
     int inventory_list_fld;
@@ -1794,6 +2093,18 @@ void sub_463630(int64_t obj)
     int idx;
     int64_t item_obj;
     unsigned int flags;
+
+    // FIX (porting bug #109): a spawn-once container is stocked before its
+    // contents are touched. All four of the original's inventory walks -
+    // drop all (0x463730), drop all but summoned, drop invulnerable and mark
+    // summoned - restock a container carrying OCOF_INVEN_SPAWN_ONCE first;
+    // CE replaced their type test with `inventory_fields_from_obj_type` and
+    // lost the call, so smashing or destroying an unopened spawn-once chest
+    // left nothing.
+    if (obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_CONTAINER
+        && (obj_field_int32_get(obj, OBJ_F_CONTAINER_FLAGS) & OCOF_INVEN_SPAWN_ONCE) != 0) {
+        item_inventory_restock_contents(obj);
+    }
 
     if (!inventory_fields_from_obj_type(obj_field_int32_get(obj, OBJ_F_TYPE), &inventory_num_fld, &inventory_list_fld)) {
         return;
@@ -1807,7 +2118,7 @@ void sub_463630(int64_t obj)
             cnt);
     }
 
-    // FIXME: Useless.
+    // NOTE: Verified against 0x4636C8/0x4636CC - original reads OBJ_F_LOCATION and discards it.
     obj_field_int64_get(obj, OBJ_F_LOCATION);
 
     for (idx = inventory_list_cnt - 1; idx >= 0; idx--) {
@@ -1824,7 +2135,7 @@ void sub_463630(int64_t obj)
 }
 
 // 0x463730
-void sub_463730(int64_t obj, bool a2)
+void item_inventory_drop_all(int64_t obj, bool a2)
 {
     int inventory_num_fld;
     int inventory_list_fld;
@@ -1833,6 +2144,19 @@ void sub_463730(int64_t obj, bool a2)
     int idx;
     int64_t loc;
     int64_t item_obj;
+
+    // FIX (porting bug #109): a spawn-once container is stocked before its
+    // contents are touched. All four of the original's inventory walks -
+    // drop all (0x463730), drop all but summoned, drop invulnerable and mark
+    // summoned - restock a container carrying OCOF_INVEN_SPAWN_ONCE first;
+    // CE replaced their type test with `inventory_fields_from_obj_type` and
+    // lost the call, so smashing or destroying an unopened spawn-once chest
+    // left nothing.
+    if (obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_CONTAINER
+        && !item_editor
+        && (obj_field_int32_get(obj, OBJ_F_CONTAINER_FLAGS) & OCOF_INVEN_SPAWN_ONCE) != 0) {
+        item_inventory_restock_contents(obj);
+    }
 
     if (!inventory_fields_from_obj_type(obj_field_int32_get(obj, OBJ_F_TYPE), &inventory_num_fld, &inventory_list_fld)) {
         return;
@@ -1853,9 +2177,9 @@ void sub_463730(int64_t obj, bool a2)
 
         item_force_remove(item_obj, obj);
 
-        if (!sub_467E70()) {
+        if (!item_force_remove_failed_get()) {
             if (a2) {
-                sub_466E50(item_obj, loc);
+                item_drop_at_loc(item_obj, loc);
             } else {
                 object_drop(item_obj, loc);
             }
@@ -1864,7 +2188,7 @@ void sub_463730(int64_t obj, bool a2)
 }
 
 // 0x463860
-void sub_463860(int64_t obj, bool a2)
+void item_inventory_drop_all_except_summoned(int64_t obj, bool a2)
 {
     int inventory_num_fld;
     int inventory_list_fld;
@@ -1875,6 +2199,18 @@ void sub_463860(int64_t obj, bool a2)
     int64_t item_obj;
     unsigned int spell_flags;
     unsigned int item_flags;
+
+    // FIX (porting bug #109): a spawn-once container is stocked before its
+    // contents are touched. All four of the original's inventory walks -
+    // drop all (0x463730), drop all but summoned, drop invulnerable and mark
+    // summoned - restock a container carrying OCOF_INVEN_SPAWN_ONCE first;
+    // CE replaced their type test with `inventory_fields_from_obj_type` and
+    // lost the call, so smashing or destroying an unopened spawn-once chest
+    // left nothing.
+    if (obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_CONTAINER
+        && (obj_field_int32_get(obj, OBJ_F_CONTAINER_FLAGS) & OCOF_INVEN_SPAWN_ONCE) != 0) {
+        item_inventory_restock_contents(obj);
+    }
 
     if (!inventory_fields_from_obj_type(obj_field_int32_get(obj, OBJ_F_TYPE), &inventory_num_fld, &inventory_list_fld)) {
         return;
@@ -1898,11 +2234,11 @@ void sub_463860(int64_t obj, bool a2)
 
         item_force_remove(item_obj, obj);
 
-        if (!sub_467E70()) {
+        if (!item_force_remove_failed_get()) {
             if ((spell_flags & OSF_SUMMONED) == 0
                 && (item_flags & OIF_NO_DISPLAY) == 0) {
                 if (a2) {
-                    sub_466E50(item_obj, loc);
+                    item_drop_at_loc(item_obj, loc);
                 } else {
                     object_drop(item_obj, loc);
                 }
@@ -1915,7 +2251,7 @@ void sub_463860(int64_t obj, bool a2)
 }
 
 // 0x4639E0
-void sub_4639E0(int64_t obj, bool a2)
+void item_inventory_drop_invulnerable(int64_t obj, bool a2)
 {
     int inventory_num_fld;
     int inventory_list_fld;
@@ -1925,8 +2261,20 @@ void sub_4639E0(int64_t obj, bool a2)
     int64_t loc;
     int64_t item_obj;
 
-    if (sub_49B290(obj) == BP_JUNK_PILE) {
+    if (proto_get_description(obj) == BP_JUNK_PILE) {
         return;
+    }
+
+    // FIX (porting bug #109): a spawn-once container is stocked before its
+    // contents are touched. All four of the original's inventory walks -
+    // drop all (0x463730), drop all but summoned, drop invulnerable and mark
+    // summoned - restock a container carrying OCOF_INVEN_SPAWN_ONCE first;
+    // CE replaced their type test with `inventory_fields_from_obj_type` and
+    // lost the call, so smashing or destroying an unopened spawn-once chest
+    // left nothing.
+    if (obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_CONTAINER
+        && (obj_field_int32_get(obj, OBJ_F_CONTAINER_FLAGS) & OCOF_INVEN_SPAWN_ONCE) != 0) {
+        item_inventory_restock_contents(obj);
     }
 
     if (!inventory_fields_from_obj_type(obj_field_int32_get(obj, OBJ_F_TYPE), &inventory_num_fld, &inventory_list_fld)) {
@@ -1950,7 +2298,7 @@ void sub_4639E0(int64_t obj, bool a2)
             item_force_remove(item_obj, obj);
 
             if (a2) {
-                sub_466E50(item_obj, loc);
+                item_drop_at_loc(item_obj, loc);
             } else {
                 object_drop(item_obj, loc);
             }
@@ -1959,7 +2307,7 @@ void sub_4639E0(int64_t obj, bool a2)
 }
 
 // 0x463B30
-void sub_463B30(int64_t obj, bool a2)
+void item_inventory_destroy_all(int64_t obj, bool a2)
 {
     int inventory_num_fld;
     int inventory_list_fld;
@@ -2001,7 +2349,7 @@ void sub_463B30(int64_t obj, bool a2)
 }
 
 // 0x463C60
-void sub_463C60(int64_t obj)
+void item_inventory_restock(int64_t obj)
 {
     int obj_type;
     TigRect obj_rect;
@@ -2027,13 +2375,13 @@ void sub_463C60(int64_t obj)
             return;
         }
 
-        sub_463E20(obj);
+        item_inventory_restock_contents(obj);
         return;
     }
 
     if (obj_type == OBJ_TYPE_CONTAINER) {
         if ((obj_field_int32_get(obj, OBJ_F_CONTAINER_FLAGS) & OCOF_INVEN_SPAWN_INDEPENDENT) != 0) {
-            sub_463E20(obj);
+            item_inventory_restock_contents(obj);
             return;
         }
 
@@ -2060,17 +2408,17 @@ void sub_463C60(int64_t obj)
             object_list_destroy(&objects);
 
             if (!v1) {
-                sub_463C60(v2);
-                sub_463E20(obj);
+                item_inventory_restock(v2);
+                item_inventory_restock_contents(obj);
             }
         } else {
-            sub_4640C0(obj);
+            item_inventory_respawn_schedule(obj);
         }
     }
 }
 
 // 0x463E20
-void sub_463E20(int64_t obj)
+void item_inventory_restock_contents(int64_t obj)
 {
     int obj_type;
     int inventory_source_fld;
@@ -2084,7 +2432,7 @@ void sub_463E20(int64_t obj)
 
     if (tig_net_is_active()
         && !tig_net_is_host()) {
-        sub_4EFBA0(obj);
+        mp_request_item_inventory_restock(obj);
         return;
     }
 
@@ -2106,7 +2454,7 @@ void sub_463E20(int64_t obj)
 
     source_id = obj_field_int32_get(obj, inventory_source_fld);
 
-    sub_4EFAE0(obj, 1);
+    mp_item_inventory_destroy_all(obj, 1);
 
     if (source_id != 0) {
         loc = obj_field_int64_get(obj, OBJ_F_LOCATION);
@@ -2164,7 +2512,7 @@ void sub_463E20(int64_t obj)
 }
 
 // 0x4640C0
-void sub_4640C0(int64_t obj)
+void item_inventory_respawn_schedule(int64_t obj)
 {
     int64_t inven_source_obj;
     TimeEvent timeevent;
@@ -2173,8 +2521,8 @@ void sub_4640C0(int64_t obj)
 
     inven_source_obj = item_inventory_source(obj);
     if (inven_source_obj != OBJ_HANDLE_NULL) {
-        qword_5E8818 = obj;
-        timeevent_clear_all_ex(TIMEEVENT_TYPE_NPC_RESPAWN, sub_464150);
+        item_respawn_test_obj = obj;
+        timeevent_clear_all_ex(TIMEEVENT_TYPE_NPC_RESPAWN, item_inventory_respawn_timeevent_match);
         timeevent.type = TIMEEVENT_TYPE_NPC_RESPAWN;
         timeevent.params[0].object_value = obj;
 
@@ -2183,21 +2531,21 @@ void sub_4640C0(int64_t obj)
             ms /= 4;
         }
 
-        sub_45A950(&datetime, ms);
+        datetime_from_milliseconds(&datetime, ms);
         timeevent_add_delay(&timeevent, &datetime);
     }
 }
 
 // 0x464150
-bool sub_464150(TimeEvent* timeevent)
+bool item_inventory_respawn_timeevent_match(TimeEvent* timeevent)
 {
-    return timeevent != NULL && timeevent->params[0].object_value == qword_5E8818;
+    return timeevent != NULL && timeevent->params[0].object_value == item_respawn_test_obj;
 }
 
 // 0x464180
 bool npc_respawn_timevent_process(TimeEvent* timeevent)
 {
-    sub_463C60(timeevent->params[0].object_value);
+    item_inventory_restock(timeevent->params[0].object_value);
     return true;
 }
 
@@ -2231,7 +2579,7 @@ bool item_check_invensource_buy_list(int64_t item_obj, int64_t buyer_npc_obj)
             return true;
         }
 
-        basic_prototype = sub_49B290(item_obj);
+        basic_prototype = proto_get_description(item_obj);
         for (idx = 0; idx < set.buy_cnt; idx++) {
             if (set.buy_basic_prototype[idx] == basic_prototype) {
                 return true;
@@ -2248,7 +2596,7 @@ bool item_check_invensource_buy_list(int64_t item_obj, int64_t buyer_npc_obj)
 }
 
 // 0x4642C0
-bool sub_4642C0(int64_t obj, int64_t item_obj)
+bool item_inventory_contains(int64_t obj, int64_t item_obj)
 {
     int obj_type;
     int inventory_num_fld;
@@ -2325,7 +2673,7 @@ void item_identify_all(int64_t obj)
 }
 
 // 0x464470
-void sub_464470(int64_t obj, int* a2, int* a3)
+void item_inventory_reparent(int64_t obj, int* a2, int* a3)
 {
     int obj_type;
     int inventory_num_fld;
@@ -2392,8 +2740,8 @@ int item_total_attack(int64_t critter_obj)
         effectiveness = basic_skill_effectiveness(critter_obj, GET_BASIC_SKILL(skill), OBJ_HANDLE_NULL);
     }
 
-    v3 = effectiveness * dword_5B32EC;
-    v2 = dword_5B32EC;
+    v3 = effectiveness * item_attack_effectiveness_weight;
+    v2 = item_attack_effectiveness_weight;
 
     for (damage_type = 0; damage_type < DAMAGE_TYPE_COUNT; damage_type++) {
         item_weapon_damage(weapon_obj,
@@ -2404,8 +2752,8 @@ int item_total_attack(int64_t critter_obj)
             &min_dam,
             &max_dam);
 
-        v3 += dword_5B32F0[damage_type] * ((min_dam + max_dam) / 2);
-        v2 += dword_5B32F0[damage_type];
+        v3 += item_attack_damage_weight_tbl[damage_type] * ((min_dam + max_dam) / 2);
+        v2 += item_attack_damage_weight_tbl[damage_type];
     }
 
     return v3 / (v2 + 6);
@@ -2418,12 +2766,12 @@ int item_total_defence(int64_t obj)
     int v2;
     int resistance_type;
 
-    v1 = dword_5B3304 * object_get_ac(obj, true);
-    v2 = dword_5B3304;
+    v1 = item_defence_ac_weight * object_get_ac(obj, true);
+    v2 = item_defence_ac_weight;
 
     for (resistance_type = 0; resistance_type < RESISTANCE_TYPE_COUNT; resistance_type++) {
-        v1 += dword_5B3308[resistance_type] * object_get_resistance(obj, resistance_type, true);
-        v2 += dword_5B3308[resistance_type];
+        v1 += item_defence_resistance_weight_tbl[resistance_type] * object_get_resistance(obj, resistance_type, true);
+        v2 += item_defence_resistance_weight_tbl[resistance_type];
     }
 
     return 2 * (v1 / (v2 + 6));
@@ -2453,7 +2801,7 @@ int64_t item_gold_obj(int64_t obj)
         return obj_field_handle_get(obj, OBJ_F_CRITTER_GOLD);
     }
     if (type == OBJ_TYPE_CONTAINER) {
-        return sub_462540(obj, 9056, 0);
+        return item_find_by_proto(obj, 9056, 0);
     }
 
     return OBJ_HANDLE_NULL;
@@ -2507,7 +2855,7 @@ bool item_gold_transfer(int64_t from_obj, int64_t to_obj, int qty, int64_t gold_
             }
         }
 
-        sub_4605D0();
+        ui_refresh_counters();
     }
 
     return true;
@@ -2578,7 +2926,14 @@ bool item_wield_set(int64_t item_obj, int inventory_location)
 
     cur_item_obj = item_wield_get(owner_obj, inventory_location);
     if (cur_item_obj != item_obj) {
-        if (sub_464D20(item_obj, inventory_location, owner_obj) != ITEM_CANNOT_OK) {
+        if (item_check_wield(item_obj, inventory_location, owner_obj) != ITEM_CANNOT_OK) {
+            return false;
+        }
+
+        // CE (reload prototype session 2): `weapon swap cost` - refused when the
+        // turn cannot pay for it.
+        if (inventory_location == ITEM_INV_LOC_WEAPON
+            && !combat_check_weapon_swap(owner_obj, item_obj)) {
             return false;
         }
 
@@ -2617,20 +2972,20 @@ bool item_wield_set(int64_t item_obj, int inventory_location)
 }
 
 // 0x464C50
-bool sub_464C50(int64_t obj, int inventory_location)
+bool item_unequip_location(int64_t obj, int inventory_location)
 {
     int64_t item_obj;
 
     item_obj = item_wield_get(obj, inventory_location);
     if (item_obj != OBJ_HANDLE_NULL) {
-        return sub_464C80(item_obj);
+        return item_unequip(item_obj);
     } else {
         return true;
     }
 }
 
 // 0x464C80
-bool sub_464C80(int64_t item_obj)
+bool item_unequip(int64_t item_obj)
 {
     int inventory_location;
     int64_t owner_obj;
@@ -2655,7 +3010,7 @@ bool sub_464C80(int64_t item_obj)
 }
 
 // 0x464D20
-int sub_464D20(int64_t item_obj, int inventory_location, int64_t critter_obj)
+int item_check_wield(int64_t item_obj, int inventory_location, int64_t critter_obj)
 {
     int item_obj_type;
     unsigned int weapon_flags;
@@ -2705,7 +3060,7 @@ int sub_464D20(int64_t item_obj, int inventory_location, int64_t critter_obj)
         }
 
         item_subtype = tig_art_item_id_subtype_get(obj_field_int32_get(item_obj, OBJ_F_ITEM_USE_AID_FRAGMENT));
-        art_id = sub_4650D0(critter_obj);
+        art_id = item_wield_attack_art_id(critter_obj);
         art_id = tig_art_critter_id_weapon_set(art_id, item_subtype);
         if (tig_art_critter_id_weapon_get(art_id) != item_subtype) {
             return ITEM_CANNOT_NOT_WIELDABLE;
@@ -2724,12 +3079,16 @@ int sub_464D20(int64_t item_obj, int inventory_location, int64_t critter_obj)
             }
         }
 
-        if ((obj_field_int32_get(critter_obj, OBJ_F_CRITTER_FLAGS) & OCF_CRIPPLED_ARMS_BOTH) != 0) {
+        // FIX (porting bug #111): a shield needs both arms. The original
+        // refuses one crippled arm as well (0x464F0A `test $0x3,%ah`,
+        // OCF_CRIPPLED_ARMS_ONE | OCF_CRIPPLED_ARMS_BOTH); CE tested both
+        // arms only.
+        if ((obj_field_int32_get(critter_obj, OBJ_F_CRITTER_FLAGS) & (OCF_CRIPPLED_ARMS_ONE | OCF_CRIPPLED_ARMS_BOTH)) != 0) {
             return ITEM_CANNOT_CRIPPLED;
         }
 
         if (item_obj_type == OBJ_TYPE_ARMOR) {
-            art_id = sub_4650D0(critter_obj);
+            art_id = item_wield_attack_art_id(critter_obj);
             art_id = tig_art_critter_id_shield_set(art_id, 1);
             if (tig_art_exists(art_id) != TIG_OK) {
                 return ITEM_CANNOT_NOT_WIELDABLE;
@@ -2756,7 +3115,7 @@ int sub_464D20(int64_t item_obj, int inventory_location, int64_t critter_obj)
             return ITEM_CANNOT_NOT_WIELDABLE;
         }
 
-        if (!sub_465AE0(item_obj, critter_obj, &art_id)) {
+        if (!item_armor_critter_aid(item_obj, critter_obj, &art_id)) {
             return ITEM_CANNOT_NOT_WIELDABLE;
         }
 
@@ -2770,13 +3129,28 @@ int sub_464D20(int64_t item_obj, int inventory_location, int64_t critter_obj)
 }
 
 // 0x465010
-int sub_465010(int64_t obj)
+// The wear-slot branch of `item_check_remove`, and it always says yes.
+//
+// NOTE: Faithful - 0x465010 in the exe is `xor eax, eax; ret`. So the
+// `ITEM_CANNOT_HEXED` case the enum carries ("The item is hexed and cannot be
+// unwielded") is never reached through here; Troika stubbed the hook and left
+// the message behind. Checked because a function that only ever returns OK
+// reads like a dropped port, and it is not.
+int item_check_remove_worn(int64_t obj)
 {
     return ITEM_CANNOT_OK;
 }
 
 // 0x465020
-tig_art_id_t sub_465020(int64_t obj)
+// The critter art id implied by what it is wielding: its current aid with the
+// weapon and shield fragments set. Out of combat mode the weapon fragment is
+// forced to "no weapon", which is what sheathes it. Fed to
+// `object_set_current_aid`, so this is what the critter actually looks like.
+//
+// The twin below, `item_wield_attack_art_id`, is not a duplicate: it ignores
+// combat mode and forces the attack animation, because it exists to build a
+// candidate art id for `tig_art_exists` rather than to be displayed.
+tig_art_id_t item_wield_art_id(int64_t obj)
 {
     int64_t weapon_obj;
     int64_t armor_obj;
@@ -2816,7 +3190,7 @@ tig_art_id_t sub_465020(int64_t obj)
 }
 
 // 0x4650D0
-tig_art_id_t sub_4650D0(int64_t critter_obj)
+tig_art_id_t item_wield_attack_art_id(int64_t critter_obj)
 {
     int64_t item_obj;
     int weapon_type;
@@ -2846,6 +3220,145 @@ tig_art_id_t sub_4650D0(int64_t critter_obj)
     return art_id;
 }
 
+// CE (combat AI, milestone AI-1): under `ai armor aware`, an NPC keeps the
+// weapon in its hand unless another scores at least this much better, in
+// percent (zsogg's agreed commitment: "require clearly improved circumstances
+// to switch"; 17% his choice, 2026-10-04, after 25% kept a Quality Sword
+// against plate where a Hammer scored 23.5% higher).
+#define ITEM_WIELD_COMMIT_PERCENT 117
+
+// CE: combat AI AI-6 F3, see item.h.
+bool item_reaching_weapon_wins(bool armor_aware, int reaching_worth)
+{
+    return !armor_aware || reaching_worth > 0;
+}
+
+// CE: combat AI, 2026-10-05, see item.h.
+bool item_weapon_affordable(bool armor_aware, bool turn_based, int attack_cost, int turn_points)
+{
+    return !armor_aware || !turn_based || attack_cost <= turn_points;
+}
+
+// CE (combat AI, milestone AI-6 F3): whether a follower of the player, under
+// `follower conduct`, can go on using what it holds in `inventory_location`:
+// it can wield it, and a weapon has ammunition, a shot loaded, a jam to clear
+// or ammunition to load, and under `ai armor aware` (`armor_aware`, as
+// `item_wield_best` reckons it for its target) an attack that fits in a
+// turn-based turn (review 2026-11-08, weapons-1: a follower handed a rifle
+// it could not afford never attacked, quirk 57).
+static bool item_follower_keeps(int64_t critter_obj, int64_t item_obj, int inventory_location, bool armor_aware)
+{
+    int ammo_type;
+
+    if (item_check_wield(item_obj, inventory_location, critter_obj) != ITEM_CANNOT_OK) {
+        return false;
+    }
+
+    if (inventory_location != ITEM_INV_LOC_WEAPON
+        || obj_field_int32_get(item_obj, OBJ_F_TYPE) != OBJ_TYPE_WEAPON) {
+        return true;
+    }
+
+    if (!item_weapon_affordable(armor_aware,
+            combat_turn_based_is_active(),
+            combat_weapon_attack_cost(critter_obj, item_obj),
+            combat_action_points_per_turn(critter_obj))) {
+        return false;
+    }
+
+    ammo_type = item_weapon_ammo_type(item_obj);
+    if (ammo_type == 10000) {
+        return true;
+    }
+
+    if (reload_applies(critter_obj, item_obj)) {
+        return reload_loaded_get(item_obj) > 0
+            || reload_jammed(item_obj)
+            || reload_can_load_quiet(critter_obj, item_obj);
+    }
+
+    return weapon_rules_ammo_per_shot(item_obj) <= item_ammo_quantity_get(critter_obj, ammo_type);
+}
+
+// CE: the score `item_wield_best` gives a usable weapon against `target_obj`
+// (its stock units, hundredths when `armor_aware`); `*expected_ptr` gets the
+// AI-1 share through armor (-1 when not reckoned) and `*effectiveness_ptr` the
+// wielder's effectiveness (-1 untrained). Moved out of the loop so a follower's
+// held weapon can be judged before it is put down (review 2026-11-08,
+// weapons-4).
+static int item_weapon_worth(int64_t critter_obj, int64_t item_obj, int64_t target_obj, bool armor_aware, int* expected_ptr, int* effectiveness_ptr)
+{
+    int total_dam = 0;
+    int skill = item_weapon_skill(item_obj);
+
+    // CE (combat AI, milestone AI-1): the normal damage at the
+    // share expected through the target's armor.
+    int expected = armor_aware ? combat_armor_expected_permille(item_obj, target_obj) : -1;
+    for (DamageType damage_type = 0; damage_type < DAMAGE_TYPE_COUNT; damage_type++) {
+        int min_dam;
+        int max_dam;
+
+        item_weapon_damage(item_obj, critter_obj, damage_type, skill, false, &min_dam, &max_dam);
+        if (damage_type == DAMAGE_TYPE_NORMAL && expected >= 0) {
+            int stopped_fatigue = weapon_rules_stopped_to_fatigue(item_obj);
+
+            total_dam += (min_dam + max_dam) * 50 * expected / 1000;
+            // A blunt weapon's blow the armor stops still
+            // tires, at its StoppedToFatigue, which fatigue's
+            // full count credits (review 2026-11-08,
+            // weapons-3) - not a phantom's, which takes none.
+            if (stopped_fatigue != WEAPON_RULE_UNSET
+                && stopped_fatigue > 0
+                && creature_rules_profile(target_obj) != CREATURE_PROFILE_PHANTOM) {
+                total_dam += (min_dam + max_dam) * 50 * (1000 - expected) / 1000 * stopped_fatigue / 100;
+            }
+            continue;
+        }
+        // FIX (porting bug #52): the average of every damage
+        // type is added up, as the original does (0x465300
+        // `add edx,eax` into the running total). CE assigned
+        // it, so a weapon scored only its last type's average,
+        // fatigue: an NPC preferred a Mace (1-4, fatigue 1-8)
+        // to a Quality Sword (2-9, fatigue 2-5).
+        // CE (combat AI, milestone AI-1): in hundredths when
+        // armor-aware, so a modest wielder's scores do not all
+        // round to the same handful of points.
+        total_dam += armor_aware ? (min_dam + max_dam) * 50 : (min_dam + max_dam) / 2;
+    }
+
+    int effectiveness;
+    if (IS_TECH_SKILL(skill)) {
+        int tech_skill = GET_TECH_SKILL(skill);
+        if (tech_skill_level(critter_obj, tech_skill) != 0) {
+            effectiveness = tech_skill_effectiveness(critter_obj, tech_skill, target_obj);
+        } else {
+            effectiveness = -1;
+        }
+    } else {
+        int basic_skill = GET_BASIC_SKILL(skill);
+        if (skill == BASIC_SKILL_MELEE
+            || basic_skill_level(critter_obj, skill) != 0) {
+            effectiveness = basic_skill_effectiveness(critter_obj, basic_skill, target_obj);
+        } else {
+            effectiveness = -1;
+        }
+    }
+
+    if (effectiveness == 0) {
+        effectiveness = -1;
+    }
+
+    *expected_ptr = expected;
+    *effectiveness_ptr = effectiveness;
+    return total_dam * effectiveness / 100;
+}
+
+// CE: combat AI AI-6 F3 (review 2026-11-08, weapons-4), see item.h.
+bool item_weapon_hurts(int effectiveness, int worth, bool phantom)
+{
+    return effectiveness > 0 && (worth > 0 || phantom);
+}
+
 // 0x465170
 void item_wield_best(int64_t critter_obj, int inventory_location, int64_t target_obj)
 {
@@ -2858,19 +3371,76 @@ void item_wield_best(int64_t critter_obj, int inventory_location, int64_t target
     int best_ranged_weapon_worth;
     int64_t best_ranged_weapon_obj;
     int64_t item_obj;
+    int64_t empty_gun_obj = OBJ_HANDLE_NULL;
+    // CE (combat AI, milestone AI-1): the armor-aware choice and what the
+    // observer reports of it.
+    bool armor_aware;
+    int64_t held_obj;
+    int held_worth = INT_MIN;
+    bool held_reaches = false;
+    bool kept = false;
+    int weighed[COMBAT_OBSERVER_AI_WEAPONS_MAX][3];
+    int weighed_count = 0;
+    // CE (combat AI, 2026-10-05): weapons passed over for their cost.
+    int unaffordable[COMBAT_OBSERVER_AI_WEAPONS_MAX][2];
+    int unaffordable_count = 0;
+    // CE (review 2026-11-08, weapons-4): a follower choosing again because the
+    // weapon it holds cannot hurt the target.
+    bool phantom;
+    bool follower_yields = false;
 
     cnt = obj_field_int32_get(critter_obj, OBJ_F_CRITTER_INVENTORY_NUM);
     equipped_item_obj = item_wield_get(critter_obj, inventory_location);
+    held_obj = equipped_item_obj;
+
+    // CE (combat AI, milestone AI-6 F3): under `follower conduct` a follower
+    // of the player keeps what it holds while it can use it - the player's
+    // choice, which stock re-picked on every inventory change and at every
+    // fight's start. Only an empty or unusable slot is chosen for.
+    armor_aware = feature_enabled(FEATURE_AI_ARMOR_AWARE)
+        && inventory_location == ITEM_INV_LOC_WEAPON
+        && obj_field_int32_get(critter_obj, OBJ_F_TYPE) == OBJ_TYPE_NPC
+        && target_obj != OBJ_HANDLE_NULL
+        && obj_type_is_critter(obj_field_int32_get(target_obj, OBJ_F_TYPE));
+    phantom = armor_aware && creature_rules_profile(target_obj) == CREATURE_PROFILE_PHANTOM;
+    if (equipped_item_obj != OBJ_HANDLE_NULL
+        && feature_enabled(FEATURE_FOLLOWER_CONDUCT)
+        && obj_field_int32_get(critter_obj, OBJ_F_TYPE) == OBJ_TYPE_NPC
+        && critter_pc_leader_get(critter_obj) != OBJ_HANDLE_NULL
+        && item_follower_keeps(critter_obj, equipped_item_obj, inventory_location, armor_aware)) {
+        int held_expected;
+        int held_effectiveness;
+        int held_score = armor_aware && obj_field_int32_get(equipped_item_obj, OBJ_F_TYPE) == OBJ_TYPE_WEAPON
+            ? item_weapon_worth(critter_obj, equipped_item_obj, target_obj, armor_aware, &held_expected, &held_effectiveness)
+            : 0;
+
+        // CE (review 2026-11-08, weapons-4; zsogg 2026-11-09): under `ai
+        // armor aware`, not a weapon that cannot hurt the target - untrained,
+        // or stopped whole by its armor. It is chosen for again, and given up
+        // only for one that can. Any trained weapon hurts a phantom, by its
+        // criticals and on-hit spells (CREATURE-PROFILES).
+        if (!armor_aware
+            || obj_field_int32_get(equipped_item_obj, OBJ_F_TYPE) != OBJ_TYPE_WEAPON
+            || item_weapon_hurts(held_effectiveness, held_score, phantom)) {
+            return;
+        }
+        follower_yields = true;
+    }
     best_item_worth = INT_MIN;
     best_item_obj = equipped_item_obj;
 
     if (equipped_item_obj != OBJ_HANDLE_NULL) {
-        if (sub_464D20(equipped_item_obj, inventory_location, critter_obj) == ITEM_CANNOT_OK
+        if (item_check_wield(equipped_item_obj, inventory_location, critter_obj) == ITEM_CANNOT_OK
             && inventory_location != ITEM_INV_LOC_WEAPON) {
             best_item_worth = item_worth(equipped_item_obj);
-        } else {
-            sub_464C50(critter_obj, inventory_location);
+        } else if (!follower_yields) {
+            item_unequip_location(critter_obj, inventory_location);
             equipped_item_obj = OBJ_HANDLE_NULL;
+            best_item_obj = OBJ_HANDLE_NULL;
+        } else {
+            // CE (the second review of 2026-11-09): a yielding follower's
+            // weapon stays in hand until one that hurts replaces it, so its
+            // wield scripts are not run again for nothing.
             best_item_obj = OBJ_HANDLE_NULL;
         }
     }
@@ -2883,44 +3453,71 @@ void item_wield_best(int64_t critter_obj, int inventory_location, int64_t target
 
     for (idx = 0; idx < cnt; idx++) {
         item_obj = obj_arrayfield_handle_get(critter_obj, OBJ_F_CRITTER_INVENTORY_LIST_IDX, idx);
-        if (sub_464D20(item_obj, inventory_location, critter_obj) == ITEM_CANNOT_OK) {
+        if (item_check_wield(item_obj, inventory_location, critter_obj) == ITEM_CANNOT_OK) {
             if (inventory_location == ITEM_INV_LOC_WEAPON) {
                 int ammo_type = item_weapon_ammo_type(item_obj);
+                // CE (reload prototype session 4): a gun under `firearm
+                // reloading` is also usable while it has a shot loaded,
+                // whatever the pack holds. An empty one with an enemy beside
+                // the wielder is only the last resort, so the melee backup
+                // `reload_ai_act` takes is not swapped straight back.
+                // Criticals CR-4.2: a jammed gun likewise, and it can always
+                // be cleared.
+                if (target_obj != OBJ_HANDLE_NULL
+                    && dist <= 1
+                    && reload_applies(critter_obj, item_obj)
+                    && (reload_loaded_get(item_obj) <= 0 || reload_jammed(item_obj))) {
+                    if (reload_jammed(item_obj) || reload_can_load_quiet(critter_obj, item_obj)) {
+                        empty_gun_obj = item_obj;
+                    }
+                    continue;
+                }
                 if (ammo_type == 10000
-                    || obj_field_int32_get(item_obj, OBJ_F_WEAPON_AMMO_CONSUMPTION) <= item_ammo_quantity_get(critter_obj, ammo_type)) {
-                    int total_dam = 0;
-                    int skill = item_weapon_skill(item_obj);
-                    for (DamageType damage_type = 0; damage_type < DAMAGE_TYPE_COUNT; damage_type++) {
-                        int min_dam;
-                        int max_dam;
-
-                        item_weapon_damage(item_obj, critter_obj, damage_type, skill, false, &min_dam, &max_dam);
-                        total_dam = (min_dam + max_dam) / 2;
+                    || weapon_rules_ammo_per_shot(item_obj) <= item_ammo_quantity_get(critter_obj, ammo_type)
+                    || (reload_applies(critter_obj, item_obj) && reload_loaded_get(item_obj) > 0)) {
+                    // CE (combat AI, zsogg 2026-10-05): under `ai armor aware`,
+                    // in turn-based, a weapon whose attack costs more than a
+                    // whole turn grants is never chosen. An NPC short of AP
+                    // loses its turn, so it would stand there every turn - a
+                    // speed-5 guard with an untrained Quality Axe (6 AP) did.
+                    // With none affordable it fights unarmed, which costs 5,
+                    // the least a turn grants.
+                    if (armor_aware && combat_turn_based_is_active()) {
+                        int cost = combat_weapon_attack_cost(critter_obj, item_obj);
+                        if (!item_weapon_affordable(armor_aware, true, cost, combat_action_points_per_turn(critter_obj))) {
+                            if (unaffordable_count < COMBAT_OBSERVER_AI_WEAPONS_MAX) {
+                                unaffordable[unaffordable_count][0] = obj_field_int32_get(item_obj, OBJ_F_DESCRIPTION);
+                                unaffordable[unaffordable_count][1] = cost;
+                                unaffordable_count++;
+                            }
+                            continue;
+                        }
                     }
-
+                    int expected;
                     int effectiveness;
-                    if (IS_TECH_SKILL(skill)) {
-                        int tech_skill = GET_TECH_SKILL(skill);
-                        if (tech_skill_level(critter_obj, tech_skill) != 0) {
-                            effectiveness = tech_skill_effectiveness(critter_obj, tech_skill, target_obj);
-                        } else {
-                            effectiveness = -1;
-                        }
-                    } else {
-                        int basic_skill = GET_BASIC_SKILL(skill);
-                        if (skill == BASIC_SKILL_MELEE
-                            || basic_skill_level(critter_obj, skill) != 0) {
-                            effectiveness = basic_skill_effectiveness(critter_obj, basic_skill, target_obj);
-                        } else {
-                            effectiveness = -1;
-                        }
+                    int effective_total_dam = item_weapon_worth(critter_obj, item_obj, target_obj, armor_aware, &expected, &effectiveness);
+
+                    // CE (review 2026-11-08, weapons-4): a follower putting
+                    // down a weapon that cannot hurt the target looks only at
+                    // ones that can, so the commitment below cannot keep the
+                    // useless one and two useless weapons never swap.
+                    if (follower_yields && !item_weapon_hurts(effectiveness, effective_total_dam, phantom)) {
+                        continue;
                     }
 
-                    if (effectiveness == 0) {
-                        effectiveness = -1;
+                    if (armor_aware) {
+                        if (item_obj == held_obj) {
+                            held_worth = effective_total_dam;
+                            held_reaches = target_obj != OBJ_HANDLE_NULL
+                                && item_weapon_range(item_obj, critter_obj) >= dist;
+                        }
+                        if (weighed_count < COMBAT_OBSERVER_AI_WEAPONS_MAX) {
+                            weighed[weighed_count][0] = obj_field_int32_get(item_obj, OBJ_F_DESCRIPTION);
+                            weighed[weighed_count][1] = effective_total_dam;
+                            weighed[weighed_count][2] = expected;
+                            weighed_count++;
+                        }
                     }
-
-                    int effective_total_dam = total_dam * effectiveness / 100;
 
                     if (best_item_worth == INT_MIN
                         || effective_total_dam > best_item_worth
@@ -2937,6 +3534,12 @@ void item_wield_best(int64_t critter_obj, int inventory_location, int64_t target
                                 && item_obj > best_ranged_weapon_obj))
                         && item_weapon_range(item_obj, critter_obj) >= dist) {
                         best_ranged_weapon_obj = item_obj;
+                        // FIX (porting bug #53): the best score among the
+                        // weapons that reach the target is kept, as the
+                        // original keeps it (0x465420 stores it). CE never
+                        // updated it, so every reaching weapon passed the
+                        // comparison and the last one in the pack won.
+                        best_ranged_weapon_worth = effective_total_dam;
                     }
                 }
             } else if (!IS_WEAR_INV_LOC(item_inventory_location_get(item_obj))) {
@@ -2949,14 +3552,66 @@ void item_wield_best(int64_t critter_obj, int inventory_location, int64_t target
         }
     }
 
+    // CE (combat AI, milestone AI-6 F3): under `ai armor aware` a weapon that
+    // reaches the target wins only if its wielder is trained with it (a
+    // positive score). Stock took any that reached, so a melee NPC carrying a
+    // bow it cannot use stood and shot at a distant foe instead of closing.
+    if (best_ranged_weapon_obj != OBJ_HANDLE_NULL
+        && !item_reaching_weapon_wins(armor_aware, best_ranged_weapon_worth)) {
+        best_ranged_weapon_obj = OBJ_HANDLE_NULL;
+    }
+
     if (best_ranged_weapon_obj != OBJ_HANDLE_NULL) {
         best_item_obj = best_ranged_weapon_obj;
+    }
+
+    // CE (combat AI, milestone AI-1): commitment. The weapon already in hand
+    // stays unless the best scores clearly higher - and, when a weapon reaches
+    // the target, only one that reaches can stay.
+    if (armor_aware
+        && held_obj != OBJ_HANDLE_NULL
+        && best_item_obj != OBJ_HANDLE_NULL
+        && best_item_obj != held_obj
+        && held_worth > 0
+        && (best_ranged_weapon_obj == OBJ_HANDLE_NULL || held_reaches)) {
+        int best_worth = best_ranged_weapon_obj != OBJ_HANDLE_NULL ? best_ranged_weapon_worth : best_item_worth;
+        if ((int64_t)best_worth * 100 < (int64_t)held_worth * ITEM_WIELD_COMMIT_PERCENT) {
+            best_item_obj = held_obj;
+            kept = true;
+        }
+    }
+
+    // CE (review 2026-11-08, weapons-4): with nothing that hurts the target,
+    // the follower keeps what the player gave it - before the empty-gun last
+    // resort below, which would otherwise replace it.
+    if (follower_yields && best_item_obj == OBJ_HANDLE_NULL) {
+        best_item_obj = held_obj;
+        kept = true;
+    }
+
+    if (armor_aware && combat_observer_is_enabled()) {
+        char actor[COMBAT_OBSERVER_IDENTITY_SIZE];
+        char target[COMBAT_OBSERVER_IDENTITY_SIZE];
+        char previous[COMBAT_OBSERVER_IDENTITY_SIZE];
+        char chosen[COMBAT_OBSERVER_IDENTITY_SIZE];
+
+        combat_observer_object_id(critter_obj, actor);
+        combat_observer_object_id(target_obj, target);
+        combat_observer_object_id(held_obj, previous);
+        combat_observer_object_id(best_item_obj, chosen);
+        combat_observer_ai_weapon_chosen(actor, target, previous, chosen, kept,
+            (const int (*)[3])weighed, weighed_count,
+            (const int (*)[2])unaffordable, unaffordable_count);
+    }
+
+    if (best_item_obj == OBJ_HANDLE_NULL) {
+        best_item_obj = empty_gun_obj;
     }
 
     if (best_item_obj != OBJ_HANDLE_NULL) {
         item_wield_set(best_item_obj, inventory_location);
     } else if (inventory_location == ITEM_INV_LOC_WEAPON) {
-        sub_464C50(critter_obj, inventory_location);
+        item_unequip_location(critter_obj, inventory_location);
     }
 }
 
@@ -3030,7 +3685,7 @@ int item_location_get(int64_t obj)
 }
 
 // 0x465690
-int64_t sub_465690(int64_t obj, int inventory_location)
+int64_t item_inventory_find_in_location(int64_t obj, int inventory_location)
 {
     int cnt;
     int index;
@@ -3101,9 +3756,9 @@ int64_t item_ammo_obj(int64_t obj, int ammo_type)
     switch (obj_field_int32_get(obj, OBJ_F_TYPE)) {
     case OBJ_TYPE_PC:
     case OBJ_TYPE_NPC:
-        return obj_field_handle_get(obj, dword_5B32A0[ammo_type]);
+        return obj_field_handle_get(obj, item_ammo_type_to_field_tbl[ammo_type]);
     case OBJ_TYPE_CONTAINER:
-        return sub_462540(obj, dword_5B32B0[ammo_type], 0);
+        return item_find_by_proto(obj, item_ammo_type_to_proto_tbl[ammo_type], 0);
     default:
         return OBJ_HANDLE_NULL;
     }
@@ -3160,8 +3815,8 @@ bool item_ammo_transfer(int64_t from_obj, int64_t to_obj, int qty, int ammo_type
         }
     }
 
-    sub_466D60(from_obj);
-    sub_466D60(to_obj);
+    item_notify_inventory_changed(from_obj);
+    item_notify_inventory_changed(to_obj);
 
     return true;
 }
@@ -3171,7 +3826,7 @@ int64_t item_ammo_create(int quantity, int ammo_type, int64_t loc)
 {
     int64_t ammo_obj;
 
-    if (mp_object_create(dword_5B32B0[ammo_type], loc, &ammo_obj)) {
+    if (mp_object_create(item_ammo_type_to_proto_tbl[ammo_type], loc, &ammo_obj)) {
         obj_field_int32_set(ammo_obj, OBJ_F_AMMO_QUANTITY, quantity);
     }
 
@@ -3191,7 +3846,7 @@ size_t armor_coverage_type_get_name_length(int coverage_type)
 }
 
 // 0x465AE0
-bool sub_465AE0(int64_t a1, int64_t a2, tig_art_id_t* art_id_ptr)
+bool item_armor_critter_aid(int64_t a1, int64_t a2, tig_art_id_t* art_id_ptr)
 {
     tig_art_id_t current_aid;
     tig_art_id_t use_aid_fragment;
@@ -3350,7 +4005,10 @@ int item_weapon_range(int64_t item_id, int64_t critter_id)
     }
 
     magic_range_adj = obj_field_int32_get(item_id, OBJ_F_WEAPON_MAGIC_RANGE_ADJ);
-    return obj_field_int32_get(item_id, OBJ_F_WEAPON_RANGE) + item_adjust_magic(item_id, critter_id, magic_range_adj);
+    // CE (turn-based rebalance): a weapon's `rules/weapons.mes` Range replaces
+    // its base range; magic still adjusts it.
+    return weapon_rules_range(item_id, obj_field_int32_get(item_id, OBJ_F_WEAPON_RANGE))
+        + item_adjust_magic(item_id, critter_id, magic_range_adj);
 }
 
 // 0x465E90
@@ -3374,7 +4032,11 @@ int item_weapon_min_strength(int64_t item_obj, int64_t critter_obj)
         adj = item_adjust_magic(item_obj, critter_obj, adj);
     }
 
-    min_strength = obj_field_int32_get(item_obj, OBJ_F_WEAPON_MIN_STRENGTH) + adj;
+    // CE (turn-based rebalance): a weapon's `rules/weapons.mes` MinStrength
+    // replaces its base requirement; magic still adjusts it.
+    min_strength = weapon_rules_min_strength(item_obj,
+                       obj_field_int32_get(item_obj, OBJ_F_WEAPON_MIN_STRENGTH))
+        + adj;
     flags = obj_field_int32_get(item_obj, OBJ_F_WEAPON_FLAGS);
     if (critter_obj != OBJ_HANDLE_NULL
         && (flags & OWF_HAND_COUNT_FIXED) == 0) {
@@ -3408,15 +4070,18 @@ void item_weapon_damage(int64_t weapon_obj, int64_t critter_obj, int damage_type
 
     if (skill == SKILL_MELEE) {
         bonus_dam = stat_level_get(critter_obj, STAT_DAMAGE_BONUS);
-        v1 = sub_4C6510(critter_obj);
+        v1 = skill_melee_damage_percent_get(critter_obj);
     }
 
     if (weapon_obj != OBJ_HANDLE_NULL) {
         if (skill == SKILL_THROWING) {
             item_damage_min_max(weapon_obj, damage_type, &min_dam, &max_dam);
         } else {
-            min_dam = obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_DAMAGE_LOWER_IDX, damage_type);
-            max_dam = obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_DAMAGE_UPPER_IDX, damage_type);
+            // CE (turn-based rebalance): `rules/weapons.mes` Damage and Fatigue.
+            min_dam = weapon_rules_damage(weapon_obj, damage_type, false,
+                obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_DAMAGE_LOWER_IDX, damage_type));
+            max_dam = weapon_rules_damage(weapon_obj, damage_type, true,
+                obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_DAMAGE_UPPER_IDX, damage_type));
         }
     } else {
         unarmed_dam = 0;
@@ -3474,6 +4139,16 @@ void item_weapon_damage(int64_t weapon_obj, int64_t critter_obj, int damage_type
         }
     }
 
+    // CE (`firearm expertise`; zsogg, 2026-11-12): a gun's SkillDamage, the
+    // gunner's counterpart to the Strength bonus above - 70% of the Firearms
+    // level on a rifle or heavy gun, 45% on a special, rounded up.
+    if (damage_type == DAMAGE_TYPE_NORMAL && skill == SKILL_FIREARMS && weapon_obj != OBJ_HANDLE_NULL) {
+        int skill_dam = weapon_rules_skill_damage(weapon_obj, critter_obj);
+
+        min_dam += skill_dam;
+        max_dam += skill_dam;
+    }
+
     if (weapon_obj != OBJ_HANDLE_NULL && !a5) {
         if (obj_field_int32_get(weapon_obj, OBJ_F_TYPE) == OBJ_TYPE_WEAPON) {
             int adj = obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_MAGIC_DAMAGE_ADJ_IDX, damage_type);
@@ -3510,7 +4185,7 @@ int item_weapon_aoe_radius(int64_t obj)
         return 0;
     }
 
-    return sub_4502B0(mt_item_spell_to_magictech_spell(10000));
+    return magictech_aoe_radius_get(mt_item_spell_to_magictech_spell(10000));
 }
 
 // 0x466260
@@ -3595,7 +4270,7 @@ bool item_inventory_slots_has_room_for(int64_t item_obj, int64_t parent_obj, int
 
     num_rows = obj_field_int32_get(parent_obj, OBJ_F_TYPE) == OBJ_TYPE_CONTAINER ? 96 : 12;
 
-    if (sub_462410(item_obj, NULL) != -1) {
+    if (item_stack_fields_get(item_obj, NULL) != -1) {
         existing_item_obj = item_find_first_matching_prototype(parent_obj, item_obj);
         if (existing_item_obj != OBJ_HANDLE_NULL
             && existing_item_obj != item_obj) {
@@ -3657,7 +4332,7 @@ int item_check_insert(int64_t item_obj, int64_t parent_obj, int* inventory_locat
         }
     }
 
-    if (sub_462410(item_obj, NULL) != -1
+    if (item_stack_fields_get(item_obj, NULL) != -1
         && item_find_first_matching_prototype(parent_obj, item_obj) != OBJ_HANDLE_NULL) {
         inventory_location = 0;
     } else {
@@ -3705,14 +4380,14 @@ void item_insert(int64_t item_obj, int64_t parent_obj, int inventory_location)
         encumbrance_level = critter_encumbrance_level_get(parent_obj);
 
         if (item_obj_type == OBJ_TYPE_KEY_RING) {
-            sub_466AA0(parent_obj, item_obj);
+            item_key_ring_merge(parent_obj, item_obj);
         }
 
         inventory_num_fld = OBJ_F_CRITTER_INVENTORY_NUM;
         inventory_list_fld = OBJ_F_CRITTER_INVENTORY_LIST_IDX;
     }
 
-    stack_fld = sub_462410(item_obj, &qty_fld);
+    stack_fld = item_stack_fields_get(item_obj, &qty_fld);
     if (stack_fld != -1) {
         existing_item_obj = item_find_first_matching_prototype(parent_obj, item_obj);
         if (existing_item_obj != OBJ_HANDLE_NULL) {
@@ -3721,7 +4396,7 @@ void item_insert(int64_t item_obj, int64_t parent_obj, int inventory_location)
             obj_field_int32_set(existing_item_obj, qty_fld, existing_qty + qty);
 
             object_drop(item_obj, obj_field_int64_get(parent_obj, OBJ_F_LOCATION));
-            sub_466D60(parent_obj);
+            item_notify_inventory_changed(parent_obj);
             object_script_execute(parent_obj, item_obj, OBJ_HANDLE_NULL, SAP_INSERT_ITEM, 0);
             object_destroy(item_obj);
             return;
@@ -3756,15 +4431,21 @@ void item_insert(int64_t item_obj, int64_t parent_obj, int inventory_location)
         obj_field_int32_set(parent_obj, OBJ_F_NPC_FLAGS, npc_flags);
     }
 
-    sub_466D60(parent_obj);
+    item_notify_inventory_changed(parent_obj);
     object_script_execute(parent_obj, item_obj, OBJ_HANDLE_NULL, SAP_INSERT_ITEM, 0);
     mt_ai_notify_inventory_changed(parent_obj);
+
+    // CE (reload prototype session 2): `weapon swap cost` - a weapon entering
+    // the player's hand is charged here, once, if it is a swap.
+    if (inventory_location == ITEM_INV_LOC_WEAPON) {
+        combat_weapon_swap_entered(parent_obj, item_obj);
+    }
 
     if (player_is_local_pc_obj(parent_obj)) {
         ui_toggle_primary_button(UI_PRIMARY_BUTTON_INVENTORY, true);
 
         if (IS_HOTKEY_INV_LOC(inventory_location)) {
-            sub_460590(item_obj, inventory_location);
+            ui_assign_item_hotkey(item_obj, inventory_location);
         }
 
         ui_notify_item_inserted_or_removed(item_obj, false, inventory_location);
@@ -3772,28 +4453,28 @@ void item_insert(int64_t item_obj, int64_t parent_obj, int inventory_location)
 
     if (parent_obj_type != OBJ_TYPE_CONTAINER
         && item_obj_type == OBJ_TYPE_KEY) {
-        sub_466A00(parent_obj, item_obj);
+        item_key_ring_add(parent_obj, item_obj);
     }
 }
 
 // 0x466A00
-bool sub_466A00(int64_t a1, int64_t key_obj)
+bool item_key_ring_add(int64_t parent_obj, int64_t key_obj)
 {
     int64_t key_ring_obj;
 
-    key_ring_obj = item_find_key_ring(a1);
+    key_ring_obj = item_find_key_ring(parent_obj);
     if (key_ring_obj == OBJ_HANDLE_NULL) {
         return false;
     }
 
-    sub_466A50(key_obj, key_ring_obj);
-    sub_466BD0(key_ring_obj);
+    item_key_ring_absorb_key(key_obj, key_ring_obj);
+    item_key_ring_refresh_art(key_ring_obj);
 
     return true;
 }
 
 // 0x466A50
-void sub_466A50(int64_t key_obj, int64_t key_ring_obj)
+void item_key_ring_absorb_key(int64_t key_obj, int64_t key_ring_obj)
 {
     int index;
     int key_id;
@@ -3808,7 +4489,7 @@ void sub_466A50(int64_t key_obj, int64_t key_ring_obj)
 }
 
 // 0x466AA0
-void sub_466AA0(int64_t critter_obj, int64_t a2)
+void item_key_ring_merge(int64_t critter_obj, int64_t incoming_key_ring_obj)
 {
     int64_t key_ring_obj;
     int cnt;
@@ -3819,31 +4500,31 @@ void sub_466AA0(int64_t critter_obj, int64_t a2)
     key_ring_obj = item_find_key_ring(critter_obj);
     if (key_ring_obj != OBJ_HANDLE_NULL) {
         index = obj_arrayfield_length_get(key_ring_obj, OBJ_F_KEY_RING_LIST_IDX);
-        cnt = obj_arrayfield_length_get(a2, OBJ_F_KEY_RING_LIST_IDX);
+        cnt = obj_arrayfield_length_get(incoming_key_ring_obj, OBJ_F_KEY_RING_LIST_IDX);
         while (cnt > 0) {
-            key_id = obj_arrayfield_uint32_get(a2, OBJ_F_KEY_RING_LIST_IDX, cnt - 1);
-            obj_arrayfield_length_set(a2, OBJ_F_KEY_RING_LIST_IDX, cnt - 1);
+            key_id = obj_arrayfield_uint32_get(incoming_key_ring_obj, OBJ_F_KEY_RING_LIST_IDX, cnt - 1);
+            obj_arrayfield_length_set(incoming_key_ring_obj, OBJ_F_KEY_RING_LIST_IDX, cnt - 1);
             obj_arrayfield_uint32_set(key_ring_obj, OBJ_F_KEY_RING_LIST_IDX, index++, key_id);
             cnt--;
         }
 
-        sub_466BD0(key_ring_obj);
-        sub_466BD0(a2);
+        item_key_ring_refresh_art(key_ring_obj);
+        item_key_ring_refresh_art(incoming_key_ring_obj);
     } else {
         cnt = obj_field_int32_get(critter_obj, OBJ_F_CRITTER_INVENTORY_NUM);
         while (cnt > 0) {
             item_obj = obj_arrayfield_handle_get(critter_obj, OBJ_F_CRITTER_INVENTORY_LIST_IDX, cnt - 1);
             if (obj_field_int32_get(item_obj, OBJ_F_TYPE) == OBJ_TYPE_KEY) {
-                sub_466A50(item_obj, a2);
+                item_key_ring_absorb_key(item_obj, incoming_key_ring_obj);
             }
             cnt--;
         }
-        sub_466BD0(a2);
+        item_key_ring_refresh_art(incoming_key_ring_obj);
     }
 }
 
 // 0x466BD0
-void sub_466BD0(int64_t key_ring_obj)
+void item_key_ring_refresh_art(int64_t key_ring_obj)
 {
     tig_art_id_t aid;
 
@@ -3857,7 +4538,7 @@ void sub_466BD0(int64_t key_ring_obj)
 }
 
 // 0x466D60
-void sub_466D60(int64_t obj)
+void item_notify_inventory_changed(int64_t obj)
 {
     if (obj == OBJ_HANDLE_NULL) {
         return;
@@ -3866,7 +4547,7 @@ void sub_466D60(int64_t obj)
     anim_speed_recalc(obj);
 
     if (player_is_local_pc_obj(obj)) {
-        sub_4605D0();
+        ui_refresh_counters();
     }
 
     ui_update_inven(obj);
@@ -3883,7 +4564,7 @@ int item_check_remove(int64_t obj)
 
     inventory_location = item_inventory_location_get(obj);
     if (IS_WEAR_INV_LOC(inventory_location)) {
-        return sub_465010(obj);
+        return item_check_remove_worn(obj);
     }
 
     return ITEM_CANNOT_OK;
@@ -3903,20 +4584,20 @@ void item_remove(int64_t item_obj)
 }
 
 // 0x466E50
-void sub_466E50(int64_t obj, int64_t loc)
+void item_drop_at_loc(int64_t obj, int64_t loc)
 {
     if (tig_net_is_active()
         && !tig_net_is_host()) {
         Packet27 pkt;
 
         pkt.type = 27;
-        sub_4F0640(obj, &(pkt.oid));
+        mp_obj_to_oid(obj, &(pkt.oid));
         pkt.loc = loc;
         tig_net_send_app_all(&pkt, sizeof(pkt));
         return;
     }
 
-    if (!sub_466EF0(obj, loc)) {
+    if (!item_insert_into_junk_pile(obj, loc)) {
         object_drop(obj, loc);
     }
 
@@ -3924,7 +4605,7 @@ void sub_466E50(int64_t obj, int64_t loc)
 }
 
 // 0x466EF0
-bool sub_466EF0(int64_t obj, int64_t loc)
+bool item_insert_into_junk_pile(int64_t obj, int64_t loc)
 {
     ObjectList objects;
     ObjectNode* node;
@@ -3935,7 +4616,7 @@ bool sub_466EF0(int64_t obj, int64_t loc)
     object_list_location(loc, OBJ_TM_CONTAINER, &objects);
     node = objects.head;
     while (node != NULL) {
-        if (sub_49B290(node->obj) == BP_JUNK_PILE) {
+        if (proto_get_description(node->obj) == BP_JUNK_PILE) {
             inventory_location = item_find_free_inv_loc_for_insertion(obj, node->obj);
             if (inventory_location != -1) {
                 item_insert(obj, node->obj, inventory_location);
@@ -4109,9 +4790,9 @@ void item_perform_identify_service(int64_t item_obj, int64_t npc_obj, int64_t pc
         PacketPerformIdentifyService pkt;
 
         pkt.type = 125;
-        sub_4F0640(item_obj, &(pkt.item_oid));
-        sub_4F0640(npc_obj, &(pkt.npc_oid));
-        sub_4F0640(pc_obj, &(pkt.pc_oid));
+        mp_obj_to_oid(item_obj, &(pkt.item_oid));
+        mp_obj_to_oid(npc_obj, &(pkt.npc_oid));
+        mp_obj_to_oid(pc_obj, &(pkt.pc_oid));
         pkt.cost = cost;
         tig_net_send_app_all(&pkt, sizeof(pkt));
         return;
@@ -4123,11 +4804,11 @@ void item_perform_identify_service(int64_t item_obj, int64_t npc_obj, int64_t pc
 
     item_gold_transfer(pc_obj, npc_obj, cost, OBJ_HANDLE_NULL);
 
-    sub_4EE3A0(pc_obj, item_obj);
+    mp_ui_examine_object(pc_obj, item_obj);
 }
 
 // 0x467520
-void sub_467520(int64_t obj)
+void item_drop_hotkeyed_items(int64_t obj)
 {
     int cnt;
     int index;
@@ -4255,15 +4936,15 @@ void item_equipped(int64_t item_obj, int64_t parent_obj, int inventory_location)
     switch (inventory_location) {
     case ITEM_INV_LOC_WEAPON:
     case ITEM_INV_LOC_SHIELD:
-        aid = sub_465020(parent_obj);
+        aid = item_wield_art_id(parent_obj);
         object_set_current_aid(parent_obj, aid);
 
         if (player_is_local_pc_obj(parent_obj)) {
-            sub_4605D0();
+            ui_refresh_counters();
         }
         break;
     case ITEM_INV_LOC_ARMOR:
-        if (sub_465AE0(item_obj, parent_obj, &aid)) {
+        if (item_armor_critter_aid(item_obj, parent_obj, &aid)) {
             object_set_current_aid(parent_obj, aid);
         }
         break;
@@ -4288,16 +4969,22 @@ void item_force_remove(int64_t item_obj, int64_t parent_obj)
     int idx;
     int inventory_location;
 
-    dword_5E8820 = false;
+    item_force_remove_failed = false;
+
+    // CE (reload prototype session 2): `weapon swap cost` remembers the weapon
+    // that last left the player's hand, so putting it back is not a swap.
+    if (item_inventory_location_get(item_obj) == ITEM_INV_LOC_WEAPON) {
+        combat_weapon_swap_left(parent_obj, item_obj);
+    }
 
     if (item_parent(item_obj, &actual_parent_obj)) {
         if (actual_parent_obj != parent_obj) {
-            dword_5E8820 = true;
+            item_force_remove_failed = true;
             tig_debug_printf("Warning: item_force_remove called on item with different parent.\n");
         }
         is_pc = player_is_local_pc_obj(parent_obj);
     } else {
-        dword_5E8820 = true;
+        item_force_remove_failed = true;
         tig_debug_printf("Warning: item_force_remove called on item that doesn't think it has a parent.\n");
     }
 
@@ -4309,7 +4996,7 @@ void item_force_remove(int64_t item_obj, int64_t parent_obj)
         inventory_num_fld = OBJ_F_CONTAINER_INVENTORY_NUM;
         inventory_list_fld = OBJ_F_CONTAINER_INVENTORY_LIST_IDX;
     } else {
-        stack_fld = sub_462410(item_obj, NULL);
+        stack_fld = item_stack_fields_get(item_obj, NULL);
         if (stack_fld != -1) {
             obj_field_handle_set(parent_obj, stack_fld, OBJ_HANDLE_NULL);
         }
@@ -4327,7 +5014,7 @@ void item_force_remove(int64_t item_obj, int64_t parent_obj)
     }
 
     if (idx >= cnt) {
-        dword_5E8820 = true;
+        item_force_remove_failed = true;
         tig_debug_printf("Item: item_force_remove: ERROR: Couldn't match object in parent!\n");
         return;
     }
@@ -4344,7 +5031,7 @@ void item_force_remove(int64_t item_obj, int64_t parent_obj)
     obj_arrayfield_length_set(parent_obj, inventory_list_fld, cnt);
     obj_field_int32_set(parent_obj, inventory_num_fld, cnt);
 
-    if (!dword_5E8820) {
+    if (!item_force_remove_failed) {
         obj_field_int32_set(item_obj, OBJ_F_ITEM_INV_LOCATION, -1);
     }
 
@@ -4352,7 +5039,7 @@ void item_force_remove(int64_t item_obj, int64_t parent_obj)
         item_unequipped(item_obj, parent_obj, inventory_location);
     } else if (IS_HOTKEY_INV_LOC(inventory_location)) {
         if (is_pc) {
-            sub_460540(inventory_location - 2000);
+            ui_clear_hotkey(inventory_location - 2000);
         }
     }
 
@@ -4365,7 +5052,7 @@ void item_force_remove(int64_t item_obj, int64_t parent_obj)
 
     if (parent_type == OBJ_TYPE_CONTAINER) {
         if (!item_editor && item_decay_process_cnt > 0) {
-            sub_463540(parent_obj);
+            item_junk_pile_collapse(parent_obj);
         }
     } else {
         critter_encumbrance_level_recalc(parent_obj, encubmrance_level);
@@ -4376,7 +5063,7 @@ void item_force_remove(int64_t item_obj, int64_t parent_obj)
         }
     }
 
-    sub_466D60(parent_obj);
+    item_notify_inventory_changed(parent_obj);
     object_script_execute(parent_obj, item_obj, OBJ_HANDLE_NULL, SAP_REMOVE_ITEM, 0);
 
     if (is_pc) {
@@ -4392,15 +5079,15 @@ void item_unequipped(int64_t item_obj, int64_t parent_obj, int inventory_locatio
     switch (inventory_location) {
     case ITEM_INV_LOC_WEAPON:
     case ITEM_INV_LOC_SHIELD:
-        aid = sub_465020(parent_obj);
+        aid = item_wield_art_id(parent_obj);
         object_set_current_aid(parent_obj, aid);
 
         if (player_is_local_pc_obj(parent_obj)) {
-            sub_4605D0();
+            ui_refresh_counters();
         }
         break;
     case ITEM_INV_LOC_ARMOR:
-        if (sub_465AE0(OBJ_HANDLE_NULL, parent_obj, &aid)) {
+        if (item_armor_critter_aid(OBJ_HANDLE_NULL, parent_obj, &aid)) {
             object_set_current_aid(parent_obj, aid);
         }
         break;
@@ -4412,12 +5099,20 @@ void item_unequipped(int64_t item_obj, int64_t parent_obj, int inventory_locatio
 }
 
 // 0x467E70
-bool sub_467E70(void)
+// Reads *and clears* the flag `item_force_remove` sets when a removal went
+// wrong - wrong parent, no parent, or the item was not in the parent's list.
+// The disposal loops ask this after every removal and only drop an item whose
+// removal actually succeeded, which is what stops a half-removed item being
+// duplicated onto the ground.
+//
+// NOTE: The clear is belt-and-braces in the original too - `item_force_remove`
+// already resets the flag on entry, so no caller can observe a stale true.
+bool item_force_remove_failed_get(void)
 {
     bool ret;
 
-    ret = dword_5E8820;
-    dword_5E8820 = false;
+    ret = item_force_remove_failed;
+    item_force_remove_failed = false;
 
     return ret;
 }
@@ -4518,7 +5213,7 @@ bool item_can_decay(int64_t obj)
     }
 
     return !item_parent(obj, &owner_obj)
-        || sub_49B290(owner_obj) == BP_JUNK_PILE;
+        || proto_get_description(owner_obj) == BP_JUNK_PILE;
 }
 
 // 0x468090
@@ -4536,8 +5231,8 @@ bool item_decay(int64_t obj, int ms)
 
     timeevent.type = TIMEEVENT_TYPE_ITEM_DECAY;
     timeevent.params[0].object_value = obj;
-    timeevent.params[1].integer_value = sub_45A7F0();
-    sub_45A950(&datetime, ms);
+    timeevent.params[1].integer_value = timeevent_game_seconds_get();
+    datetime_from_milliseconds(&datetime, ms);
     return timeevent_add_delay(&timeevent, &datetime);
 }
 

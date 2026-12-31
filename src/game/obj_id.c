@@ -7,11 +7,11 @@
 #include "game/map.h"
 #include "game/object.h"
 
-static bool sub_4E67A0(TigGuid* guid, const char* str);
-static bool sub_4E6970(ObjectID_P* p, const char* str);
-static bool sub_4E6A60(int* value_ptr, const char* str);
-static bool sub_4E6AA0(int* value_ptr, const char* str, size_t length);
-static bool sub_4E6B00(char* dst, const char* src, size_t length);
+static bool objid_g_from_str(TigGuid* guid, const char* str);
+static bool objid_p_from_str(ObjectID_P* p, const char* str);
+static bool objid_a_from_str(int* value_ptr, const char* str);
+static bool objid_parse_hex(int* value_ptr, const char* str, size_t length);
+static bool objid_copy_hex(char* dst, const char* src, size_t length);
 
 // 0x4E62A0
 void objid_create_guid(ObjectID* oid)
@@ -90,12 +90,35 @@ bool objid_is_equal(ObjectID a, ObjectID b)
     return false;
 }
 
-// 0x4E6540
-ObjectID sub_4E6540(int a1)
+/**
+ * Wraps a plain int as an OID_TYPE_A ObjectID - the permanent-numeric-id
+ * flavor used for prototypes (description + 20, see
+ * `proto_description_to_oid`) and other statically numbered objects.
+ *
+ * NOTE: Only `type` and `d.a` are set; the rest of the 24-byte union keeps
+ * whatever the stack held. That reaches disk - `proto_save` writes the whole
+ * ObjectID into every `.pro` - so two engine-written prototypes of the same
+ * description differ in ~10 bytes of padding. Faithful: the original builds
+ * the same 24-byte stack slot, sets only the type word and the id dword, and
+ * copies all six dwords out.
+ *
+ *     4e6540: sub  esp,0x18                  ; 24-byte ObjectID, uninitialized
+ *     4e6548: mov  DWORD PTR [esp+0xc],eax   ; d.a = num
+ *     4e655c: mov  WORD PTR [esp+0x8],0x1    ; type = OID_TYPE_A
+ *     4e6563: rep movs                        ; ... all 24 bytes copied out
+ *
+ * Consequence for modding: **a `.pro` cannot be pinned by hash** if it was
+ * cloned from an engine-written donor, because the donor's padding changes
+ * whenever `proto_recreate_missing` rebuilds it. Compare the decoded fields
+ * instead - `modkit doctor` does. See MODDING-NOTES.md.
+ *
+ * 0x4E6540
+ */
+ObjectID objid_create_a(int num)
 {
     ObjectID oid;
     oid.type = OID_TYPE_A;
-    oid.d.a = a1;
+    oid.d.a = num;
     return oid;
 }
 
@@ -119,9 +142,19 @@ void objid_id_to_str(char* buffer, ObjectID oid)
     case OID_TYPE_GUID:
         snprintf(buffer, OID_STR_LEN,
             "G_%08X_%04X_%04X_%02X%02X_%02X%02X%02X%02X%02X%02X",
-            (oid.d.g.data[0] << 24) | (oid.d.g.data[1] << 16) | (oid.d.g.data[2] << 8) | oid.d.g.data[3],
-            (oid.d.g.data[4] << 8) | oid.d.g.data[5],
-            (oid.d.g.data[6] << 8) | oid.d.g.data[7],
+            // FIX (porting bug #298): the first three fields are the GUID's
+            // little-endian dword and words (0x4e65eb reads the dword at d+0,
+            // 0x4e65da/0x4e65d5 the words at d+4/d+6), as the shipped
+            // `G_6DAE2D90_6C4D_11D4_...mob` names bytes `90 2d ae 6d 4d 6c d4
+            // 11`; CE printed them big-endian, a name no shipped file has.
+            //
+            // The bytes promote to `int`, so a high byte of 0x80 or above
+            // would shift into the sign bit - undefined, and fatal under the
+            // sanitizer preset. `%08X` wants an unsigned anyway.
+            ((unsigned int)oid.d.g.data[3] << 24) | ((unsigned int)oid.d.g.data[2] << 16)
+                | ((unsigned int)oid.d.g.data[1] << 8) | oid.d.g.data[0],
+            (oid.d.g.data[5] << 8) | oid.d.g.data[4],
+            (oid.d.g.data[7] << 8) | oid.d.g.data[6],
             oid.d.g.data[8],
             oid.d.g.data[9],
             oid.d.g.data[10],
@@ -151,7 +184,7 @@ bool objid_id_from_str(ObjectID* oid, const char* str)
     switch (str[0]) {
     case 'A':
         temp_oid.type = OID_TYPE_A;
-        if (!sub_4E6A60(&(temp_oid.d.a), str)) {
+        if (!objid_a_from_str(&(temp_oid.d.a), str)) {
             return false;
         }
         break;
@@ -160,7 +193,7 @@ bool objid_id_from_str(ObjectID* oid, const char* str)
         break;
     case 'G':
         temp_oid.type = OID_TYPE_GUID;
-        if (!sub_4E67A0(&(temp_oid.d.g), str)) {
+        if (!objid_g_from_str(&(temp_oid.d.g), str)) {
             return false;
         }
         break;
@@ -172,7 +205,7 @@ bool objid_id_from_str(ObjectID* oid, const char* str)
         break;
     case 'P':
         temp_oid.type = OID_TYPE_P;
-        if (!sub_4E6970(&(temp_oid.d.p), str)) {
+        if (!objid_p_from_str(&(temp_oid.d.p), str)) {
             return false;
         }
         break;
@@ -186,78 +219,87 @@ bool objid_id_from_str(ObjectID* oid, const char* str)
 }
 
 // 0x4E67A0
-bool sub_4E67A0(TigGuid* guid, const char* str)
+bool objid_g_from_str(TigGuid* guid, const char* str)
 {
     int value;
 
     if (str[0] != 'G' || str[1] != '_') return false;
     str += 2;
 
-    if (!sub_4E6AA0(&value, str, 8)) return false;
-    guid->data[0] = (value >> 24) & 0xFF;
-    guid->data[1] = (value >> 16) & 0xFF;
-    guid->data[2] = (value >> 8) & 0xFF;
-    guid->data[3] = value & 0xFF;
+    // FIX (porting bug #298): the fields are stored little-endian, a dword
+    // and two words (0x4e67e2 mov [edi],ecx; 0x4e680e and 0x4e683c the
+    // words at +4 and +6), the reverse of objid_id_to_str; CE stored them
+    // big-endian, so a name in the original's form matched no object.
+    if (!objid_parse_hex(&value, str, 8)) return false;
+    guid->data[0] = value & 0xFF;
+    guid->data[1] = (value >> 8) & 0xFF;
+    guid->data[2] = (value >> 16) & 0xFF;
+    guid->data[3] = (value >> 24) & 0xFF;
     str += 8;
 
     if (str[0] != '_') return false;
     str++;
 
-    if (!sub_4E6AA0(&value, str, 4)) return false;
-    guid->data[4] = (value >> 8) & 0xFF;
-    guid->data[5] = value & 0xFF;
+    if (!objid_parse_hex(&value, str, 4)) return false;
+    guid->data[4] = value & 0xFF;
+    guid->data[5] = (value >> 8) & 0xFF;
     str += 4;
 
     if (str[0] != '_') return false;
     str++;
 
-    if (!sub_4E6AA0(&value, str, 4)) return false;
-    guid->data[6] = (value >> 8) & 0xFF;
-    guid->data[7] = value & 0xFF;
+    if (!objid_parse_hex(&value, str, 4)) return false;
+    guid->data[6] = value & 0xFF;
+    guid->data[7] = (value >> 8) & 0xFF;
     str += 4;
 
     if (str[0] != '_') return false;
     str++;
 
-    if (!sub_4E6AA0(&value, str, 2)) return false;
+    if (!objid_parse_hex(&value, str, 2)) return false;
     guid->data[8] = value;
     str += 2;
 
-    if (!sub_4E6AA0(&value, str, 2)) return false;
+    if (!objid_parse_hex(&value, str, 2)) return false;
     guid->data[9] = value;
     str += 2;
 
     if (str[0] != '_') return false;
     str++;
 
-    if (!sub_4E6AA0(&value, str, 2)) return false;
+    if (!objid_parse_hex(&value, str, 2)) return false;
     guid->data[10] = value;
     str += 2;
 
-    if (!sub_4E6AA0(&value, str, 2)) return false;
+    if (!objid_parse_hex(&value, str, 2)) return false;
     guid->data[11] = value;
     str += 2;
 
-    if (!sub_4E6AA0(&value, str, 2)) return false;
+    if (!objid_parse_hex(&value, str, 2)) return false;
     guid->data[12] = value;
     str += 2;
 
-    if (!sub_4E6AA0(&value, str, 2)) return false;
+    if (!objid_parse_hex(&value, str, 2)) return false;
     guid->data[13] = value;
     str += 2;
 
-    if (!sub_4E6AA0(&value, str, 2)) return false;
+    if (!objid_parse_hex(&value, str, 2)) return false;
     guid->data[14] = value;
     str += 2;
 
-    if (!sub_4E6AA0(&value, str, 2)) return false;
+    if (!objid_parse_hex(&value, str, 2)) return false;
     guid->data[15] = value;
 
     return true;
 }
 
 // 0x4E6970
-bool sub_4E6970(ObjectID_P* p, const char* str)
+//
+// FIX (porting bug #28): an earlier transcription skipped the `_` separators
+// when parsing `P_...` ids - it advanced 8 hex digits per field without
+// checking or consuming the `_` between them, so every field after the first
+// read its neighbour's digits and the id never resolved.
+bool objid_p_from_str(ObjectID_P* p, const char* str)
 {
     int x;
     int y;
@@ -269,30 +311,33 @@ bool sub_4E6970(ObjectID_P* p, const char* str)
     }
 
     str += 2;
-    if (!sub_4E6AA0(&x, str, 8)) {
+    if (!objid_parse_hex(&x, str, 8)) {
         return false;
     }
 
     str += 8;
     if (str[0] != '_') return false;
-    if (!sub_4E6AA0(&y, str, 8)) return false;
+    str++;
+    if (!objid_parse_hex(&y, str, 8)) return false;
     p->location = location_make(x, y);
 
     str += 8;
     if (str[0] != '_') return false;
-    if (!sub_4E6AA0(&temp_id, str, 8)) return false;
+    str++;
+    if (!objid_parse_hex(&temp_id, str, 8)) return false;
     p->temp_id = temp_id;
 
     str += 8;
     if (str[0] != '_') return false;
-    if (!sub_4E6AA0(&map, str, 8)) return false;
+    str++;
+    if (!objid_parse_hex(&map, str, 8)) return false;
     p->map = map;
 
     return true;
 }
 
 // 0x4E6A60
-bool sub_4E6A60(int* value_ptr, const char* str)
+bool objid_a_from_str(int* value_ptr, const char* str)
 {
     int value;
 
@@ -300,7 +345,7 @@ bool sub_4E6A60(int* value_ptr, const char* str)
         return false;
     }
 
-    if (!sub_4E6AA0(&value, str + 2, 8)) {
+    if (!objid_parse_hex(&value, str + 2, 8)) {
         return false;
     }
 
@@ -309,13 +354,13 @@ bool sub_4E6A60(int* value_ptr, const char* str)
 }
 
 // 0x4E6AA0
-bool sub_4E6AA0(int* value_ptr, const char* str, size_t length)
+bool objid_parse_hex(int* value_ptr, const char* str, size_t length)
 {
     char temp[12];
     char* end;
     int value;
 
-    if (!sub_4E6B00(temp, str, length)) {
+    if (!objid_copy_hex(temp, str, length)) {
         return false;
     }
 
@@ -328,8 +373,12 @@ bool sub_4E6AA0(int* value_ptr, const char* str, size_t length)
     return true;
 }
 
+// FIX: every character is checked; the original tests src[0] on each pass
+// (0x4e6b1c reads [ebp], which never advances), so only the first digit was
+// validated and strtoul judged the rest.
+//
 // 0x4E6B00
-bool sub_4E6B00(char* dst, const char* src, size_t length)
+bool objid_copy_hex(char* dst, const char* src, size_t length)
 {
     size_t index;
 

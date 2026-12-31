@@ -9,19 +9,25 @@
 #include "game/antiteleport.h"
 #include "game/area.h"
 #include "game/combat.h"
+#include "game/combat_observer.h"
+#include "game/crit_effects.h"
+#include "game/crit_guard.h"
 #include "game/critter.h"
 #include "game/descriptions.h"
 #include "game/effect.h"
 #include "game/fate.h"
+#include "game/feature.h"
 #include "game/gsound.h"
 #include "game/item.h"
 #include "game/light_scheme.h"
+#include "game/location.h"
 #include "game/map.h"
 #include "game/mes.h"
 #include "game/mp_utils.h"
 #include "game/mt_ai.h"
 #include "game/mt_item.h"
 #include "game/multiplayer.h"
+#include "game/obj_pool.h"
 #include "game/obj_private.h"
 #include "game/object.h"
 #include "game/path.h"
@@ -30,12 +36,15 @@
 #include "game/random.h"
 #include "game/reaction.h"
 #include "game/resistance.h"
+#include "game/rt_budget.h"
 #include "game/script.h"
 #include "game/sector.h"
 #include "game/spell.h"
+#include "game/spell_rules.h"
 #include "game/stat.h"
 #include "game/target.h"
 #include "game/teleport.h"
+#include "game/tf.h"
 #include "game/tile.h"
 #include "game/tile_script.h"
 #include "game/timeevent.h"
@@ -56,14 +65,14 @@ typedef struct MagicTechSummonTable {
 
 static bool magictech_run_info_save(MagicTechRunInfo* run_info, TigFile* stream);
 static bool magictech_run_info_load(MagicTechRunInfo* run_info, TigFile* stream);
-static bool sub_44FE30(int a1, const char* path, int a3);
-static bool sub_44FFA0(int a1, const char* a2, int a3);
-static void sub_450090(mes_file_handle_t msg_file, MagicTechInfo* info, int num, int magictech);
-static void sub_4501D0(mes_file_handle_t msg_file, MagicTechInfo* info, int num, int magictech);
-static void sub_450240(void);
-static bool sub_4507D0(int64_t obj, int magictech);
-static int sub_450B90(int64_t obj);
-static void sub_450C10(int64_t obj, unsigned int flags);
+static bool magictech_load_spell_list(int a1, const char* path, int a3);
+static bool magictech_effects_load_all(int a1, const char* a2, int a3);
+static void magictech_load_spell(mes_file_handle_t msg_file, MagicTechInfo* info, int num, int magictech);
+static void magictech_load_spell_effects(mes_file_handle_t msg_file, MagicTechInfo* info, int num, int magictech);
+static void magictech_spell_components_free(void);
+static bool magictech_charge_spell_fatigue(int64_t obj, int magictech);
+static int magictech_maintain_capacity_get(int64_t obj);
+static void magictech_spell_flags_add(int64_t obj, unsigned int flags);
 static void magictech_process(void);
 static void MTComponentAGoal_ProcFunc(void);
 static void MTComponentAGoalTerminate_ProcFunc(void);
@@ -87,67 +96,70 @@ static void magictech_pick_proto_from_list(ObjectID* oid, int list);
 static void MTComponentTerminate_ProcFunc(void);
 static void MTComponentTestNBranch_ProcFunc(void);
 static void MTComponentTrait_ProcFunc(void);
-static void sub_452CD0(int64_t obj, tig_art_id_t art_id);
+static void magictech_polymorph_apply_art(int64_t obj, tig_art_id_t art_id);
 static void MTComponentTraitIdx_ProcFunc(void);
 static void MTComponentTrait64_ProcFunc(void);
 static void MTComponentUse_ProcFunc(void);
 static void MTComponentNoop_ProcFunc(void);
 static void MTComponentEnvFlag_ProcFunc(void);
-static bool sub_452F20(void);
-static bool sub_4532F0(int64_t obj, int magictech);
-static bool sub_453370(int64_t obj, int magictech, int a3);
-static bool sub_453410(int mt_id, int spell, int64_t obj, int* other_mt_id_ptr);
-static void sub_4534E0(MagicTechRunInfo* run_info);
-static void sub_453630(void);
-static bool sub_453710(void);
-static bool sub_4537B0(void);
-static void sub_453D40(void);
-static void sub_453EE0(void);
-static void sub_453F20(int64_t a1, int64_t a2);
-static void sub_453FA0(void);
-static bool sub_4545E0(MagicTechRunInfo* run_info);
-static bool sub_454700(int64_t source_loc, int64_t target_loc, int64_t target_obj, int spell);
-static void sub_454790(TimeEvent* timeevent, int a2, int a3, DateTime* datetime);
-static bool sub_4547F0(TimeEvent* timeevent, DateTime* datetime);
-static bool sub_4548D0(TimeEvent* timeevent, DateTime* a2, DateTime* a3);
-static int sub_455100(int64_t obj, int fld, unsigned int a3, bool a4);
-static bool sub_4551C0(int64_t a1, int64_t a2, int64_t a3);
-static void sub_455250(MagicTechRunInfo* run_info, DateTime* datetime);
-static void sub_455350(int64_t obj, int64_t target_loc);
-static void sub_4554B0(MagicTechRunInfo* run_info, int64_t obj);
-static bool sub_455550(TargetContext* target_ctx, MagicTechRunInfo* run_info);
-static void sub_455710(void);
-static void magictech_id_new_lock(MagicTechRunInfo** lock_ptr);
-static bool sub_455820(MagicTechRunInfo* run_info);
+static bool magictech_process_upkeep(void);
+static bool magictech_charge_maintain_fatigue(int64_t obj, int magictech);
+static bool magictech_charge_maintain_fatigue_pct(int64_t obj, int magictech, int a3);
+static bool magictech_run_duplicate_find(int mt_id, int spell, int64_t obj, int* other_mt_id_ptr);
+static void magictech_cancel_conflicting_runs(MagicTechRunInfo* run_info);
+static void magictech_cur_target_ctx_init(void);
+static bool magictech_source_anti_magic_check(void);
+static bool magictech_resistance_roll(void);
+static void magictech_apply_aoe_target(void);
+static void magictech_register_cur_attack(void);
+static void magictech_register_attack(int64_t a1, int64_t a2);
+static void magictech_run_advance(void);
+static bool magictech_maintain_capacity_check(MagicTechRunInfo* run_info);
+static int magictech_maintained_count(int64_t parent_obj);
+static bool magictech_target_in_range(int64_t source_loc, int64_t target_loc, int64_t target_obj, int spell);
+static void magictech_setup_maintain_timeevent(TimeEvent* timeevent, int a2, int a3, DateTime* datetime);
+static bool magictech_maintain_schedule(TimeEvent* timeevent, DateTime* datetime);
+static bool magictech_timeevent_ensure_scheduled(TimeEvent* timeevent, DateTime* a2, DateTime* a3);
+static int magictech_spell_flag_effect_count(int64_t obj, int fld, unsigned int a3, bool a4);
+static bool magictech_can_unlock(int64_t a1, int64_t a2, int64_t a3);
+static void magictech_duration_adjust(MagicTechRunInfo* run_info, DateTime* datetime);
+static void magictech_teleport_move(int64_t obj, int64_t target_loc);
+static void magictech_summoned_obj_add(MagicTechRunInfo* run_info, int64_t obj);
+static bool magictech_target_shield_check(TargetContext* target_ctx, MagicTechRunInfo* run_info);
+static void magictech_run_info_clear_all(void);
+static void magictech_summons_record(int64_t summoner_obj, int64_t summon_obj);
+static void magictech_summons_clear(void);
+static bool magictech_id_new_lock(MagicTechRunInfo** lock_ptr);
+static bool magictech_run_info_validate(MagicTechRunInfo* run_info);
 static void magictech_id_free_lock(int mt_id);
-static void sub_455960(MagicTechRunInfo* run_info);
-static void sub_4559E0(MagicTechRunInfo* run_info);
-static void sub_455C30(MagicTechInvocation* mt_invocation);
-static bool sub_456430(int64_t a1, int64_t a2, MagicTechInfo* magictech);
+static void magictech_run_info_release(MagicTechRunInfo* run_info);
+static void magictech_run_info_clear(MagicTechRunInfo* run_info);
+static void magictech_invocation_process(MagicTechInvocation* mt_invocation);
+static bool magictech_disallowed_flags_check(int64_t a1, int64_t a2, MagicTechInfo* magictech);
 static void magictech_preload_art(MagicTechRunInfo* run_info);
-static void sub_457030(int mt_id, int action);
-static bool sub_4570E0(TimeEvent* timeevent);
-static void sub_457270(int mt_id);
-static void sub_457530(int mt_id);
-static void sub_457580(MagicTechInfo* info, int magictech);
+static void magictech_run_action_in_callback(int mt_id, int action);
+static bool magictech_timeevent_matches_current(TimeEvent* timeevent);
+static void magictech_end(int mt_id);
+static void magictech_clear_run_source(int mt_id);
+static void magictech_spell_info_init(MagicTechInfo* info, int magictech);
 static void magictech_build_aoe_info(MagicTechInfo* info, char* str);
-static void sub_4578F0(MagicTechInfo* info, char* str);
-static void sub_457B20(MagicTechInfo* info, char* str);
-static void sub_457D00(MagicTechInfo* info, char* str);
+static void magictech_build_spell_stats(MagicTechInfo* info, char* str);
+static void magictech_build_spell_anim_info(MagicTechInfo* info, char* str);
+static void magictech_build_spell_conflict_info(MagicTechInfo* info, char* str);
 static void magictech_build_ai_info(MagicTechInfo* info, char* str);
 static void magictech_build_effect_info(MagicTechInfo* info, char* str);
 static bool magictech_find_first(int64_t obj, int* mt_id_ptr);
 static bool magictech_find_next(int64_t obj, int* mt_id_ptr);
-static bool sub_459290(int64_t obj, int spell, int* index_ptr);
-static void sub_459490(int mt_id);
-static bool sub_4594D0(TimeEvent* timeevent);
+static bool magictech_find_by_spell(int64_t obj, int spell, int* index_ptr);
+static void magictech_timeevent_maintain_process(int mt_id);
+static bool magictech_reschedule_timeevent_match(TimeEvent* timeevent);
 static bool magictech_recharge_timeevent_schedule(int64_t item_obj, int mana_cost, bool add);
 static bool magictech_recharge_timeevent_add(TimeEvent* timeevent);
-static void sub_45A480(MagicTechRunInfo* run_info);
-static void sub_45A760(int64_t obj, const char* msg);
+static void magictech_run_info_destroy(MagicTechRunInfo* run_info);
+static void magictech_debug_print_obj(int64_t obj, const char* msg);
 
 // 0x596140
-static uint64_t qword_596140[] = {
+static uint64_t magictech_target_flags[] = {
     TGT_NONE,
     TGT_SELF,
     TGT_SOURCE,
@@ -180,7 +192,7 @@ static uint64_t qword_596140[] = {
     TGT_OBJ_NO_SELF | TGT_OBJECT,
     TGT_OBJ_NO_T_PC | TGT_OBJECT,
     TGT_OBJ_NO_ST_CRITTER_ANIMAL | TGT_OBJ_T_CRITTER | TGT_OBJECT,
-    TGT_OBJ_NO_ST_CRITTER_DEAD | TGT_OBJECT, // FIXME: Does not include `TGT_OBJ_T_CRITTER`.
+    TGT_OBJ_NO_ST_CRITTER_DEAD | TGT_OBJECT, // NOTE: Verified against the original table (0x596240 = 0x80000004): entry 32 really lacks TGT_OBJ_T_CRITTER, unlike its neighbours.
     TGT_OBJ_NO_ST_CRITTER_UNDEAD | TGT_OBJ_T_CRITTER | TGT_OBJECT,
     TGT_OBJ_NO_ST_CRITTER_DEMON | TGT_OBJ_T_CRITTER | TGT_OBJECT,
     TGT_OBJ_NO_ST_CRITTER_MECHANICAL | TGT_OBJ_T_CRITTER | TGT_OBJECT,
@@ -215,13 +227,24 @@ static uint64_t qword_596140[] = {
     TGT_LIST,
 };
 
+// Carries a run id into `magictech_timeevent_matches_current`, which
+// `timeevent_clear_one_ex` calls with nothing but the event - there is no user
+// data parameter, so the id has to arrive out of band. Every setter restores
+// -1 straight afterwards, which is why it reads as a stale global and is not.
+//
 // 0x5B0BA0
-static int dword_5B0BA0 = -1;
+static int magictech_timeevent_match_id = -1;
 
 // 0x5B0BA4
 static int magictech_cur_id = -1;
 
-// 0x4513FD
+/**
+ * FIX: This was annotated 0x4513FD, an address inside .text - the code that
+ * references the table rather than the table itself. The array is at .data
+ * 0x5B0BA8, located by matching its 25 function pointers against the exe.
+ *
+ * 0x5B0BA8
+ */
 static MagicTechProc magictech_procs[] = {
     MTComponentNoop_ProcFunc,
     MTComponentAGoal_ProcFunc,
@@ -251,7 +274,7 @@ static MagicTechProc magictech_procs[] = {
 };
 
 // 0x5B0C0C
-static const char* off_5B0C0C[] = {
+static const char* magictech_action_names[] = {
     "[Begin]",
     "[Maintain]",
     "[End]",
@@ -260,7 +283,7 @@ static const char* off_5B0C0C[] = {
 };
 
 // 0x5B0C20
-static const char* off_5B0C20[] = {
+static const char* magictech_disposition_names[] = {
     "neutral",
     "friendly",
     "aggressive",
@@ -268,7 +291,7 @@ static const char* off_5B0C20[] = {
 };
 
 // 0x5B0C30
-static MagicTechFlags dword_5B0C30[] = {
+static MagicTechFlags magictech_disposition_flags[] = {
     0,
     MAGICTECH_FRIENDLY,
     MAGICTECH_AGGRESSIVE,
@@ -276,7 +299,7 @@ static MagicTechFlags dword_5B0C30[] = {
 };
 
 // 0x5B0C40
-static const char* off_5B0C40[] = {
+static const char* magictech_anim_goal_names[] = {
     "anim_goal_animate",
     "anim_goal_knockback",
     "anim_goal_follow",
@@ -286,7 +309,7 @@ static const char* off_5B0C40[] = {
 };
 
 // 0x5B0C58
-static int dword_5B0C58[6] = {
+static int magictech_anim_goal_values[6] = {
     0,
     43,
     24,
@@ -296,7 +319,7 @@ static int dword_5B0C58[6] = {
 };
 
 // 0x5B0C70
-static const char* off_5B0C70[] = {
+static const char* magictech_damage_type_names[] = {
     "Dmg_Normal",
     "Dmg_Poison",
     "Dmg_Electrical",
@@ -306,19 +329,19 @@ static const char* off_5B0C70[] = {
 };
 
 // 0x5B0C88
-static const char* off_5B0C88[] = {
+static const char* magictech_add_remove_names[] = {
     "Remove",
     "Add",
 };
 
 // 0x5B0C90
-static const char* off_5B0C90[] = {
+static const char* magictech_flag_state_names[] = {
     "FLAG_OFF",
     "FLAG_ON",
 };
 
 // 0x5B0C98
-static const char* off_5B0C98[] = {
+static const char* magictech_comparison_names[] = {
     "Equal",
     "GreaterThan",
     "GreaterThanOrEqual",
@@ -327,7 +350,7 @@ static const char* off_5B0C98[] = {
 };
 
 // 0x5B0CAC
-static const char* off_5B0CAC[] = {
+static const char* magictech_obj_field_names[] = {
     "art_num",
     "Teleport_Tile",
     "obj_f_critter_fleeing_from",
@@ -335,7 +358,7 @@ static const char* off_5B0CAC[] = {
 };
 
 // 0x5B0CBC
-static int dword_5B0CBC[] = {
+static int magictech_obj_field_values[] = {
     OBJ_F_CURRENT_AID,
     OBJ_F_CRITTER_TELEPORT_DEST,
     OBJ_F_CRITTER_FLEEING_FROM,
@@ -343,38 +366,38 @@ static int dword_5B0CBC[] = {
 };
 
 // 0x5B0CCC
-static const char* off_5B0CCC[] = {
+static const char* magictech_indexed_field_names[] = {
     "obj_f_critter_stat_base_idx",
     "obj_f_resistance_idx",
 };
 
 // 0x5B0CD4
-static int dword_5B0CD4[] = {
+static int magictech_indexed_field_values[] = {
     OBJ_F_CRITTER_STAT_BASE_IDX,
     OBJ_F_RESISTANCE_IDX,
 };
 
 // 0x5B0CDC
-static const char** off_5B0CDC[] = {
+static const char** magictech_indexed_field_key_tbls[] = {
     stat_lookup_keys_tbl,
     resistance_lookup_keys_tbl,
 };
 
 // 0x5B0CE4
-static int dword_5B0CE4[] = {
+static int magictech_indexed_field_key_counts[] = {
     STAT_COUNT,
     RESISTANCE_TYPE_COUNT,
 };
 
 // 0x5B0CF8
-static const char* off_5B0CF8[] = {
+static const char* magictech_obj_source_names[] = {
     "Target_Tile",
     "Caster_Obj",
     "Caster_Owner_Obj",
 };
 
 // 0x5B0D04
-static const char* off_5B0D04[] = {
+static const char* magictech_move_location_names[] = {
     "Target_Tile",
     "Random_Tile_In_Radius_Self",
     "Teleport_Tile",
@@ -382,7 +405,7 @@ static const char* off_5B0D04[] = {
 };
 
 // 0x5B0D14
-static const char* off_5B0D14[] = {
+static const char* magictech_damage_flag_names[] = {
     "None",
     "Full",
     "Resurrect",
@@ -396,7 +419,7 @@ static const char* off_5B0D14[] = {
 };
 
 // 0x5B0D3C
-static unsigned int dword_5B0D3C[] = {
+static unsigned int magictech_damage_flag_values[] = {
     0,
     CDF_FULL,
     CDF_RESURRECT,
@@ -409,6 +432,9 @@ static unsigned int dword_5B0D3C[] = {
     CDF_BLIND | CDF_CRIPPLE_ARM | CDF_CRIPPLE_LEG,
 };
 
+// The AoE parser keys, one row per MagicTech action - the row picks the
+// `[Begin]`/`[Maintain]`/... prefix and the five field names share it.
+//
 // 0x5B0D64
 static struct {
     const char* aoe;
@@ -416,7 +442,7 @@ static struct {
     const char* aoe_no_sf;
     const char* radius;
     const char* count;
-} off_5B0D64[] = {
+} magictech_action_aoe_keys[] = {
     {
         "[Begin]AoE:",
         "[Begin]AoE_SF:",
@@ -455,7 +481,7 @@ static struct {
 };
 
 // 0x5B0DC8
-static int dword_5B0DC8[] = {
+static int magictech_spell_sound_effect_offsets[] = {
     0,
     4,
     5,
@@ -465,7 +491,7 @@ static int dword_5B0DC8[] = {
 };
 
 // 0x5B0DE0
-static int dword_5B0DE0[] = {
+static int magictech_default_iq_tbl[] = {
     6,
     9,
     12,
@@ -474,7 +500,7 @@ static int dword_5B0DE0[] = {
 };
 
 // 0x5B0DF8
-static MagicTechSummonTableEntry stru_5B0DF8[] = {
+static MagicTechSummonTableEntry magictech_summon_wild_animal_tbl[] = {
     { 20, BP_WOLF },
     { 1, BP_VORPAL_BUNNY },
     { 19, BP_FOREST_APE },
@@ -484,7 +510,7 @@ static MagicTechSummonTableEntry stru_5B0DF8[] = {
 };
 
 // 0x5B0E28
-static MagicTechSummonTableEntry stru_5B0E28[] = {
+static MagicTechSummonTableEntry magictech_summon_farm_animal_tbl[] = {
     { 20, BP_BUNNY },
     { 20, BP_SHEEP },
     { 20, BP_CHICKEN },
@@ -494,13 +520,13 @@ static MagicTechSummonTableEntry stru_5B0E28[] = {
 };
 
 // 0x5B0E58
-static MagicTechSummonTableEntry stru_5B0E58[] = {
+static MagicTechSummonTableEntry magictech_summon_wolf_tbl[] = {
     { 99, BP_PATRIARCH_WOLF },
     { 1, BP_VORPAL_BUNNY },
 };
 
 // 0x5B0E68
-static MagicTechSummonTableEntry stru_5B0E68[] = {
+static MagicTechSummonTableEntry magictech_summon_familiar_tbl[] = {
     { 25, BP_FAMILIAR_UNDERLING },
     { 50, BP_FAMILIAR },
     { 75, BP_FAMILIAR_SLASHER },
@@ -508,7 +534,7 @@ static MagicTechSummonTableEntry stru_5B0E68[] = {
 };
 
 // 0x5B0E88
-static MagicTechSummonTableEntry stru_5B0E88[] = {
+static MagicTechSummonTableEntry magictech_summon_beast_tbl[] = {
     { 20, BP_WOLF },
     { 40, BP_COUGAR },
     { 55, BP_TIGER },
@@ -518,7 +544,7 @@ static MagicTechSummonTableEntry stru_5B0E88[] = {
 };
 
 // 0x5B0EB8
-static MagicTechSummonTableEntry stru_5B0EB8[] = {
+static MagicTechSummonTableEntry magictech_summon_undead_tbl[] = {
     { 20, BP_DECAYED_SOLDIER },
     { 60, BP_RAGGED_FIGHTER },
     { 85, BP_SKELETON_WARRIOR },
@@ -526,20 +552,20 @@ static MagicTechSummonTableEntry stru_5B0EB8[] = {
 };
 
 // 0x5B0ED8
-static MagicTechSummonTable stru_5B0ED8[6] = {
-    { SDL_arraysize(stru_5B0DF8), stru_5B0DF8, 0 },
-    { SDL_arraysize(stru_5B0E28), stru_5B0E28, 0 },
-    { SDL_arraysize(stru_5B0E58), stru_5B0E58, 0 },
-    { SDL_arraysize(stru_5B0E68), stru_5B0E68, 1 },
-    { SDL_arraysize(stru_5B0E88), stru_5B0E88, 1 },
-    { SDL_arraysize(stru_5B0EB8), stru_5B0EB8, 1 },
+static MagicTechSummonTable magictech_summon_tables[6] = {
+    { SDL_arraysize(magictech_summon_wild_animal_tbl), magictech_summon_wild_animal_tbl, 0 },
+    { SDL_arraysize(magictech_summon_farm_animal_tbl), magictech_summon_farm_animal_tbl, 0 },
+    { SDL_arraysize(magictech_summon_wolf_tbl), magictech_summon_wolf_tbl, 0 },
+    { SDL_arraysize(magictech_summon_familiar_tbl), magictech_summon_familiar_tbl, 1 },
+    { SDL_arraysize(magictech_summon_beast_tbl), magictech_summon_beast_tbl, 1 },
+    { SDL_arraysize(magictech_summon_undead_tbl), magictech_summon_undead_tbl, 1 },
 };
 
 // 0x5B0F20
-static int dword_5B0F20 = -1;
+static int magictech_reschedule_timeevent_id = -1;
 
 // 0x5BBD70
-const char* off_5BBD70[] = {
+const char* magictech_target_names[] = {
     "Tgt_None",
     "Tgt_Self",
     "Tgt_Source",
@@ -611,19 +637,30 @@ const char* off_5BBD70[] = {
 static bool magictech_editor;
 
 // 0x5E3518
-static TargetList stru_5E3518;
+static TargetList magictech_cur_targets;
 
+// Rules\\spelllist.mes, the spell *definitions* - distinct from
+// `magictech_mes_file`, which is the player-facing text.
+//
 // 0x5E6D20
-static mes_file_handle_t dword_5E6D20;
+static mes_file_handle_t magictech_spelllist_mes_file;
 
+// Handed in by `magictech_init` through GameInitInfo; called with NULL to
+// invalidate the whole view after a spell changes what is drawn.
+//
 // 0x5E6D24
-static IsoInvalidateRectFunc* dword_5E6D24;
+static IsoInvalidateRectFunc* magictech_invalidate_rect;
 
 // 0x5E6D28
-static TargetContext stru_5E6D28;
+static TargetContext magictech_cur_target_ctx;
 
+// The component index the current list should jump to, with
+// `magictech_branch_pending` saying whether a jump is wanted at all. Set by
+// the charge and test components and clamped to the list length, so a bad
+// branch index in the data lands on the end rather than out of bounds.
+//
 // 0x5E6D90
-static int dword_5E6D90;
+static int magictech_branch_target;
 
 // 0x5E7568
 static AnimFxList spell_eye_candies;
@@ -637,47 +674,116 @@ static MagicTechInfo* magictech_cur_spell_info;
 // 0x5E759C
 static MagicTechComponentList* magictech_cur_component_list;
 
+// NOTE: Write-only, in the original too. `magictech_resistance_roll` computes a resistance
+// percentage into it along five paths (0x4537E1, 0x4538C9, 0x453A08, 0x453AD8,
+// 0x453B01) and no instruction in the exe ever loads 0x5E75A0. The function
+// returns its verdict as a bool, so this looks like a debugging leftover.
+//
 // 0x5E75A0
 static int dword_5E75A0;
 
 // 0x5E75A8
 static bool magictech_cur_is_fate_maximized;
 
+// CE (magic, milestone MG-2): this target's roll of the spell being begun -
+// whether it is critical, what that does, and its damage bonus.
+static bool magictech_cur_critical;
+static SpellCritical magictech_cur_critical_kind;
+static int magictech_cur_critical_bonus;
+// The listed target the critical was rolled for: a component can move the
+// current target to the caster, and the critical stays with this one.
+static int64_t magictech_cur_critical_target;
+
+// CE (magic, milestone MG-2): the last fatigue a cast took from a critter, so
+// a Refund critical returns exactly what was paid - after any mana store, a
+// dwarf's double and fatigue limiting.
+static int64_t magictech_last_charge_obj;
+// CE (`aptitude balance`, card AP1): a friendly heal's cut, in percent, set by
+// `magictech_resistance_roll` for its target and read by its heal.
+static int magictech_cur_friendly_cut;
+static int magictech_last_charge_spell = -1;
+static int magictech_last_charge_cost;
+
 // 0x5E75AC
 static int magictech_cur_target_obj_type;
 
+// The source object as it stood when `magictech_cur_target_ctx` was built.
+// Component handlers compare the live `source_obj` against it to notice that a
+// component redirected the spell, and swap source and target when it has.
+//
 // 0x5E75B0
-static int64_t qword_5E75B0;
+static int64_t magictech_cur_source_obj;
 
+// A shared temporary, not state: component handlers write the object they are
+// about to act on here and consume it immediately, and the summon path passes
+// its address as an out-parameter. Nothing survives between handlers. Troika
+// could have used a local; compare `anim_scratch_goal_id`.
+//
 // 0x5E75B8
-static int64_t qword_5E75B8;
+static int64_t magictech_scratch_obj;
 
+// Receives the id from `anim_goal_add` just long enough to hang subgoals off
+// it. Another shared temporary.
+//
 // 0x5E75C0
-static AnimID stru_5E75C0;
+static AnimID magictech_scratch_anim_id;
 
+// An eye-candy fx carrying ANIMFX_PLAY_CALLBACK or ANIMFX_PLAY_END_CALLBACK
+// was queued successfully, so a real callback is coming and the spell must not
+// finish yet.
+//
 // 0x5E75CC
-static int dword_5E75CC;
+static int magictech_callback_fx_added;
 
+// A shared temporary: the target's OBJ_F_FLAGS, read and tested on the next
+// line. Another one that could have been a local.
+//
 // 0x5E75D0
-static unsigned int dword_5E75D0;
+static unsigned int magictech_scratch_target_flags;
 
+// The callback action has to be run inline. Set by
+// `magictech_process_in_callback` for a run that really is inside an fx
+// callback, and also when a callback-bearing fx could *not* be queued - in
+// which case the finish path synthesises the callback rather than waiting for
+// one that will never arrive.
+//
 // 0x5E75D4
-static int dword_5E75D4;
+static int magictech_in_callback;
 
+// Picks MAGICTECH_ACTION_END_CALLBACK over MAGICTECH_ACTION_CALLBACK when the
+// inline callback above is run. Note `magictech_process_in_callback` does not
+// reset it where `magictech_process_run_info` does - checked against 0x457060,
+// which does not either.
+//
 // 0x5E75D8
-static int dword_5E75D8;
+static int magictech_callback_is_end;
 
+// NOTE: Unnamed on purpose - the evidence points two ways. It is set when
+// `magictech_cur_targets.cnt == 0` and in two other "nothing further here"
+// branches, and read to gate the maintenance check and the scheduling of the
+// duration timeevent. "No targets were processed" describes every write and
+// "keep this run ticking" describes every read, and one name cannot be both
+// without asserting which is the cause.
+//
 // 0x5E75DC
 static int dword_5E75DC;
 
+// The target of the last attack `magictech_register_attack` reported, so a
+// component pass that touches one victim repeatedly only wakes its AI once.
+//
+// This is eight bytes: 0x5E75E4 is its top half, not a global. CE used to
+// declare a `dword_5E75E4` there, which was Ghidra splitting the 64-bit
+// compare in `magictech_register_attack` into two 32-bit ones. Nothing
+// referenced it. A sweep of all 1,383 annotated globals found no second case.
+//
 // 0x5E75E0
-static int64_t qword_5E75E0;
+static int64_t magictech_last_attack_target;
 
-// 0x5E75E4
-static int dword_5E75E4;
-
+// The action the run carried when `magictech_process` was entered, snapshotted
+// because component handlers may change `magictech_cur_run_info->action`.
+//
 // 0x5E75E8
-static int dword_5E75E8;
+static int magictech_entry_action;
 
 // 0x5E75F0
 static MagicTechRunInfo* magictech_cur_run_info;
@@ -691,17 +797,28 @@ static const char** magictech_component_names;
 // 0x5E75FC
 static bool magictech_cheat_mode;
 
+// NOTE: Read but never written, in the original too - the load at 0x457580 is
+// the only instruction in the exe naming 0x5E7600, so it is always zero and
+// the branch it guards never runs.
+//
 // 0x5E7600
 static int dword_5E7600;
 
+// Guards the two `timeevent_clear_one_ex` calls that run under
+// `magictech_timeevent_match_id`, which the predicate reads - so a re-entrant
+// clear would work against an id the outer one is still using.
+//
 // 0x5E7604
-static bool dword_5E7604;
+static bool magictech_timeevent_clear_guard;
 
 // 0x5E7608
 static int magictech_recharge_timeevent_mana_cost;
 
+// Game-clock seconds when a maintained spell's timeevent was scheduled,
+// carried in the event's own params[1].
+//
 // 0x5E760C
-static int dword_5E760C;
+static int magictech_timeevent_start_seconds;
 
 // 0x5E7610
 static int64_t magictech_recharge_timeevent_item_obj;
@@ -715,26 +832,45 @@ static MagicTechComponentInfo* magictech_cur_component;
 // 0x5E7620
 static MagicTechResistance* magictech_cur_resistance;
 
+// See `magictech_branch_target`.
+//
 // 0x5E7624
-static bool dword_5E7624;
+static bool magictech_branch_pending;
 
+// The spell `magictech_load_spell` is parsing, carried into
+// `magictech_build_aoe_info` so it can special-case spells 1, 2 and 9 - the
+// three that do not get TGT_OBJ_NO_INVULNERABLE forced on.
+//
 // 0x5E7628
-static int dword_5E7628;
+static int magictech_loading_spell;
 
+// The fatigue a spell is about to cost, stashed by the affordability check and
+// spent later by the code that commits the cast.
+//
 // 0x5E762C
-static int dword_5E762C;
+static int magictech_pending_fatigue_cost;
 
+// Stops the synthesised inline callback from recursing: the finish path sets
+// it around its own `magictech_run_action_in_callback` call, which re-enters
+// the same finish path.
+//
 // 0x5E7630
-static bool dword_5E7630;
+static bool magictech_callback_reenter_guard;
 
 // 0x5E7634
-static int dword_5E7634;
+static int magictech_reschedule_timeevent_flag;
 
 // 0x6876D8
 MagicTechInfo* magictech_spells;
 
+// How many of the 512 `magictech_run_info` slots are in use. Maintained by the
+// allocate and free paths and written to the save.
+//
 // 0x6876DC
-static int dword_6876DC;
+static int magictech_active_run_count;
+
+// The table's capacity, which the save loader bounds its count by.
+#define MAGICTECH_RUN_INFO_COUNT 512
 
 // 0x6876E0
 MagicTechRunInfo* magictech_run_info;
@@ -745,11 +881,11 @@ bool magictech_init(GameInitInfo* init_info)
     MesFileEntry mes_file_entry;
     int index;
 
-    dword_5E6D24 = init_info->invalidate_rect_func;
+    magictech_invalidate_rect = init_info->invalidate_rect_func;
     magictech_editor = init_info->editor;
     magictech_component_names = (const char**)CALLOC(25, sizeof(const char*));
-    magictech_run_info = (MagicTechRunInfo*)CALLOC(512, sizeof(MagicTechRunInfo));
-    sub_455710();
+    magictech_run_info = (MagicTechRunInfo*)CALLOC(MAGICTECH_RUN_INFO_COUNT, sizeof(MagicTechRunInfo));
+    magictech_run_info_clear_all();
 
     if (!mes_load("Rules\\magictech.mes", &magictech_mes_file)) {
         FREE(magictech_component_names);
@@ -787,7 +923,7 @@ bool magictech_init(GameInitInfo* init_info)
         spell_eye_candies.num_fields = 6;
         spell_eye_candies.step = 10;
         spell_eye_candies.num_sound_effects = 6;
-        spell_eye_candies.sound_effects = dword_5B0DC8;
+        spell_eye_candies.sound_effects = magictech_spell_sound_effect_offsets;
         if (!animfx_list_load(&spell_eye_candies)) {
             FREE(magictech_component_names);
             FREE(magictech_run_info);
@@ -797,14 +933,14 @@ bool magictech_init(GameInitInfo* init_info)
 
     magictech_spells = (MagicTechInfo*)MALLOC(sizeof(MagicTechInfo) * MT_SPELL_COUNT);
 
-    if (!sub_44FE30(0, "Rules\\spelllist.mes", 1000)) {
+    if (!magictech_load_spell_list(0, "Rules\\spelllist.mes", 1000)) {
         FREE(magictech_component_names);
         FREE(magictech_run_info);
         return false;
     }
 
     magictech_initialized = true;
-    dword_6876DC = 0;
+    magictech_active_run_count = 0;
 
     return true;
 }
@@ -820,7 +956,7 @@ bool magictech_post_init(GameInitInfo* init_info)
 {
     (void)init_info;
 
-    if (!sub_44FFA0(0, "Rules\\spelllist.mes", 1000)) {
+    if (!magictech_effects_load_all(0, "Rules\\spelllist.mes", 1000)) {
         FREE(magictech_component_names);
         FREE(magictech_run_info);
         magictech_initialized = false;
@@ -840,7 +976,7 @@ void magictech_exit(void)
             }
         }
 
-        sub_450240();
+        magictech_spell_components_free();
 
         mes_unload(magictech_spell_mes_file);
         mes_unload(magictech_mes_file);
@@ -874,7 +1010,7 @@ bool magictech_post_save(TigFile* stream)
         return false;
     }
 
-    if (tig_file_fwrite(&dword_6876DC, sizeof(dword_6876DC), 1, stream) != 1) {
+    if (tig_file_fwrite(&magictech_active_run_count, sizeof(magictech_active_run_count), 1, stream) != 1) {
         return false;
     }
 
@@ -955,11 +1091,18 @@ bool magictech_post_load(GameLoadInfo* load_info)
         return false;
     }
 
-    if (tig_file_fread(&dword_6876DC, sizeof(dword_6876DC), 1, load_info->stream) != 1) {
+    if (tig_file_fread(&magictech_active_run_count, sizeof(magictech_active_run_count), 1, load_info->stream) != 1) {
         return false;
     }
 
     if (tig_file_fread(&cnt, sizeof(cnt), 1, load_info->stream) != 1) {
+        return false;
+    }
+
+    // FIX: the count and every extent are bounded by the 512-entry array
+    // they index, as in anim_load (review 2026-10-22, finding 2).
+    if (cnt < 0 || cnt > MAGICTECH_RUN_INFO_COUNT) {
+        tig_debug_printf("MagicTech: magictech_post_load: refusing implausible run count %d\n", cnt);
         return false;
     }
 
@@ -971,6 +1114,9 @@ bool magictech_post_load(GameLoadInfo* load_info)
 
         if (extent > 0) {
             for (j = 0; j < extent; j++) {
+                if (index >= cnt) {
+                    return false;
+                }
                 if (!magictech_run_info_load(&(magictech_run_info[index]), load_info->stream)) {
                     return false;
                 }
@@ -978,6 +1124,9 @@ bool magictech_post_load(GameLoadInfo* load_info)
                 index++;
             }
         } else if (extent < 0) {
+            if (-extent > cnt - index) {
+                return false;
+            }
             index += -extent;
         }
     }
@@ -1029,7 +1178,8 @@ void magictech_break_nodes_to_map(const char* map)
     }
 
     if (stream == NULL) {
-        // FIXME: Message is misleading, informs about TimeEvent, not magictech.
+        // NOTE: Verified against 0x5B1574 - the original string also says
+        // "TimeEvent data file".
         tig_debug_printf("MagicTech: magictech_save_nodes_to_map: ERROR: Couldn't create TimeEvent data file for map!\n");
         return;
     }
@@ -1065,20 +1215,20 @@ void magictech_break_nodes_to_map(const char* map)
         if ((magictech_run_info[idx].flags & MAGICTECH_RUN_ACTIVE) != 0) {
             if (magictech_run_info[idx].source_obj.obj != OBJ_HANDLE_NULL
                 && !teleport_is_teleporting_obj(magictech_run_info[idx].source_obj.obj)) {
-                sub_457270(idx);
+                magictech_end(idx);
                 continue;
             }
 
             if (magictech_run_info[idx].parent_obj.obj != magictech_run_info[idx].source_obj.obj
                 && magictech_run_info[idx].parent_obj.obj != OBJ_HANDLE_NULL
                 && !teleport_is_teleporting_obj(magictech_run_info[idx].parent_obj.obj)) {
-                sub_457270(idx);
+                magictech_end(idx);
                 continue;
             }
 
             if (magictech_run_info[idx].target_obj.obj != OBJ_HANDLE_NULL
                 && !teleport_is_teleporting_obj(magictech_run_info[idx].target_obj.obj)) {
-                sub_457270(idx);
+                magictech_end(idx);
                 continue;
             }
 
@@ -1086,7 +1236,7 @@ void magictech_break_nodes_to_map(const char* map)
             while (node != NULL) {
                 if (node->obj != OBJ_HANDLE_NULL
                     && !teleport_is_teleporting_obj(node->obj)) {
-                    sub_457270(idx);
+                    magictech_end(idx);
                     break;
                 }
                 node = node->next;
@@ -1099,7 +1249,7 @@ void magictech_break_nodes_to_map(const char* map)
             while (node != NULL) {
                 if (node->obj != OBJ_HANDLE_NULL
                     && !teleport_is_teleporting_obj(node->obj)) {
-                    sub_457270(idx);
+                    magictech_end(idx);
                     break;
                 }
                 node = node->next;
@@ -1153,7 +1303,8 @@ void magictech_save_nodes_to_map(const char* map)
     }
 
     if (stream == NULL) {
-        // FIXME: Message is misleading, informs about TimeEvent, not magictech.
+        // NOTE: Verified against 0x5B1574 - the original string also says
+        // "TimeEvent data file".
         tig_debug_printf("MagicTech: magictech_save_nodes_to_map: ERROR: Couldn't create TimeEvent data file for map!\n");
         return;
     }
@@ -1229,7 +1380,8 @@ void magictech_load_nodes_from_map(const char* map)
 
     stream = tig_file_fopen(path, "rb");
     if (stream == NULL) {
-        // FIXME: Message is misleading, informs about TimeEvent, not magictech.
+        // NOTE: Verified against 0x5B1694 - the original string also says
+        // "TimeEvent data file".
         tig_debug_printf("MagicTech: magictech_load_nodes_from_map: ERROR: Couldn't open TimeEvent data file for map!\n");
         return;
     }
@@ -1244,14 +1396,19 @@ void magictech_load_nodes_from_map(const char* map)
     tmp_run_info.summoned_obj = NULL;
 
     for (index = 0; index < cnt; index++) {
-        sub_4559E0(&tmp_run_info);
+        magictech_run_info_clear(&tmp_run_info);
         if (!magictech_run_info_load(&tmp_run_info, stream)) {
             break;
         }
 
         run_info = &(magictech_run_info[tmp_run_info.id]);
         if ((run_info->flags & MAGICTECH_RUN_ACTIVE) != 0) {
-            magictech_id_new_lock(&run_info);
+            // FIX: with every id in use the saved run is dropped, not the game
+            // (`magictech_id_new_lock`, card HW1).
+            if (!magictech_id_new_lock(&run_info)) {
+                tig_debug_printf("MagicTech: magictech_load_nodes_from_map: no free id, run %d dropped\n", tmp_run_info.id);
+                continue;
+            }
             mt_id = run_info->id;
         } else {
             mt_id = tmp_run_info.id;
@@ -1259,7 +1416,7 @@ void magictech_load_nodes_from_map(const char* map)
 
         *run_info = tmp_run_info;
         run_info->id = mt_id;
-        sub_459500(run_info->id);
+        magictech_reschedule_run(run_info->id);
     }
 
     tig_file_fclose(stream);
@@ -1298,14 +1455,14 @@ void magictech_cheat_mode_on(void)
 }
 
 // 0x44FE30
-bool sub_44FE30(int a1, const char* path, int a3)
+bool magictech_load_spell_list(int a1, const char* path, int a3)
 {
     int magictech = 0;
     int action;
 
     (void)a1;
 
-    if (!mes_load(path, &dword_5E6D20)) {
+    if (!mes_load(path, &magictech_spelllist_mes_file)) {
         return false;
     }
 
@@ -1317,23 +1474,23 @@ bool sub_44FE30(int a1, const char* path, int a3)
     }
 
     for (magictech = 0; magictech < MT_80; magictech++) {
-        sub_450090(dword_5E6D20, &(magictech_spells[magictech]), a3, magictech);
+        magictech_load_spell(magictech_spelllist_mes_file, &(magictech_spells[magictech]), a3, magictech);
     }
 
     for (; magictech < MT_140; magictech++) {
-        sub_450090(dword_5E6D20, &(magictech_spells[magictech]), a3, magictech);
+        magictech_load_spell(magictech_spelllist_mes_file, &(magictech_spells[magictech]), a3, magictech);
         magictech_spells[magictech].iq = 0;
     }
 
     for (; magictech < MT_SPELL_COUNT; magictech++) {
-        sub_450090(dword_5E6D20, &(magictech_spells[magictech]), a3 + 2000, magictech);
+        magictech_load_spell(magictech_spelllist_mes_file, &(magictech_spells[magictech]), a3 + 2000, magictech);
         magictech_spells[magictech].flags |= MAGICTECH_IS_TECH;
         magictech_spells[magictech].iq = 0;
     }
 
     // NOTE: Meaningless, never executed.
     for (; magictech < MT_SPELL_COUNT; magictech++) {
-        sub_450090(dword_5E6D20, &(magictech_spells[magictech]), a3, magictech);
+        magictech_load_spell(magictech_spelllist_mes_file, &(magictech_spells[magictech]), a3, magictech);
         magictech_spells[magictech].iq = 0;
     }
 
@@ -1341,7 +1498,7 @@ bool sub_44FE30(int a1, const char* path, int a3)
 }
 
 // 0x44FFA0
-bool sub_44FFA0(int a1, const char* a2, int a3)
+bool magictech_effects_load_all(int a1, const char* a2, int a3)
 {
     int magictech = 0;
 
@@ -1349,36 +1506,36 @@ bool sub_44FFA0(int a1, const char* a2, int a3)
     (void)a2;
 
     while (magictech < MT_80) {
-        sub_4501D0(dword_5E6D20, &(magictech_spells[magictech]), a3, magictech);
+        magictech_load_spell_effects(magictech_spelllist_mes_file, &(magictech_spells[magictech]), a3, magictech);
         magictech++;
     }
 
     while (magictech < MT_140) {
-        sub_4501D0(dword_5E6D20, &(magictech_spells[magictech]), a3, magictech);
+        magictech_load_spell_effects(magictech_spelllist_mes_file, &(magictech_spells[magictech]), a3, magictech);
         magictech_spells[magictech].iq = 0;
         magictech++;
     }
 
     while (magictech < MT_SPELL_COUNT) {
-        sub_4501D0(dword_5E6D20, &(magictech_spells[magictech]), a3 + 2000, magictech);
+        magictech_load_spell_effects(magictech_spelllist_mes_file, &(magictech_spells[magictech]), a3 + 2000, magictech);
         magictech_spells[magictech].flags |= MAGICTECH_IS_TECH;
         magictech_spells[magictech].iq = 0;
         magictech++;
     }
 
-    mes_unload(dword_5E6D20);
+    mes_unload(magictech_spelllist_mes_file);
 
     return true;
 }
 
 // 0x450090
-void sub_450090(mes_file_handle_t msg_file, MagicTechInfo* info, int num, int magictech)
+void magictech_load_spell(mes_file_handle_t msg_file, MagicTechInfo* info, int num, int magictech)
 {
     MesFileEntry mes_file_entry;
 
-    dword_5E7628 = magictech;
+    magictech_loading_spell = magictech;
 
-    sub_457580(info, magictech);
+    magictech_spell_info_init(info, magictech);
 
     mes_file_entry.num = magictech;
     mes_get_msg(magictech_spell_mes_file, &mes_file_entry);
@@ -1390,18 +1547,18 @@ void sub_450090(mes_file_handle_t msg_file, MagicTechInfo* info, int num, int ma
 
     mes_file_entry.num++;
     mes_get_msg(msg_file, &mes_file_entry);
-    sub_4578F0(info, mes_file_entry.str);
+    magictech_build_spell_stats(info, mes_file_entry.str);
 
     mes_file_entry.num++;
     if (mes_search(msg_file, &mes_file_entry)) {
         mes_get_msg(msg_file, &mes_file_entry);
-        sub_457B20(info, mes_file_entry.str);
+        magictech_build_spell_anim_info(info, mes_file_entry.str);
     }
 
     mes_file_entry.num++;
     if (mes_search(msg_file, &mes_file_entry)) {
         mes_get_msg(msg_file, &mes_file_entry);
-        sub_457D00(info, mes_file_entry.str);
+        magictech_build_spell_conflict_info(info, mes_file_entry.str);
     }
 
     memset(&(info->ai), 0xFF, sizeof(info->ai));
@@ -1415,7 +1572,7 @@ void sub_450090(mes_file_handle_t msg_file, MagicTechInfo* info, int num, int ma
 }
 
 // 0x4501D0
-void sub_4501D0(mes_file_handle_t msg_file, MagicTechInfo* info, int num, int magictech)
+void magictech_load_spell_effects(mes_file_handle_t msg_file, MagicTechInfo* info, int num, int magictech)
 {
     MesFileEntry mes_file_entry;
     int index;
@@ -1434,7 +1591,7 @@ void sub_4501D0(mes_file_handle_t msg_file, MagicTechInfo* info, int num, int ma
 }
 
 // 0x450240
-void sub_450240(void)
+void magictech_spell_components_free(void)
 {
     int index;
     int action;
@@ -1459,13 +1616,403 @@ int magictech_get_range(int magictech)
 }
 
 // 0x4502B0
-int sub_4502B0(int magictech)
+int magictech_aoe_radius_get(int magictech)
 {
     if (magictech_initialized) {
         return magictech_spells[magictech].target_params[0].radius;
     } else {
         return 0;
     }
+}
+
+// CE (combat AI, milestone AI-5): see `magictech.h`.
+int magictech_caster_centred_radius(int magictech)
+{
+    const TargetParams* params;
+
+    if (!magictech_initialized || magictech < 0 || magictech >= MT_SPELL_COUNT) {
+        return -1;
+    }
+
+    params = &(magictech_spells[magictech].target_params[MAGICTECH_ACTION_BEGIN]);
+    if ((params->tgt & TGT_SELF) == 0 || (params->tgt & TGT_OBJ_RADIUS) == 0) {
+        return -1;
+    }
+
+    return params->radius;
+}
+
+// CE (combat AI, milestone AI-6 F4): see `magictech.h`.
+bool magictech_tgt_reaches_others(uint64_t tgt)
+{
+    return (tgt & TGT_SELF) == 0
+        && (tgt & TGT_OBJ_NO_T_PC) == 0
+        && (tgt & (TGT_OBJECT | TGT_OBJ_T_CRITTER | TGT_OBJ_T_PC)) != 0;
+}
+
+// CE (combat AI, milestone AI-6 F4): see `magictech.h`.
+bool magictech_spell_reaches_others(int magictech)
+{
+    if (!magictech_initialized || magictech < 0 || magictech >= MT_SPELL_COUNT) {
+        return false;
+    }
+
+    return magictech_tgt_reaches_others(magictech_spells[magictech].target_params[MAGICTECH_ACTION_BEGIN].tgt);
+}
+
+// CE (combat AI, milestone AI-7): see `magictech.h`.
+int magictech_area_radius(int magictech, bool* caster_centred)
+{
+    const TargetParams* params;
+
+    if (!magictech_initialized || magictech < 0 || magictech >= MT_SPELL_COUNT) {
+        return -1;
+    }
+
+    params = &(magictech_spells[magictech].target_params[MAGICTECH_ACTION_BEGIN]);
+    if ((params->tgt & (TGT_OBJ_RADIUS | TGT_CONE)) == 0 || params->radius <= 0) {
+        return -1;
+    }
+
+    *caster_centred = (params->tgt & TGT_SELF) != 0;
+    return params->radius;
+}
+
+// CE (combat AI, `ai spellcasting`, 2026-11-04): see `magictech.h`. The
+// first test `magictech_invocation_check` makes, as the AI's cast sets it up.
+bool magictech_spell_can_target(int64_t source_obj, int64_t target_obj, int magictech)
+{
+    TargetParams target_params;
+    TargetContext target_ctx;
+
+    if (magictech_spells == NULL || magictech < 0 || magictech >= MT_SPELL_COUNT || target_obj == OBJ_HANDLE_NULL) {
+        return true;
+    }
+
+    target_params_init(&target_params);
+    target_params.tgt = magictech_spells[magictech].target_params[MAGICTECH_ACTION_BEGIN].tgt;
+    target_params.radius = 2;
+
+    // The cast falls back to a tile near the target, which this does not try.
+    if ((target_params.tgt & TGT_TILE) != 0) {
+        return true;
+    }
+
+    target_context_init(&target_ctx, NULL, source_obj);
+    target_ctx.orig_target_loc = 0;
+    target_ctx.target_loc = 0;
+    target_ctx.source_loc = source_obj != OBJ_HANDLE_NULL ? obj_field_int64_get(source_obj, OBJ_F_LOCATION) : 0;
+    target_ctx.orig_target_obj = target_obj;
+    target_ctx.target_obj = target_obj;
+    target_ctx.summoned_obj = OBJ_HANDLE_NULL;
+    target_ctx.params = &target_params;
+
+    return target_context_evaluate(&target_ctx);
+}
+
+// CE (combat AI, `ai spellcasting`, 2026-11-08): see `magictech.h`. The
+// count `magictech_maintain_capacity_check` makes, with the new run added.
+bool magictech_maintain_capacity_full(int64_t caster_obj, int magictech)
+{
+    if (magictech_spells == NULL || magictech < 0 || magictech >= MT_SPELL_COUNT
+        || caster_obj == OBJ_HANDLE_NULL
+        || (magictech_spells[magictech].flags & MAGICTECH_IS_TECH) != 0
+        || magictech_spells[magictech].maintenance.period <= 0) {
+        return false;
+    }
+
+    return magictech_maintained_count(caster_obj) + 1 > magictech_maintain_capacity_get(caster_obj);
+}
+
+// CE (combat AI, `caster judgement`, card AI-8): see `magictech.h`.
+int magictech_ai_value(int magictech, int action)
+{
+    if (magictech_spells == NULL || magictech < 0 || magictech >= MT_SPELL_COUNT
+        || action < 0 || action >= MAGICTECH_AI_ACTION_COUNT) {
+        return -1;
+    }
+
+    return magictech_spells[magictech].ai.values[action];
+}
+
+// CE (combat AI, `caster judgement`, card AI-8): see `magictech.h`.
+int magictech_upkeep_cost(int magictech)
+{
+    if (magictech_spells == NULL || magictech < 0 || magictech >= MT_SPELL_COUNT
+        || magictech_spells[magictech].maintenance.period <= 0) {
+        return 0;
+    }
+
+    return magictech_spells[magictech].maintenance.cost;
+}
+
+// CE (`aptitude balance`, zsogg 2026-11-12; card AP1): whether a spell
+// heals - a heal component in any phase, Regenerate's upkeep included - and
+// not Resurrect, which the rule treats as a buff.
+static bool magictech_spell_heals(int magictech)
+{
+    int action;
+    int idx;
+
+    if (magictech == SPELL_RESURRECT) {
+        return false;
+    }
+    for (action = 0; action < MAGICTECH_ACTION_COUNT; action++) {
+        MagicTechComponentList* list = &(magictech_spells[magictech].components[action]);
+        for (idx = 0; idx < list->cnt; idx++) {
+            if (list->entries[idx].type == MTC_HEAL) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// CE (`aptitude balance`): whether two critters are of one side: the player
+// and its followers.
+static bool magictech_same_side(int64_t a, int64_t b)
+{
+    int64_t side_a = obj_field_int32_get(a, OBJ_F_TYPE) == OBJ_TYPE_PC ? a : critter_pc_leader_get(a);
+    int64_t side_b = obj_field_int32_get(b, OBJ_F_TYPE) == OBJ_TYPE_PC ? b : critter_pc_leader_get(b);
+
+    return side_a != OBJ_HANDLE_NULL && side_a == side_b;
+}
+
+// CE (`aptitude balance`, zsogg 2026-11-12; card AP1): stock resists a
+// friendly spell as an enemy's - worn magic resistance and the target's tech
+// aptitude, a heal failing outright - so a follower's heals failed on a tech
+// player about as often as its aptitude (a heal at resistance 55: one of two,
+// measured 2026-11-12). Under the switch a spell from the target's own side,
+// or one the spell list marks friendly only, ignores worn resistance and
+// never fails outright: a heal heals less and a buff may fail, on the weapon
+// curve (`item_aptitude_cut`). Returns that strength, 0-100 - the target's
+// tech lean, less the caster's magick share as a technologist's gun is cut -
+// or -1 when the rule does not apply.
+static int magictech_friendly_tech_strength(int64_t caster_obj, int64_t target_obj, int magictech)
+{
+    unsigned int flags;
+    int target_aptitude;
+    int caster_aptitude;
+    int strength;
+
+    if (!feature_enabled(FEATURE_APTITUDE_BALANCE)
+        || caster_obj == OBJ_HANDLE_NULL
+        || target_obj == OBJ_HANDLE_NULL
+        || caster_obj == target_obj
+        || magictech < 0
+        || magictech >= MT_SPELL_COUNT
+        || !obj_type_is_critter(obj_field_int32_get(caster_obj, OBJ_F_TYPE))
+        || !obj_type_is_critter(obj_field_int32_get(target_obj, OBJ_F_TYPE))) {
+        return -1;
+    }
+
+    flags = magictech_spells[magictech].flags;
+    if (!magictech_same_side(caster_obj, target_obj)
+        && !((flags & MAGICTECH_FRIENDLY) != 0 && (flags & MAGICTECH_AGGRESSIVE) == 0)) {
+        return -1;
+    }
+
+    target_aptitude = stat_level_get(target_obj, STAT_MAGICK_TECH_APTITUDE);
+    if (target_aptitude >= 0) {
+        return 0;
+    }
+    strength = -target_aptitude;
+    caster_aptitude = stat_level_get(caster_obj, STAT_MAGICK_TECH_APTITUDE);
+    if (caster_aptitude > 0) {
+        strength = strength * (100 - caster_aptitude) / 100;
+    }
+    return strength;
+}
+
+// CE (`aptitude balance`): the share of a damage spell a target resists on
+// average, which the AI's estimates weigh in place of the resistance itself:
+// the margin `resistance - roll`, over a d100 roll.
+static int magictech_damage_resisted(int resistance)
+{
+    return resistance > 1 ? resistance * (resistance - 1) / 200 : 0;
+}
+
+// CE (combat AI, `caster judgement`, card AI-8): see `magictech.h`. The
+// arithmetic of `magictech_cast_spell_fail_chance`, with the saving throw
+// taken at its odds rather than rolled, so weighing draws no random number.
+int magictech_ai_land_chance(int64_t attacker_obj, int64_t target_obj, int magictech)
+{
+    MagicTechInfo* info;
+    int resistance;
+    int saving_throw_bonus = 0;
+    int save_pct = 0;
+    int saved = 0;
+
+    if (magictech_spells == NULL || magictech < 0 || magictech >= MT_SPELL_COUNT
+        || target_obj == OBJ_HANDLE_NULL || attacker_obj == target_obj) {
+        return 100;
+    }
+
+    info = &(magictech_spells[magictech]);
+    if ((info->flags & MAGICTECH_IS_TECH) != 0) {
+        return 100;
+    }
+
+    // CE (`aptitude balance`, card AP1): a friendly spell lands; a buff fails
+    // on the curve.
+    {
+        int strength = magictech_friendly_tech_strength(attacker_obj, target_obj, magictech);
+        if (strength >= 0) {
+            return magictech_spell_heals(magictech) ? 100 : 100 - item_aptitude_cut(strength);
+        }
+    }
+
+    resistance = object_get_resistance(target_obj, RESISTANCE_TYPE_MAGIC, false);
+    {
+        int aptitude = stat_level_get(target_obj, STAT_MAGICK_TECH_APTITUDE);
+        if (aptitude < 0) {
+            resistance = 100 - (100 - resistance) * (aptitude + 100) / 100;
+        }
+    }
+
+    // CE (`aptitude balance`, zsogg 2026-11-12; card AP1): a damage spell
+    // never fails for resistance, it loses the margin; weigh that.
+    if (feature_enabled(FEATURE_APTITUDE_BALANCE) && (info->flags & MAGICTECH_HAVE_DAMAGE) != 0) {
+        resistance = magictech_damage_resisted(resistance);
+    }
+
+    if (resistance > 0
+        && (info->flags & MAGICTECH_HAVE_DAMAGE) == 0
+        && info->maintenance.period <= 0) {
+        if (info->resistance.stat != -1) {
+            saving_throw_bonus = resistance / 10;
+        } else if (resistance > 40) {
+            return 0;
+        }
+    }
+
+    if (info->resistance.stat != -1
+        && obj_type_is_critter(obj_field_int32_get(target_obj, OBJ_F_TYPE))) {
+        int difficulty;
+
+        if (info->resistance.stat == STAT_WILLPOWER
+            && stat_is_extraordinary(target_obj, STAT_WILLPOWER)) {
+            return 0;
+        }
+
+        difficulty = stat_level_get(target_obj, info->resistance.stat) + info->resistance.value - saving_throw_bonus;
+        save_pct = difficulty <= 0 ? 0 : difficulty >= 20 ? 100
+                                                          : difficulty * 5;
+        if ((info->flags & MAGICTECH_HAVE_DAMAGE) == 0) {
+            saved = info->maintenance.period == 0 ? 100 : resistance;
+        } else {
+            saved = resistance < 50 ? 50 : resistance;
+        }
+    }
+
+    resistance = (resistance * (100 - save_pct) + saved * save_pct) / 100;
+    if (resistance < 0) {
+        resistance = 0;
+    } else if (resistance > 100) {
+        resistance = 100;
+    }
+
+    return 100 - resistance;
+}
+
+// CE (combat AI, `caster judgement`, card AI-8): see `magictech.h`. Each begin
+// and callback damage component as `MTComponentDamage_ProcFunc` rolls it - scaled by the
+// caster's aptitude as the cast scales it - averaged, then cut by the
+// target's resistance to its type.
+int magictech_ai_expected_damage(int64_t caster_obj, int64_t target_obj, int magictech)
+{
+    static const int resistances[DAMAGE_TYPE_COUNT] = {
+        RESISTANCE_TYPE_NORMAL,
+        RESISTANCE_TYPE_POISON,
+        RESISTANCE_TYPE_ELECTRICAL,
+        RESISTANCE_TYPE_FIRE,
+        RESISTANCE_TYPE_NORMAL,
+    };
+    MagicTechComponentList* list;
+    int phase;
+    int idx;
+    int total = 0;
+
+    if (magictech_spells == NULL || magictech < 0 || magictech >= MT_SPELL_COUNT) {
+        return 0;
+    }
+
+    // The begin's damage, and the callback's: Quench Life's 50-100 comes in
+    // its [Callback] (review 2026-11-08, casting-4), and no spell has both.
+    for (phase = 0; phase < 2; phase++) {
+        list = &(magictech_spells[magictech].components[phase == 0 ? MAGICTECH_ACTION_BEGIN : MAGICTECH_ACTION_CALLBACK]);
+        for (idx = 0; idx < list->cnt; idx++) {
+            MagicTechComponentInfo* component = &(list->entries[idx]);
+            int dam_min;
+            int dam_max;
+            int type;
+            int expected;
+
+            if (component->type != MTC_DAMAGE) {
+                continue;
+            }
+
+            dam_min = component->data.damage.damage_min;
+            dam_max = component->data.damage.damage_max;
+            if ((component->data.damage.damage_flags & CDF_SCALE) != 0) {
+                int aptitude = caster_obj != OBJ_HANDLE_NULL
+                        && obj_type_is_critter(obj_field_int32_get(caster_obj, OBJ_F_TYPE))
+                    ? stat_level_get(caster_obj, STAT_MAGICK_TECH_APTITUDE)
+                    : 0;
+                if (feature_enabled(FEATURE_SPELL_APTITUDE_DAMAGE)) {
+                    dam_max = spell_rules_scaled_damage(dam_min, dam_max, aptitude, SPELL_APTITUDE_DAMAGE_PERCENT);
+                } else {
+                    dam_max = aptitude > 0 ? dam_min + aptitude * (dam_max - dam_min) / 100 : dam_min;
+                }
+                dam_min = dam_max;
+            }
+
+            type = component->data.damage.damage_type >= 0 && component->data.damage.damage_type < DAMAGE_TYPE_COUNT
+                ? component->data.damage.damage_type
+                : DAMAGE_TYPE_NORMAL;
+            expected = (dam_min + dam_max) / 2;
+            // Fatigue and poison take no hit points at once: half their worth.
+            if (type == DAMAGE_TYPE_FATIGUE || type == DAMAGE_TYPE_POISON) {
+                expected /= 2;
+            }
+            if (target_obj != OBJ_HANDLE_NULL) {
+                int resistance = object_get_resistance(target_obj, resistances[type], false);
+                if (resistance > 95) {
+                    resistance = 95;
+                }
+                if (resistance > 0) {
+                    expected = expected * (100 - resistance) / 100;
+                }
+            }
+            total += expected;
+        }
+    }
+
+    return total;
+}
+
+// CE (`caster judgement`, AI-8; review 2026-11-08, casting-2): see
+// `magictech.h`. Stun's damage is in its [End].
+unsigned int magictech_ai_damage_flags(int magictech)
+{
+    unsigned int flags = 0;
+    int phase;
+    int idx;
+
+    if (magictech_spells == NULL || magictech < 0 || magictech >= MT_SPELL_COUNT) {
+        return 0;
+    }
+
+    for (phase = 0; phase < MAGICTECH_ACTION_COUNT; phase++) {
+        MagicTechComponentList* list = &(magictech_spells[magictech].components[phase]);
+
+        for (idx = 0; idx < list->cnt; idx++) {
+            if (list->entries[idx].type == MTC_DAMAGE) {
+                flags |= (unsigned int)list->entries[idx].data.damage.damage_flags;
+            }
+        }
+    }
+    return flags;
 }
 
 // 0x4502E0
@@ -1484,10 +2031,10 @@ int magictech_min_willpower(int magictech)
     }
 
     if (magictech >= 0 && magictech < MT_80) {
-        return dword_5B0DE0[magictech % 5];
+        return magictech_default_iq_tbl[magictech % 5];
     }
 
-    return dword_5B0DE0[1];
+    return magictech_default_iq_tbl[1];
 }
 
 // 0x450340
@@ -1511,7 +2058,7 @@ bool magictech_is_aggressive(int magictech)
 }
 
 // 0x4503A0
-bool sub_4503A0(int magictech)
+bool magictech_has_maintenance(int magictech)
 {
     if (magictech_initialized) {
         return magictech_spells[magictech].maintenance.period > 0;
@@ -1533,7 +2080,7 @@ MagicTechDurationInfo* magictech_get_duration(int magictech)
 }
 
 // 0x450420
-bool sub_450420(int64_t obj, int cost, bool a3, int magictech)
+bool magictech_charge_fatigue(int64_t obj, int cost, bool a3, int magictech)
 {
     MagicTechInfo* info;
     bool charges_from_cells = false;
@@ -1571,7 +2118,7 @@ bool sub_450420(int64_t obj, int cost, bool a3, int magictech)
         return true;
     }
 
-    dword_5E762C = cost;
+    magictech_pending_fatigue_cost = cost;
 
     if (obj == OBJ_HANDLE_NULL) {
         return true;
@@ -1631,7 +2178,7 @@ bool sub_450420(int64_t obj, int cost, bool a3, int magictech)
                     if (a3) {
                         obj_field_int32_set(item_obj, OBJ_F_ITEM_MANA_STORE, new_mana_store);
                         magictech_recharge_timeevent_schedule(item_obj, item_mana_cost, true);
-                        sub_4605D0();
+                        ui_refresh_counters();
 
                         if (new_mana_store == 0) {
                             mt_ai_notify_item_exhausted(obj, item_obj);
@@ -1650,6 +2197,36 @@ bool sub_450420(int64_t obj, int cost, bool a3, int magictech)
                 int fatigue_dam = critter_fatigue_damage_get(obj);
                 if (critter_fatigue_damage_set(obj, fatigue_dam + cost) == 0) {
                     return false;
+                }
+
+                // CE (real-time combat session 1): the committed payment, not
+                // the affordability check. `a3` is what separates them, and
+                // the session needs the difference - "a busy request does not
+                // charge resources" is a claim about exactly this branch.
+                //
+                // Emitted after the set succeeds, so a refused payment is
+                // absent from the trace rather than present and then
+                // contradicted. Fatigue is reported as damage, which is what
+                // moved; `critter_fatigue_current` is derived from it.
+                //
+                // CE (card RT1): `after` is what this charge set, not a
+                // re-read. Setting fatigue can knock the caster out, and that
+                // can charge again inside the set: measured 2026-09-22, a
+                // final Harm reported "before 29, cost 5, after 39" because
+                // the nested 34 -> 39 had already landed. Each event now
+                // accounts for its own five points; the nested one is its own
+                // event, written first because it finishes first.
+                // CE (magic, milestone MG-2): what this cast took, for a Refund.
+                magictech_last_charge_obj = obj;
+                magictech_last_charge_spell = magictech;
+                magictech_last_charge_cost = cost;
+
+                if (combat_observer_is_enabled()) {
+                    char caster[COMBAT_OBSERVER_IDENTITY_SIZE];
+                    combat_observer_object_id(obj, caster);
+                    combat_observer_resource_charged(caster, "fatigue",
+                        magictech != 10000 ? magictech : -1, cost,
+                        fatigue_dam, fatigue_dam + cost);
                 }
 
                 if (info != NULL
@@ -1678,7 +2255,7 @@ bool sub_450420(int64_t obj, int cost, bool a3, int magictech)
 
             if (a3) {
                 obj_field_int32_set(obj, OBJ_F_ITEM_SPELL_MANA_STORE, mana_store - 1);
-                sub_4605D0();
+                ui_refresh_counters();
             }
         }
 
@@ -1689,27 +2266,35 @@ bool sub_450420(int64_t obj, int cost, bool a3, int magictech)
 }
 
 // 0x4507B0
-void sub_4507B0(int64_t obj, int magictech)
+void magictech_charge_wmap_spell_fatigue(int64_t obj, int magictech)
 {
-    sub_4507D0(obj, magictech);
+    magictech_charge_spell_fatigue(obj, magictech);
 }
 
 // 0x4507D0
-bool sub_4507D0(int64_t obj, int magictech)
+bool magictech_charge_spell_fatigue(int64_t obj, int magictech)
 {
-    int cost;
-
     if (obj == OBJ_HANDLE_NULL) {
         return true;
     }
 
+    return magictech_charge_fatigue(obj, magictech_spell_fatigue_cost(obj, magictech), true, magictech);
+}
+
+// The cost `magictech_charge_spell_fatigue` charges, split out (2026-11-12)
+// for `magictech_missile_cancelled`'s refund.
+int magictech_spell_fatigue_cost(int64_t obj, int magictech)
+{
+    int cost;
+
     cost = magictech_spells[magictech].cost;
     if (magictech >= 0 && magictech < MT_80
         && spell_mastery_get(obj) == COLLEGE_FROM_SPELL(magictech)) {
-        cost /= 2;
-        if ((cost & 1) != 0) {
-            cost++;
-        }
+        // FIX (porting bug #114): half, rounded up on the ORIGINAL cost's
+        // parity (0x45082B-0x450832: `cost / 2`, then `test $0x1,%bl` on the
+        // cost before halving); CE tested the halved cost, so a mastered
+        // spell costing 1 was free and 5 cost 2.
+        cost = cost / 2 + (cost & 1);
     }
 
     if (magictech_cheat_mode) {
@@ -1722,7 +2307,7 @@ bool sub_4507D0(int64_t obj, int magictech)
         cost *= 2;
     }
 
-    return sub_450420(obj, cost, true, magictech);
+    return cost;
 }
 
 // 0x4508A0
@@ -1737,6 +2322,22 @@ bool magictech_can_charge_spell_fatigue(int64_t obj, int magictech)
 
     cost = magictech_spells[magictech].cost;
 
+    // FIX: The original 0x4508A0 omits the college-mastery discount that the
+    // committing path applies in `magictech_charge_spell_fatigue`. A mastered
+    // caster could therefore be shown "Not enough Energy." for a spell the
+    // engine would actually cast. Apply the same discount/rounding here so the
+    // affordability check agrees with the real charge. Kept by zsogg's
+    // decision (2026-10-21).
+    if (magictech >= 0
+        && magictech < MT_80
+        && spell_mastery_get(obj) == COLLEGE_FROM_SPELL(magictech)) {
+        // FIX (porting bug #114): half, rounded up on the ORIGINAL cost's
+        // parity (0x45082B-0x450832: `cost / 2`, then `test $0x1,%bl` on the
+        // cost before halving); CE tested the halved cost, so a mastered
+        // spell costing 1 was free and 5 cost 2.
+        cost = cost / 2 + (cost & 1);
+    }
+
     if (magictech_cheat_mode) {
         cost = 1;
     }
@@ -1747,11 +2348,11 @@ bool magictech_can_charge_spell_fatigue(int64_t obj, int magictech)
         cost *= 2;
     }
 
-    return sub_450420(obj, cost, false, magictech);
+    return magictech_charge_fatigue(obj, cost, false, magictech);
 }
 
 // 0x450940
-bool sub_450940(int mt_id)
+bool magictech_charge_run_fatigue(int mt_id)
 {
     MagicTechRunInfo* run_info;
     int cost;
@@ -1766,10 +2367,15 @@ bool sub_450940(int mt_id)
         return true;
     }
 
+    // FIX (porting bug #29): The original reads the spell id from
+    // `run_info->spell` (0x450979
+    // loads +0x04 and 0x450984 builds the table offset from it), not from the
+    // run-info slot id. Item-spell runs usually land in slot 0, so the old
+    // transcription charged spell 0's cost to the item and aborted the run.
     if (run_info->action == MAGICTECH_ACTION_BEGIN) {
-        cost = magictech_spells[mt_id].cost;
+        cost = magictech_spells[run_info->spell].cost;
     } else {
-        cost = magictech_get_maintenance(mt_id)->cost;
+        cost = magictech_get_maintenance(run_info->spell)->cost;
     }
 
     if (magictech_cheat_mode) {
@@ -1782,11 +2388,11 @@ bool sub_450940(int mt_id)
         cost *= 2;
     }
 
-    return sub_450420(run_info->source_obj.obj, cost, 0, run_info->spell);
+    return magictech_charge_fatigue(run_info->source_obj.obj, cost, 0, run_info->spell);
 }
 
 // 0x450A50
-int64_t sub_450A50(int64_t obj)
+int64_t magictech_invocation_parent_get(int64_t obj)
 {
     int type;
 
@@ -1807,7 +2413,7 @@ int64_t sub_450A50(int64_t obj)
 }
 
 // 0x450AC0
-int sub_450AC0(int64_t obj)
+int magictech_maintained_count_get(int64_t obj)
 {
     int index;
 
@@ -1819,15 +2425,19 @@ int sub_450AC0(int64_t obj)
         return 0;
     }
 
+    // NOTE: Faithful to the original. 0x450AC0 walks the same 512-entry
+    // run-info pool, but its inner block only computes an entry address into
+    // a dead stack slot, and the function ends `xor eax, eax; ret` - the
+    // maintained count is never produced in either binary. The live capacity
+    // check does this count inline in `magictech_maintain_capacity_check`.
     for (index = 0; index < 512; index++) {
-        // NOTE: Unclear, likely no-op.
     }
 
     return 0;
 }
 
 // 0x450B40
-int sub_450B40(int64_t obj)
+int magictech_maintain_capacity_remaining(int64_t obj)
 {
     if (obj == OBJ_HANDLE_NULL) {
         return 0;
@@ -1837,17 +2447,17 @@ int sub_450B40(int64_t obj)
         return 0;
     }
 
-    return sub_450B90(obj) - sub_450AC0(obj);
+    return magictech_maintain_capacity_get(obj) - magictech_maintained_count_get(obj);
 }
 
 // 0x450B90
-int sub_450B90(int64_t obj)
+int magictech_maintain_capacity_get(int64_t obj)
 {
     return stat_level_get(obj, STAT_INTELLIGENCE) / 4;
 }
 
 // 0x450C10
-void sub_450C10(int64_t obj, unsigned int flags)
+void magictech_spell_flags_add(int64_t obj, unsigned int flags)
 {
     obj_field_int32_set(obj, OBJ_F_SPELL_FLAGS, obj_field_int32_get(obj, OBJ_F_SPELL_FLAGS) | flags);
 }
@@ -1872,15 +2482,15 @@ void magictech_effect_summon(MagicTechSummonInfo* summon_info)
             pkt.type = 73;
             pkt.summon_info = *summon_info;
             pkt.summon_info.field_88 = obj_get_id(obj);
-            sub_443EB0(pkt.summon_info.field_0.obj, &(pkt.summon_info.field_0.field_8));
-            sub_443EB0(pkt.summon_info.field_30.obj, &(pkt.summon_info.field_30.field_8));
-            summon_info->field_A0 = qword_5E75B8;
-            sub_4F0640(qword_5E75B8, &(pkt.summon_info.field_A8));
+            object_locator_init(pkt.summon_info.field_0.obj, &(pkt.summon_info.field_0.locator));
+            object_locator_init(pkt.summon_info.field_30.obj, &(pkt.summon_info.field_30.locator));
+            summon_info->field_A0 = magictech_scratch_obj;
+            mp_obj_to_oid(magictech_scratch_obj, &(pkt.summon_info.field_A8));
             tig_net_send_app_all(&pkt, sizeof(pkt));
 
             if (obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_SCENERY) {
-                sub_424070(obj, 5, false, false);
-                sub_43F710(obj);
+                anim_interrupt_all_goals_of_obj(obj, 5, false, false);
+                object_scenery_animation_refresh(obj);
             }
         } else {
             if (!multiplayer_is_locked()) {
@@ -1903,7 +2513,7 @@ void magictech_effect_summon(MagicTechSummonInfo* summon_info)
 
     *summon_info->summoned_obj_ptr = obj;
 
-    sub_450C10(obj, OSF_SUMMONED);
+    magictech_spell_flags_add(obj, OSF_SUMMONED);
 
     if ((obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_NPC)) {
         tig_art_id_t art_id;
@@ -1955,14 +2565,14 @@ void magictech_effect_summon(MagicTechSummonInfo* summon_info)
             }
         }
     } else {
-        sub_4372B0(obj, summon_info->field_0.obj);
+        anim_goal_parent_obj_set_all(obj, summon_info->field_0.obj);
     }
 
-    sub_463630(obj);
+    item_inventory_mark_summoned(obj);
 }
 
 // 0x451070
-void sub_451070(MagicTechRunInfo* run_info)
+void magictech_process_run_info(MagicTechRunInfo* run_info)
 {
     if (magictech_cur_id != -1 && magictech_cur_id != run_info->id) {
         tig_debug_printf("\n\nMagicTech: ERROR: Process function is NOT Re-Entrant, Spell: %d (%s)!\n",
@@ -1973,13 +2583,181 @@ void sub_451070(MagicTechRunInfo* run_info)
 
     magictech_cur_run_info = run_info;
     magictech_cur_target_obj_type = -1;
-    dword_5E75CC = 0;
-    dword_5E75D4 = 0;
-    dword_5E75D8 = 0;
+    magictech_callback_fx_added = 0;
+    magictech_in_callback = 0;
+    magictech_callback_is_end = 0;
     dword_5E75DC = 0;
-    qword_5E75E0 = 0;
-    dword_5E75E8 = run_info->action;
+    magictech_last_attack_target = 0;
+    magictech_entry_action = run_info->action;
     magictech_process();
+}
+
+// CE (`grenade blasts`, DB-2; zsogg, 2026-10-27): whether the spell now
+// running is a grenade's blast under the switch.
+static bool magictech_cur_is_blast(void)
+{
+    return feature_enabled(FEATURE_GRENADE_BLASTS)
+        && spell_rules_is_blast(magictech_cur_run_info->spell);
+}
+
+// CE (`grenade blasts`): how many tiles `obj` stands from where the blast
+// landed - its target tile, or the object it was set off on.
+static int magictech_blast_dist(int64_t obj)
+{
+    int64_t centre = magictech_cur_target_ctx.orig_target_loc;
+
+    if (centre == 0 && magictech_cur_target_ctx.orig_target_obj != OBJ_HANDLE_NULL) {
+        centre = obj_field_int64_get(magictech_cur_target_ctx.orig_target_obj, OBJ_F_LOCATION);
+    }
+    if (centre == 0 || obj == OBJ_HANDLE_NULL) {
+        return 0;
+    }
+    return (int)location_dist(centre, obj_field_int64_get(obj, OBJ_F_LOCATION));
+}
+
+// CE (`grenade blasts`): a blast reaches the player's party too - the stock
+// target rules spare it - so `params` is copied into `scratch` without that
+// exclusion. (`Tgt_Obj_No_Self` stays: the blast's self is the grenade.)
+static TargetParams* magictech_blast_params(TargetParams* params, TargetParams* scratch)
+{
+    if (!magictech_cur_is_blast()) {
+        return params;
+    }
+
+    *scratch = *params;
+    scratch->tgt &= ~TGT_NON_PARTY_CRITTERS;
+    return scratch;
+}
+
+// CE (magic, milestone MG-2): under `spell criticals`, whether the spell now
+// beginning is critical on the current target: 5% + 2% per spell the caster
+// knows in its college (zsogg, 2026-10-11, option A), rolled once per target
+// after its resistance, for everyone - the player is spared nothing. A spell
+// the table gives no critical is never critical. `debug criticals` forces it
+// as it forces a weapon's.
+static bool magictech_roll_critical(int64_t target_obj)
+{
+    int64_t caster_obj = magictech_cur_run_info->parent_obj.obj;
+    int chance;
+    int roll;
+    char caster[COMBAT_OBSERVER_IDENTITY_SIZE];
+    char target[COMBAT_OBSERVER_IDENTITY_SIZE];
+
+    magictech_cur_critical = false;
+    magictech_cur_critical_kind = SPELL_CRITICAL_NONE;
+    magictech_cur_critical_bonus = 0;
+    magictech_cur_critical_target = target_obj;
+
+    // CE (`grenade blasts`): a blast's caster is the grenade; its thrower,
+    // whom `mt_item_notify_parent_attacks_loc` records, rolls instead.
+    if (magictech_cur_is_blast() && magictech_cur_run_info->attacker_obj.obj != OBJ_HANDLE_NULL) {
+        caster_obj = magictech_cur_run_info->attacker_obj.obj;
+    }
+
+    if (magictech_cur_run_info->action != MAGICTECH_ACTION_BEGIN
+        || caster_obj == OBJ_HANDLE_NULL
+        || !obj_type_is_critter(obj_field_int32_get(caster_obj, OBJ_F_TYPE))) {
+        return false;
+    }
+
+    if (magictech_cur_is_blast()) {
+        // CE (`grenade blasts`, DB-2; zsogg, 2026-10-27): each victim's own
+        // roll, by its distance from the centre - never at the edge, so a
+        // glancing blast stays glancing. Only a critter is a victim: the
+        // list holds the blast's tile too.
+        if (target_obj == OBJ_HANDLE_NULL
+            || !obj_type_is_critter(obj_field_int32_get(target_obj, OBJ_F_TYPE))) {
+            return false;
+        }
+        chance = spell_rules_blast_critical_chance(magictech_blast_dist(target_obj));
+        if (chance == 0) {
+            return false;
+        }
+        magictech_cur_critical_kind = SPELL_CRITICAL_KNOCKDOWN;
+        magictech_cur_critical_bonus = SPELL_BLAST_CRITICAL_BONUS;
+    } else {
+        if (!feature_enabled(FEATURE_SPELL_CRITICALS)) {
+            return false;
+        }
+
+        magictech_cur_critical_kind = spell_rules_critical(magictech_cur_run_info->spell,
+            &magictech_cur_critical_bonus);
+        if (magictech_cur_critical_kind == SPELL_CRITICAL_NONE) {
+            return false;
+        }
+
+        chance = SPELL_CRITICAL_BASE_CHANCE
+            + SPELL_CRITICAL_PER_SPELL_KNOWN
+                * spell_college_level_get(caster_obj, COLLEGE_FROM_SPELL(magictech_cur_run_info->spell));
+    }
+
+    roll = crit_guard_debug_forces(caster_obj, target_obj) ? 0 : random_between(1, 100);
+    if (combat_observer_is_enabled()) {
+        combat_observer_object_id(caster_obj, caster);
+        combat_observer_object_id(target_obj, target);
+        combat_observer_spell_critical_rolled(caster, target, magictech_cur_run_info->spell,
+            chance, roll, roll <= chance);
+    }
+    if (roll > chance) {
+        return false;
+    }
+
+    magictech_cur_critical = true;
+    if (combat_observer_is_enabled()) {
+        combat_observer_spell_critical(caster, target, magictech_cur_run_info->spell,
+            spell_rules_critical_name(magictech_cur_critical_kind),
+            magictech_cur_critical_bonus, chance, roll);
+    }
+    return true;
+}
+
+// CE (magic, milestone MG-2): what a critical does once the spell's
+// components have run on its target - a debuff's two-turn effect, or the
+// casting fatigue returned, once a cast. The damage criticals act in
+// `MTComponentDamage_ProcFunc`.
+static void magictech_apply_critical(bool* refunded)
+{
+    int64_t caster_obj = magictech_cur_run_info->parent_obj.obj;
+    int64_t target_obj = magictech_cur_critical_target;
+    unsigned int effect = 0;
+
+    switch (magictech_cur_critical_kind) {
+    case SPELL_CRITICAL_REFUND:
+        if (!*refunded
+            && magictech_last_charge_obj == caster_obj
+            && magictech_last_charge_spell == magictech_cur_run_info->spell
+            && magictech_last_charge_cost > 0) {
+            critter_fatigue_damage_set(caster_obj,
+                critter_fatigue_damage_get(caster_obj) - magictech_last_charge_cost > 0
+                    ? critter_fatigue_damage_get(caster_obj) - magictech_last_charge_cost
+                    : 0);
+            tf_add(caster_obj, TF_TYPE_WHITE, "Critical: fatigue returned");
+            magictech_last_charge_cost = 0;
+            *refunded = true;
+        }
+        return;
+    case SPELL_CRITICAL_EXPOSED:
+        effect = CRIT_EFFECT_EXPOSED;
+        break;
+    case SPELL_CRITICAL_UNFOCUSED:
+        effect = CRIT_EFFECT_UNFOCUSED;
+        break;
+    case SPELL_CRITICAL_DAZZLED:
+        effect = CRIT_EFFECT_DAZZLED;
+        break;
+    case SPELL_CRITICAL_HOBBLED:
+        effect = CRIT_EFFECT_HOBBLED;
+        break;
+    default:
+        return;
+    }
+
+    // zsogg: one full turn beyond the end of the victim's next turn.
+    if (target_obj != OBJ_HANDLE_NULL
+        && obj_type_is_critter(obj_field_int32_get(target_obj, OBJ_F_TYPE))
+        && !critter_is_dead(target_obj)) {
+        crit_effects_apply_for(target_obj, effect, SPELL_CRITICAL_EFFECT_TURNS);
+    }
 }
 
 // 0x4510F0
@@ -1987,6 +2765,12 @@ void magictech_process(void)
 {
     int idx;
     int comp;
+    // CE (magic, milestone MG-2): a Refund returns the fatigue once a cast.
+    bool refunded = false;
+    // CE (`grenade blasts`): the target rules a blast reads in place of its
+    // own; static, as the target context keeps pointing at them.
+    static TargetParams blast_list_params;
+    static TargetParams blast_component_params;
 
     if (magictech_cur_run_info->id == -1) {
         return;
@@ -2003,7 +2787,7 @@ void magictech_process(void)
     magictech_cur_id = magictech_cur_run_info->id;
 
     if (magictech_cur_run_info->action == MAGICTECH_ACTION_BEGIN
-        && !sub_456430(magictech_cur_run_info->parent_obj.obj, magictech_cur_run_info->target_obj.obj, magictech_cur_spell_info)) {
+        && !magictech_disallowed_flags_check(magictech_cur_run_info->parent_obj.obj, magictech_cur_run_info->target_obj.obj, magictech_cur_spell_info)) {
         magictech_cur_id = -1;
         if (magictech_cur_run_info->action < MAGICTECH_ACTION_END) {
             magictech_interrupt_delayed(magictech_cur_run_info->id);
@@ -2011,7 +2795,7 @@ void magictech_process(void)
         return;
     }
 
-    if (!sub_452F20()) {
+    if (!magictech_process_upkeep()) {
         magictech_cur_id = -1;
         if (magictech_cur_run_info->action < MAGICTECH_ACTION_END) {
             magictech_interrupt_delayed(magictech_cur_run_info->id);
@@ -2019,9 +2803,41 @@ void magictech_process(void)
         return;
     }
 
-    sub_453630();
+    // CE (card RT1): the cast, identified by what it is rather than by what it
+    // cost. Here because this is where a begun spell has passed its upkeep -
+    // the caster conscious, the attributes met, the fatigue paid - and every
+    // begin reaches it, whether from a critter's casting animation, an item or
+    // a script. A spell refused before this point was never cast.
+    // CE (combat AI milestone AI-3): the same point tells the AI who cast,
+    // for a hunter's choice of prey under `ai targeting`.
+    // Only a spell of its own: a weapon's proc, a worn ring's or a used
+    // item's makes nobody a caster (review 2026-11-08, targeting-4).
+    if (magictech_cur_run_info->action == MAGICTECH_ACTION_BEGIN
+        && magictech_cur_run_info->source_obj.obj == magictech_cur_run_info->parent_obj.obj) {
+        ai_note_cast(magictech_cur_run_info->parent_obj.obj);
+    }
 
-    if (!sub_453710()) {
+    if (magictech_cur_run_info->action == MAGICTECH_ACTION_BEGIN
+        && combat_observer_is_enabled()) {
+        char caster[COMBAT_OBSERVER_IDENTITY_SIZE];
+        char source[COMBAT_OBSERVER_IDENTITY_SIZE];
+        char target[COMBAT_OBSERVER_IDENTITY_SIZE];
+        combat_observer_object_id(magictech_cur_run_info->parent_obj.obj, caster);
+        combat_observer_object_id(magictech_cur_run_info->source_obj.obj, source);
+        combat_observer_object_id(magictech_cur_run_info->target_obj.obj, target);
+        combat_observer_spell_cast(caster, source, target,
+            magictech_cur_run_info->spell,
+            (magictech_cur_run_info->flags & MAGICTECH_RUN_FREE) != 0,
+            (magictech_cur_run_info->flags & MAGICTECH_RUN_CE_ON_HIT) != 0
+                ? 0
+                : combat_spell_cast_cost(magictech_cur_run_info->parent_obj.obj,
+                      magictech_cur_run_info->spell,
+                      magictech_cur_run_info->source_obj.obj));
+    }
+
+    magictech_cur_target_ctx_init();
+
+    if (!magictech_source_anti_magic_check()) {
         magictech_cur_id = -1;
         if (magictech_cur_run_info->action < MAGICTECH_ACTION_END) {
             magictech_interrupt_delayed(magictech_cur_run_info->id);
@@ -2030,8 +2846,10 @@ void magictech_process(void)
     }
 
     if (magictech_cur_component_list->cnt > 0) {
-        stru_5E6D28.params = &(magictech_cur_spell_info->target_params[magictech_cur_run_info->action]);
-        target_context_build_list(&stru_5E6D28);
+        // CE (`grenade blasts`): a blast lists the party too.
+        magictech_cur_target_ctx.params = magictech_blast_params(&(magictech_cur_spell_info->target_params[magictech_cur_run_info->action]),
+            &blast_list_params);
+        target_context_build_list(&magictech_cur_target_ctx);
 
         if (magictech_cur_run_info->source_obj.obj != OBJ_HANDLE_NULL
             && obj_field_int32_get(magictech_cur_run_info->source_obj.obj, OBJ_F_TYPE) == OBJ_TYPE_PC
@@ -2043,25 +2861,34 @@ void magictech_process(void)
             magictech_cur_is_fate_maximized = false;
         }
 
-        if (stru_5E3518.cnt == 0) {
+        if (magictech_cur_targets.cnt == 0) {
             dword_5E75DC = 1;
         }
 
-        for (idx = 0; idx < stru_5E3518.cnt; idx++) {
-            stru_5E6D28.target_obj = stru_5E3518.entries[idx].obj;
-            stru_5E6D28.target_loc = stru_5E3518.entries[idx].loc;
-            if (stru_5E6D28.target_obj != OBJ_HANDLE_NULL) {
-                magictech_cur_target_obj_type = obj_field_int32_get(stru_5E6D28.target_obj, OBJ_F_TYPE);
+        for (idx = 0; idx < magictech_cur_targets.cnt; idx++) {
+            magictech_cur_target_ctx.target_obj = magictech_cur_targets.entries[idx].obj;
+            magictech_cur_target_ctx.target_loc = magictech_cur_targets.entries[idx].loc;
+            if (magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL) {
+                magictech_cur_target_obj_type = obj_field_int32_get(magictech_cur_target_ctx.target_obj, OBJ_F_TYPE);
             }
 
-            if (sub_455550(&stru_5E6D28, magictech_cur_run_info)) {
-                if (sub_4537B0()) {
+            if (magictech_target_shield_check(&magictech_cur_target_ctx, magictech_cur_run_info)) {
+                if (magictech_resistance_roll()) {
+                    // CE (magic, milestone MG-2): one roll per target, after
+                    // its resistance - a resisted spell is never critical -
+                    // and only for a target one of its components reaches:
+                    // the list can hold objects none of them affects.
+                    bool critical_rolled = false;
+
+                    magictech_cur_critical = false;
+
                     for (comp = 0; comp < magictech_cur_component_list->cnt; comp++) {
                         magictech_cur_component = &(magictech_cur_component_list->entries[comp]);
-                        stru_5E6D28.params = &(magictech_cur_component->aoe);
+                        magictech_cur_target_ctx.params = magictech_blast_params(&(magictech_cur_component->aoe),
+                            &blast_component_params);
 
-                        if (target_context_evaluate(&stru_5E6D28)) {
-                            sub_453D40();
+                        if (target_context_evaluate(&magictech_cur_target_ctx)) {
+                            magictech_apply_aoe_target();
 
                             if (magictech_cur_spell_info->item_triggers == 0
                                 || magictech_cur_component->item_triggers == 0
@@ -2069,27 +2896,36 @@ void magictech_process(void)
                                     && ((magictech_cur_component->item_triggers & 0x100) == 0
                                         || (magictech_cur_run_info->trigger & 0x100) != 0))) {
                                 dword_5E75DC = 1;
-                                sub_453EE0();
+                                magictech_register_cur_attack();
+                                if (!critical_rolled) {
+                                    magictech_roll_critical(magictech_cur_targets.entries[idx].obj);
+                                    critical_rolled = true;
+                                }
                                 magictech_procs[magictech_cur_component->type]();
 
-                                if (dword_5E7624) {
-                                    comp = dword_5E6D90;
-                                    dword_5E7624 = false;
+                                if (magictech_branch_pending) {
+                                    comp = magictech_branch_target;
+                                    magictech_branch_pending = false;
                                 }
                             }
                         }
                     }
 
-                    if (magictech_cur_run_info->source_obj.obj != qword_5E75B0) {
-                        qword_5E75B8 = magictech_cur_run_info->source_obj.obj;
-                        magictech_cur_run_info->source_obj.obj = stru_5E6D28.target_obj;
-                        stru_5E6D28.target_obj = qword_5E75B8;
-                        if (qword_5E75B8 != OBJ_HANDLE_NULL) {
-                            magictech_cur_target_obj_type = obj_field_int32_get(qword_5E75B8, OBJ_F_TYPE);
+                    if (magictech_cur_critical) {
+                        magictech_apply_critical(&refunded);
+                        magictech_cur_critical = false;
+                    }
+
+                    if (magictech_cur_run_info->source_obj.obj != magictech_cur_source_obj) {
+                        magictech_scratch_obj = magictech_cur_run_info->source_obj.obj;
+                        magictech_cur_run_info->source_obj.obj = magictech_cur_target_ctx.target_obj;
+                        magictech_cur_target_ctx.target_obj = magictech_scratch_obj;
+                        if (magictech_scratch_obj != OBJ_HANDLE_NULL) {
+                            magictech_cur_target_obj_type = obj_field_int32_get(magictech_scratch_obj, OBJ_F_TYPE);
                         }
                     }
                 } else {
-                    sub_45A520(magictech_cur_run_info->parent_obj.obj, stru_5E6D28.target_obj);
+                    magictech_add_resurrect_fx(magictech_cur_run_info->parent_obj.obj, magictech_cur_target_ctx.target_obj);
                 }
             }
         }
@@ -2098,7 +2934,7 @@ void magictech_process(void)
     }
 
     magictech_cur_id = -1;
-    sub_453FA0();
+    magictech_run_advance();
 }
 
 // 0x4514E0
@@ -2115,39 +2951,39 @@ void MTComponentAGoal_ProcFunc(void)
         if (magictech_cur_run_info->parent_obj.obj != OBJ_HANDLE_NULL) {
             loc = obj_field_int64_get(magictech_cur_run_info->parent_obj.obj, OBJ_F_LOCATION);
         } else {
-            loc = stru_5E6D28.source_loc;
+            loc = magictech_cur_target_ctx.source_loc;
         }
 
         if (loc != 0) {
-            new_loc = obj_field_int64_get(stru_5E6D28.target_obj, OBJ_F_LOCATION);
+            new_loc = obj_field_int64_get(magictech_cur_target_ctx.target_obj, OBJ_F_LOCATION);
             if (loc == new_loc) {
-                art_id = obj_field_int32_get(stru_5E6D28.target_obj, OBJ_F_CURRENT_AID);
+                art_id = obj_field_int32_get(magictech_cur_target_ctx.target_obj, OBJ_F_CURRENT_AID);
                 rot = (tig_art_id_rotation_get(art_id) + 4) % 8;
             } else {
                 rot = location_rot(loc, new_loc);
             }
 
-            anim_goal_knockback(stru_5E6D28.target_obj, rot, 4, magictech_cur_run_info->parent_obj.obj);
+            anim_goal_knockback(magictech_cur_target_ctx.target_obj, rot, 4, magictech_cur_run_info->parent_obj.obj);
         }
         break;
     case AG_FOLLOW:
         if (magictech_cur_run_info->parent_obj.obj != OBJ_HANDLE_NULL) {
-            critter_follow(qword_5E75B8, magictech_cur_run_info->parent_obj.obj, true);
+            critter_follow(magictech_scratch_obj, magictech_cur_run_info->parent_obj.obj, true);
         }
         break;
     case AG_KNOCK_DOWN:
-        anim_goal_knockdown(stru_5E6D28.target_obj);
+        anim_goal_knockdown(magictech_cur_target_ctx.target_obj);
         break;
     default:
         if (magictech_cur_run_info->parent_obj.obj != OBJ_HANDLE_NULL
-            && sub_44D500(&goal_data, stru_5E6D28.target_obj, magictech_cur_component->data.agoal.goal)) {
+            && anim_goal_data_init_no_interrupt(&goal_data, magictech_cur_target_ctx.target_obj, magictech_cur_component->data.agoal.goal)) {
             goal_data.params[AGDATA_TARGET_OBJ].obj = magictech_cur_run_info->parent_obj.obj;
             if ((magictech_cur_component->data.agoal.subgoal & 1) != 0) {
                 // __FILE__: "C:\Troika\Code\Game\GameLibX\MagicTech.c"
                 // __LINE__: 3277
-                anim_subgoal_add(stru_5E75C0, &goal_data, __FILE__, __LINE__);
+                anim_subgoal_add(magictech_scratch_anim_id, &goal_data, __FILE__, __LINE__);
             } else {
-                anim_goal_add(&goal_data, &stru_5E75C0);
+                anim_goal_add(&goal_data, &magictech_scratch_anim_id);
             }
         }
         break;
@@ -2157,8 +2993,8 @@ void MTComponentAGoal_ProcFunc(void)
 // 0x4516D0
 void MTComponentAGoalTerminate_ProcFunc(void)
 {
-    if (stru_5E6D28.target_obj != OBJ_HANDLE_NULL) {
-        anim_interrupt_all_goals_of_type(stru_5E6D28.target_obj, magictech_cur_component->data.agoal_terminate.goal, -1);
+    if (magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL) {
+        anim_interrupt_all_goals_of_type(magictech_cur_target_ctx.target_obj, magictech_cur_component->data.agoal_terminate.goal, -1);
     }
 }
 
@@ -2167,7 +3003,7 @@ void MTComponentAIRedirect_ProcFunc(void)
 {
     AiRedirect ai_redirect;
 
-    ai_redirect_init(&ai_redirect, stru_5E6D28.target_obj, stru_5E6D28.target_obj);
+    ai_redirect_init(&ai_redirect, magictech_cur_target_ctx.target_obj, magictech_cur_target_ctx.target_obj);
     ai_redirect.critter_flags = magictech_cur_component->data.ai_redirect.critter_flags;
     ai_redirect.min_iq = magictech_cur_component->data.ai_redirect.min_iq;
     ai_redirect_perform(&ai_redirect);
@@ -2179,10 +3015,17 @@ void MTComponentCast_ProcFunc(void)
     MagicTechInvocation mt_invocation;
 
     magictech_invocation_init(&mt_invocation, OBJ_HANDLE_NULL, magictech_cur_component->data.cast.spell);
-    sub_4440E0(stru_5E6D28.target_obj, &(mt_invocation.target_obj));
-    sub_4440E0(magictech_cur_run_info->parent_obj.obj, &(mt_invocation.parent_obj));
+    object_ref_init(magictech_cur_target_ctx.target_obj, &(mt_invocation.target_obj));
+    object_ref_init(magictech_cur_run_info->parent_obj.obj, &(mt_invocation.parent_obj));
     mt_invocation.flags |= MAGICTECH_INVOCATION_FRIENDLY;
-    mt_invocation.target_loc = stru_5E6D28.target_loc;
+    mt_invocation.target_loc = magictech_cur_target_ctx.target_loc;
+
+    // CE (`on-hit spells free`): a spell cast by an on-hit run is part of
+    // the same hit - the Grenade Launcher's explosion is spell 205, cast by
+    // its spell 203 - so it inherits the mark.
+    if ((magictech_cur_run_info->flags & MAGICTECH_RUN_CE_ON_HIT) != 0) {
+        mt_invocation.flags |= MAGICTECH_INVOCATION_CE_ON_HIT;
+    }
 
     if (mt_invocation.parent_obj.obj != OBJ_HANDLE_NULL) {
         mt_invocation.loc = obj_field_int64_get(mt_invocation.parent_obj.obj, OBJ_F_LOCATION);
@@ -2205,13 +3048,13 @@ void MTComponentCast_ProcFunc(void)
 void MTComponentChargeNBranch_ProcFunc(void)
 {
     if (magictech_cur_run_info->source_obj.obj != OBJ_HANDLE_NULL
-        && !sub_450420(magictech_cur_run_info->source_obj.obj, magictech_cur_component->data.charge_branch.cost, true, magictech_cur_run_info->spell)) {
+        && !magictech_charge_fatigue(magictech_cur_run_info->source_obj.obj, magictech_cur_component->data.charge_branch.cost, true, magictech_cur_run_info->spell)) {
         if (magictech_cur_component->data.charge_branch.branch != -1) {
-            dword_5E7624 = true;
-            dword_5E6D90 = SDL_min(magictech_cur_component->data.charge_branch.branch, magictech_cur_component_list->cnt);
+            magictech_branch_pending = true;
+            magictech_branch_target = SDL_min(magictech_cur_component->data.charge_branch.branch, magictech_cur_component_list->cnt);
         } else {
-            dword_5E7624 = true;
-            dword_5E6D90 = magictech_cur_component_list->cnt;
+            magictech_branch_pending = true;
+            magictech_branch_target = magictech_cur_component_list->cnt;
         }
     }
 }
@@ -2223,15 +3066,15 @@ void MTComponentDamage_ProcFunc(void)
     int dam_min;
     int dam_max;
 
-    if (stru_5E6D28.target_obj == OBJ_HANDLE_NULL) {
+    if (magictech_cur_target_ctx.target_obj == OBJ_HANDLE_NULL) {
         return;
     }
 
-    sub_4B2210(magictech_cur_run_info->parent_obj.obj, stru_5E6D28.target_obj, &combat);
+    combat_context_init(magictech_cur_run_info->parent_obj.obj, magictech_cur_target_ctx.target_obj, &combat);
 
     combat.dam_flags |= magictech_cur_component->data.damage.damage_flags;
 
-    sub_453F20(magictech_cur_run_info->parent_obj.obj, stru_5E6D28.target_obj);
+    magictech_register_attack(magictech_cur_run_info->parent_obj.obj, magictech_cur_target_ctx.target_obj);
 
     if (magictech_cur_run_info->attacker_obj.obj != OBJ_HANDLE_NULL) {
         combat.field_30 = magictech_cur_run_info->attacker_obj.obj;
@@ -2243,7 +3086,14 @@ void MTComponentDamage_ProcFunc(void)
     if ((combat.dam_flags & CDF_SCALE) != 0) {
         if (obj_type_is_critter(magictech_cur_run_info->parent_obj.type)) {
             int aptitude = magictech_cur_run_info->parent_obj.aptitude;
-            if (aptitude > 0) {
+            // CE (magic, zsogg 2026-10-11): under `spell aptitude damage` the
+            // aptitude's part is 30% smaller (`spell_rules_scaled_damage`). A
+            // fate point's spell at maximum stays at the true maximum.
+            if (feature_enabled(FEATURE_SPELL_APTITUDE_DAMAGE) && !magictech_cur_is_fate_maximized) {
+                dam_max = spell_rules_scaled_damage(dam_min, dam_max, aptitude,
+                    SPELL_APTITUDE_DAMAGE_PERCENT);
+                dam_min = dam_max;
+            } else if (aptitude > 0) {
                 dam_max = dam_min + aptitude * (dam_max - dam_min) / 100;
                 dam_min = dam_max;
             } else {
@@ -2256,7 +3106,7 @@ void MTComponentDamage_ProcFunc(void)
 
     if ((combat.dam_flags & CDF_FULL) != 0) {
         if (magictech_cur_component->data.damage.damage_type == DAMAGE_TYPE_FATIGUE) {
-            combat.dam[DAMAGE_TYPE_FATIGUE] = critter_fatigue_current(stru_5E6D28.target_obj) + 10;
+            combat.dam[DAMAGE_TYPE_FATIGUE] = critter_fatigue_current(magictech_cur_target_ctx.target_obj) + 10;
             combat.dam_flags &= ~CDF_FULL;
         }
     } else {
@@ -2268,6 +3118,58 @@ void MTComponentDamage_ProcFunc(void)
     }
 
     combat.flags |= 0x200 | 0x80;
+
+    // CE (magic, milestone MG-2): a damage critical - its bonus on the damage
+    // rolled, before any resistance takes its share, and its stun, knockdown
+    // or long stun, which a target just recovered from a critical's
+    // incapacitation resists under `critical protection` (CR-1).
+    if (magictech_cur_critical
+        && combat.target_obj == magictech_cur_critical_target
+        && (magictech_cur_critical_kind == SPELL_CRITICAL_STUN
+            || magictech_cur_critical_kind == SPELL_CRITICAL_KNOCKDOWN
+            || magictech_cur_critical_kind == SPELL_CRITICAL_LONG_STUN)) {
+        unsigned int flags;
+        int type = magictech_cur_component->data.damage.damage_type < DAMAGE_TYPE_COUNT
+            ? magictech_cur_component->data.damage.damage_type
+            : DAMAGE_TYPE_NORMAL;
+
+        combat.dam[type] = combat.dam[type] * (100 + magictech_cur_critical_bonus) / 100;
+        flags = magictech_cur_critical_kind == SPELL_CRITICAL_KNOCKDOWN ? CDF_KNOCKDOWN : CDF_STUN;
+        flags &= ~crit_guard_filter(magictech_cur_target_ctx.target_obj, flags);
+        combat.dam_flags |= flags;
+        // `combat_dmg` starts no new stun on a critter already stunned.
+        if ((flags & CDF_STUN) != 0
+            && magictech_cur_critical_kind == SPELL_CRITICAL_LONG_STUN
+            && (obj_field_int32_get(magictech_cur_target_ctx.target_obj, OBJ_F_CRITTER_FLAGS) & OCF_STUNNED) == 0) {
+            crit_effects_mark_long_stun(magictech_cur_target_ctx.target_obj);
+        }
+    }
+
+    // CE (`grenade blasts`, DB-2; zsogg, 2026-10-27): a blast's damage falls
+    // off fast from where it lands - HP and fatigue alike - before armour and
+    // resistance take their share.
+    if (magictech_cur_is_blast()
+        && magictech_cur_component->data.damage.damage_type < DAMAGE_TYPE_COUNT) {
+        int type = magictech_cur_component->data.damage.damage_type;
+        int dist = magictech_blast_dist(magictech_cur_target_ctx.target_obj);
+        int rolled = combat.dam[type];
+        char victim[COMBAT_OBSERVER_IDENTITY_SIZE];
+
+        combat.dam[type] = rolled * spell_rules_blast_percent(dist) / 100;
+        combat_observer_object_id(magictech_cur_target_ctx.target_obj, victim);
+        tig_debug_printf("grenade blast: spell %d on %s, %d tile(s) out, damage type %d, %d of %d\n",
+            magictech_cur_run_info->spell, victim, dist, type, combat.dam[type], rolled);
+    }
+
+    // CE (`spell stun length`, card AI-7; zsogg, 2026-11-04): the stun the
+    // spell's own damage gives - not a critical's - lasts its `StunPct`.
+    // `combat_dmg` starts the stun goal, which takes the mark; one it did not
+    // start (the target already stunned, or knocked down) is dropped below.
+    if (feature_enabled(FEATURE_SPELL_STUN_LENGTH)
+        && (magictech_cur_component->data.damage.damage_flags & CDF_STUN) != 0
+        && spell_rules_stun_percent(magictech_cur_run_info->spell) > 100) {
+        spell_rules_mark_stun(combat.target_obj, spell_rules_stun_percent(magictech_cur_run_info->spell));
+    }
 
     if (magictech_cur_component->data.damage.damage_type < DAMAGE_TYPE_COUNT) {
         if (magictech_cur_run_info->field_144 != 0) {
@@ -2285,10 +3187,11 @@ void MTComponentDamage_ProcFunc(void)
     } else if (magictech_cur_component->data.damage.damage_type == DAMAGE_TYPE_COUNT) {
         combat_acid_dmg(&combat);
     }
+    spell_rules_take_stun_percent(combat.target_obj);
 
-    dword_5E75D0 = obj_field_int32_get(combat.target_obj, OBJ_F_FLAGS);
+    magictech_scratch_target_flags = obj_field_int32_get(combat.target_obj, OBJ_F_FLAGS);
 
-    if ((dword_5E75D0 & (OF_DESTROYED | OF_OFF)) == 0
+    if ((magictech_scratch_target_flags & (OF_DESTROYED | OF_OFF)) == 0
         && (combat.dam_flags & CDF_HAVE_DAMAGE) != 0) {
         anim_play_blood_splotch_fx(combat.target_obj, BLOOD_SPLOTCH_TYPE_NORMAL, magictech_cur_component->data.damage.damage_type, &combat);
     }
@@ -2299,20 +3202,20 @@ void MTComponentDestroy_ProcFunc(void)
 {
     unsigned int spell_flags;
 
-    if (stru_5E6D28.target_obj == OBJ_HANDLE_NULL) {
+    if (magictech_cur_target_ctx.target_obj == OBJ_HANDLE_NULL) {
         return;
     }
 
-    spell_flags = obj_field_int32_get(stru_5E6D28.target_obj, OBJ_F_SPELL_FLAGS);
+    spell_flags = obj_field_int32_get(magictech_cur_target_ctx.target_obj, OBJ_F_SPELL_FLAGS);
     if (!magictech_cur_run_info->field_144 || (spell_flags & OSF_SUMMONED) != 0) {
-        object_destroy(stru_5E6D28.target_obj);
+        object_destroy(magictech_cur_target_ctx.target_obj);
 
         if (tig_net_is_active()
             && tig_net_is_host()) {
             PacketObjectDestroy pkt;
 
             pkt.type = 72;
-            pkt.oid = obj_get_id(stru_5E6D28.target_obj);
+            pkt.oid = obj_get_id(magictech_cur_target_ctx.target_obj);
             tig_net_send_app_all(&pkt, sizeof(pkt));
         }
     }
@@ -2321,7 +3224,7 @@ void MTComponentDestroy_ProcFunc(void)
 // 0x451B90
 void MTComponentDispel_ProcFunc(void)
 {
-    magictech_component_dispel(stru_5E6D28.target_obj, magictech_cur_run_info->id);
+    magictech_component_dispel(magictech_cur_target_ctx.target_obj, magictech_cur_run_info->id);
 }
 
 // 0x451BB0
@@ -2434,6 +3337,11 @@ void magictech_component_dispel_internal(int mt_id, int64_t obj)
         if ((flags & OSF_STONED) != 0) {
             flags &= ~OSF_STONED;
             obj_field_int32_set(obj, OBJ_F_SPELL_FLAGS, flags);
+            // FIX (porting bug #115): and the object flag that greys it out,
+            // as the original does (0x451E47 `push $0x80000`, 0x451E4E
+            // `call 0x43D280`, object_flags_unset); a dispelled stone critter
+            // stayed grey in CE.
+            object_flags_unset(obj, OF_STONED);
         }
         if ((flags & OSF_SUMMONED) != 0) {
             object_destroy(obj);
@@ -2441,7 +3349,7 @@ void magictech_component_dispel_internal(int mt_id, int64_t obj)
 
         flags = obj_field_int32_get(obj, OBJ_F_CRITTER_FLAGS2);
         if ((flags & OCF2_PERMA_POLYMORPH) != 0) {
-            sub_452CD0(obj, obj_field_int32_get(obj, OBJ_F_CURRENT_AID));
+            magictech_polymorph_apply_art(obj, obj_field_int32_get(obj, OBJ_F_CURRENT_AID));
 
             flags &= ~OCF2_PERMA_POLYMORPH;
             obj_field_int32_set(obj, OBJ_F_CRITTER_FLAGS2, flags);
@@ -2457,7 +3365,7 @@ void MTComponentEffect_ProcFunc(void)
     int scale;
     int cnt;
 
-    if (stru_5E6D28.target_obj == OBJ_HANDLE_NULL) {
+    if (magictech_cur_target_ctx.target_obj == OBJ_HANDLE_NULL) {
         return;
     }
 
@@ -2472,12 +3380,12 @@ void MTComponentEffect_ProcFunc(void)
 
     if (magictech_cur_component->data.effect.add_remove == 0) {
         while (cnt > 0) {
-            effect_remove_one_typed(stru_5E6D28.target_obj, magictech_cur_component->data.effect.num);
+            effect_remove_one_typed(magictech_cur_target_ctx.target_obj, magictech_cur_component->data.effect.num);
             cnt--;
         }
     } else {
         while (cnt > 0) {
-            effect_add(stru_5E6D28.target_obj,
+            effect_add(magictech_cur_target_ctx.target_obj,
                 magictech_cur_component->data.effect.num,
                 magictech_cur_component->data.effect.cause);
             cnt--;
@@ -2490,7 +3398,7 @@ void MTComponentEyeCandy_ProcFunc(void)
 {
     int mt_id;
 
-    if (stru_5E6D28.target_obj == OBJ_HANDLE_NULL) {
+    if (magictech_cur_target_ctx.target_obj == OBJ_HANDLE_NULL) {
         return;
     }
 
@@ -2501,7 +3409,7 @@ void MTComponentEyeCandy_ProcFunc(void)
                 ? magictech_cur_run_info->id
                 : -1;
             animfx_remove(&spell_eye_candies,
-                stru_5E6D28.target_obj,
+                magictech_cur_target_ctx.target_obj,
                 magictech_cur_component->data.eye_candy.num + 6 * magictech_cur_run_info->spell,
                 mt_id);
 
@@ -2510,7 +3418,7 @@ void MTComponentEyeCandy_ProcFunc(void)
 
                 pkt.type = 77;
                 pkt.subtype = 0;
-                pkt.oid = obj_get_id(stru_5E6D28.target_obj);
+                pkt.oid = obj_get_id(magictech_cur_target_ctx.target_obj);
                 pkt.fx_id = magictech_cur_component->data.eye_candy.num + 6 * magictech_cur_run_info->spell;
                 pkt.mt_id = mt_id;
                 tig_net_send_app_all(&pkt, sizeof(pkt));
@@ -2519,14 +3427,14 @@ void MTComponentEyeCandy_ProcFunc(void)
     } else {
         AnimFxNode node;
 
-        sub_4CCD20(&spell_eye_candies,
+        animfx_node_init(&spell_eye_candies,
             &node,
-            stru_5E6D28.target_obj,
+            magictech_cur_target_ctx.target_obj,
             magictech_cur_run_info->id,
             magictech_cur_component->data.eye_candy.num + 6 * magictech_cur_run_info->spell);
 
-        if (stru_5E6D28.target_obj != OBJ_HANDLE_NULL) {
-            node.rotation = tig_art_id_rotation_get(obj_field_int32_get(stru_5E6D28.target_obj, OBJ_F_CURRENT_AID));
+        if (magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL) {
+            node.rotation = tig_art_id_rotation_get(obj_field_int32_get(magictech_cur_target_ctx.target_obj, OBJ_F_CURRENT_AID));
         }
 
         node.animate = true;
@@ -2536,16 +3444,16 @@ void MTComponentEyeCandy_ProcFunc(void)
         if ((magictech_cur_run_info->flags & MAGICTECH_RUN_0x40) == 0) {
             if (animfx_add(&node)) {
                 if ((node.flags & (ANIMFX_PLAY_CALLBACK | ANIMFX_PLAY_END_CALLBACK)) != 0) {
-                    dword_5E75CC = 1;
+                    magictech_callback_fx_added = 1;
                 }
                 return;
             }
         }
 
         if ((node.flags & (ANIMFX_PLAY_CALLBACK | ANIMFX_PLAY_END_CALLBACK)) != 0) {
-            dword_5E75D4 = 1;
+            magictech_in_callback = 1;
             if ((node.flags & ANIMFX_PLAY_END_CALLBACK) != 0) {
-                dword_5E75D8 = 1;
+                magictech_callback_is_end = 1;
             }
         }
     }
@@ -2558,8 +3466,8 @@ void MTComponentHeal_ProcFunc(void)
     int heal_min;
     int heal_max;
 
-    if (stru_5E6D28.target_obj != OBJ_HANDLE_NULL) {
-        sub_4B2210(magictech_cur_run_info->parent_obj.obj, stru_5E6D28.target_obj, &combat);
+    if (magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL) {
+        combat_context_init(magictech_cur_run_info->parent_obj.obj, magictech_cur_target_ctx.target_obj, &combat);
         combat.dam_flags |= magictech_cur_component->data.heal.damage_flags;
         if ((combat.dam_flags & CDF_FULL) == 0) {
             heal_min = magictech_cur_component->data.heal.damage_min;
@@ -2582,6 +3490,15 @@ void MTComponentHeal_ProcFunc(void)
             } else {
                 combat.dam[DAMAGE_TYPE_NORMAL] = random_between(heal_min, heal_max);
             }
+
+            // CE (`aptitude balance`, card AP1): a friendly heal on a tech
+            // target heals less, by the cut its resistance roll set.
+            if (magictech_cur_friendly_cut > 0) {
+                int type;
+                for (type = 0; type < DAMAGE_TYPE_COUNT; type++) {
+                    combat.dam[type] -= combat.dam[type] * magictech_cur_friendly_cut / 100;
+                }
+            }
         }
 
         combat_heal(&combat);
@@ -2591,13 +3508,13 @@ void MTComponentHeal_ProcFunc(void)
 // 0x4522A0
 void MTComponentIdentify_ProcFunc(void)
 {
-    if (stru_5E6D28.target_obj != OBJ_HANDLE_NULL) {
+    if (magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL) {
         if (obj_type_is_critter(magictech_cur_target_obj_type)) {
-            sub_4EE4C0(magictech_cur_run_info->parent_obj.obj, stru_5E6D28.target_obj);
+            mp_ui_open_charedit_passive(magictech_cur_run_info->parent_obj.obj, magictech_cur_target_ctx.target_obj);
         } else if (magictech_cur_target_obj_type == OBJ_TYPE_CONTAINER) {
-            mp_ui_show_inven_identify(magictech_cur_run_info->parent_obj.obj, stru_5E6D28.target_obj);
+            mp_ui_show_inven_identify(magictech_cur_run_info->parent_obj.obj, magictech_cur_target_ctx.target_obj);
         } else {
-            sub_4EE3A0(magictech_cur_run_info->parent_obj.obj, stru_5E6D28.target_obj);
+            mp_ui_examine_object(magictech_cur_run_info->parent_obj.obj, magictech_cur_target_ctx.target_obj);
         }
     }
 }
@@ -2608,10 +3525,10 @@ void MTComponentInterrupt_ProcFunc(void)
     MagicTechInvocation mt_invocation;
 
     magictech_invocation_init(&mt_invocation, OBJ_HANDLE_NULL, magictech_cur_component->data.interrupt.magictech);
-    sub_4440E0(stru_5E6D28.target_obj, &(mt_invocation.target_obj));
-    mt_invocation.target_loc = stru_5E6D28.target_loc;
+    object_ref_init(magictech_cur_target_ctx.target_obj, &(mt_invocation.target_obj));
+    mt_invocation.target_loc = magictech_cur_target_ctx.target_loc;
     if (mt_invocation.target_obj.obj != OBJ_HANDLE_NULL || mt_invocation.target_loc != OBJ_HANDLE_NULL) {
-        sub_4573D0(&mt_invocation);
+        magictech_interrupt_matching(&mt_invocation);
     }
 }
 
@@ -2624,8 +3541,8 @@ void MTComponentObjFlag_ProcFunc(void)
         magictech_cur_run_info->field_138 &= ~magictech_cur_component->data.obj_flag.value;
     }
 
-    magictech_component_obj_flag(stru_5E6D28.target_obj,
-        stru_5E6D28.self_obj,
+    magictech_component_obj_flag(magictech_cur_target_ctx.target_obj,
+        magictech_cur_target_ctx.self_obj,
         magictech_cur_component->data.obj_flag.flags_fld,
         magictech_cur_component->data.obj_flag.value,
         magictech_cur_component->data.obj_flag.state,
@@ -2636,13 +3553,13 @@ void MTComponentObjFlag_ProcFunc(void)
         && tig_net_is_host()) {
         PacketMagicTechObjFlag pkt;
 
-        sub_4F0640(stru_5E6D28.target_obj, &(pkt.field_8));
-        sub_4F0640(stru_5E6D28.self_obj, &(pkt.self_oid));
+        mp_obj_to_oid(magictech_cur_target_ctx.target_obj, &(pkt.field_8));
+        mp_obj_to_oid(magictech_cur_target_ctx.self_obj, &(pkt.self_oid));
         pkt.fld = magictech_cur_component->data.obj_flag.flags_fld;
         pkt.value = magictech_cur_component->data.obj_flag.value;
         pkt.state = magictech_cur_component->data.obj_flag.state;
-        sub_4F0640(magictech_cur_run_info->parent_obj.obj, &(pkt.parent_oid));
-        sub_4F0640(magictech_cur_run_info->source_obj.obj, &(pkt.source_oid));
+        mp_obj_to_oid(magictech_cur_run_info->parent_obj.obj, &(pkt.parent_oid));
+        mp_obj_to_oid(magictech_cur_run_info->source_obj.obj, &(pkt.source_oid));
 
         tig_net_send_app_all(&pkt, sizeof(pkt));
     }
@@ -2653,7 +3570,7 @@ void MTComponentMovement_ProcFunc(void)
 {
     int64_t loc = 0;
 
-    if (stru_5E6D28.target_obj != OBJ_HANDLE_NULL
+    if (magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL
         && !magictech_cur_run_info->field_144) {
         switch (magictech_cur_component->data.movement.move_location) {
         case 0:
@@ -2672,7 +3589,7 @@ void MTComponentMovement_ProcFunc(void)
                     teleport_data.loc = loc;
                     teleport_data.map = map_current_map();
                     teleport_data.flags = TELEPORT_RENDER_LOCK | TELEPORT_SKIP_FOLLOWERS;
-                    teleport_data.obj = stru_5E6D28.target_obj;
+                    teleport_data.obj = magictech_cur_target_ctx.target_obj;
                     teleport_do(&teleport_data);
                     return;
                 }
@@ -2688,18 +3605,18 @@ void MTComponentMovement_ProcFunc(void)
             }
             break;
         case 3:
-            sub_452650(stru_5E6D28.target_obj);
+            magictech_teleport_to_area(magictech_cur_target_ctx.target_obj);
             break;
         }
 
         if (loc != 0) {
-            sub_455350(stru_5E6D28.target_obj, loc);
+            magictech_teleport_move(magictech_cur_target_ctx.target_obj, loc);
         }
     }
 }
 
 // 0x452650
-void sub_452650(int64_t obj)
+void magictech_teleport_to_area(int64_t obj)
 {
     int area = AREA_UNKNOWN;
     int cur_map;
@@ -2719,7 +3636,7 @@ void sub_452650(int64_t obj)
         }
     }
 
-    if (area > 0 && antiteleport_check(stru_5E6D28.target_obj, 0)) {
+    if (area > 0 && antiteleport_check(magictech_cur_target_ctx.target_obj, 0)) {
         loc = area_get_location(area);
 
         if (tig_net_is_active()) {
@@ -2751,7 +3668,7 @@ void sub_452650(int64_t obj)
 // 0x452800
 void MTComponentRecharge_ProcFunc(void)
 {
-    magictech_component_recharge(stru_5E6D28.target_obj,
+    magictech_component_recharge(magictech_cur_target_ctx.target_obj,
         magictech_cur_component->data.recharge.num,
         magictech_cur_component->data.recharge.max);
 }
@@ -2763,8 +3680,8 @@ void MTComponentSummon_ProcFunc(void)
 
     summon_info.field_0.obj = magictech_cur_run_info->parent_obj.obj;
     summon_info.field_30.obj = magictech_cur_run_info->target_obj.obj;
-    summon_info.loc = stru_5E6D28.target_loc;
-    summon_info.summoned_obj_ptr = &qword_5E75B8;
+    summon_info.loc = magictech_cur_target_ctx.target_loc;
+    summon_info.summoned_obj_ptr = &magictech_scratch_obj;
     summon_info.palette = magictech_cur_component->data.summon.palette;
     summon_info.field_C8 = magictech_cur_component->data.summon.list;
 
@@ -2776,8 +3693,8 @@ void MTComponentSummon_ProcFunc(void)
 
     magictech_effect_summon(&summon_info);
 
-    stru_5E6D28.summoned_obj = qword_5E75B8;
-    sub_4554B0(magictech_cur_run_info, qword_5E75B8);
+    magictech_cur_target_ctx.summoned_obj = magictech_scratch_obj;
+    magictech_summoned_obj_add(magictech_cur_run_info, magictech_scratch_obj);
 }
 
 // 0x452900
@@ -2786,38 +3703,38 @@ void magictech_pick_proto_from_list(ObjectID* oid, int list)
     int rnd;
     int idx;
 
-    switch (stru_5B0ED8[list].type) {
+    switch (magictech_summon_tables[list].type) {
     case 0:
         rnd = random_between(0, 100);
-        for (idx = 0; idx < stru_5B0ED8[list].cnt; idx++) {
-            if (rnd < stru_5B0ED8[list].entries[idx].value) {
+        for (idx = 0; idx < magictech_summon_tables[list].cnt; idx++) {
+            if (rnd < magictech_summon_tables[list].entries[idx].value) {
                 break;
             }
 
-            rnd -= stru_5B0ED8[list].entries[idx].value;
+            rnd -= magictech_summon_tables[list].entries[idx].value;
         }
-        if (idx >= stru_5B0ED8[list].cnt) {
+        if (idx >= magictech_summon_tables[list].cnt) {
             tig_debug_printf("MagicTech: Error: magictech_pick_proto_from_list: went off end of list!\n");
             idx = 0;
         }
         break;
     case 1:
-        for (idx = 0; idx < stru_5B0ED8[list].cnt; idx++) {
-            if (magictech_cur_run_info->parent_obj.aptitude <= stru_5B0ED8[list].entries[idx].value) {
+        for (idx = 0; idx < magictech_summon_tables[list].cnt; idx++) {
+            if (magictech_cur_run_info->parent_obj.aptitude <= magictech_summon_tables[list].entries[idx].value) {
                 break;
             }
         }
         break;
     }
 
-    *oid = obj_get_id(sub_4685A0(stru_5B0ED8[list].entries[idx].basic_prototype));
+    *oid = obj_get_id(proto_get_by_description(magictech_summon_tables[list].entries[idx].basic_prototype));
 }
 
 // 0x4529D0
 void MTComponentTerminate_ProcFunc(void)
 {
-    dword_5E7624 = 1;
-    dword_5E6D90 = magictech_cur_component_list->cnt;
+    magictech_branch_pending = 1;
+    magictech_branch_target = magictech_cur_component_list->cnt;
 }
 
 // 0x4529F0
@@ -2825,8 +3742,8 @@ void MTComponentTestNBranch_ProcFunc(void)
 {
     int value;
 
-    if (stru_5E6D28.target_obj != OBJ_HANDLE_NULL && obj_type_is_critter(magictech_cur_target_obj_type)) {
-        value = obj_field_int32_get(stru_5E6D28.target_obj, magictech_cur_component->data.test_in_branch.field_40);
+    if (magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL && obj_type_is_critter(magictech_cur_target_obj_type)) {
+        value = obj_field_int32_get(magictech_cur_target_ctx.target_obj, magictech_cur_component->data.test_in_branch.field_40);
         switch (magictech_cur_component->data.test_in_branch.field_44) {
         case 0:
             if (value == magictech_cur_component->data.test_in_branch.field_48) {
@@ -2858,14 +3775,14 @@ void MTComponentTestNBranch_ProcFunc(void)
             break;
         }
 
-        dword_5E7624 = true;
+        magictech_branch_pending = true;
         if (magictech_cur_component->data.test_in_branch.field_4C != -1) {
-            dword_5E6D90 = magictech_cur_component->data.test_in_branch.field_4C;
-            if (dword_5E6D90 >= magictech_cur_component_list->cnt) {
-                dword_5E6D90 = magictech_cur_component_list->cnt;
+            magictech_branch_target = magictech_cur_component->data.test_in_branch.field_4C;
+            if (magictech_branch_target >= magictech_cur_component_list->cnt) {
+                magictech_branch_target = magictech_cur_component_list->cnt;
             }
         } else {
-            dword_5E6D90 = magictech_cur_component_list->cnt;
+            magictech_branch_target = magictech_cur_component_list->cnt;
         }
     }
 }
@@ -2873,7 +3790,7 @@ void MTComponentTestNBranch_ProcFunc(void)
 // 0x452AD0
 void MTComponentTrait_ProcFunc(void)
 {
-    magictech_component_trait(stru_5E6D28.target_obj, &(magictech_cur_component->data.trait), magictech_cur_target_obj_type);
+    magictech_component_trait(magictech_cur_target_ctx.target_obj, &(magictech_cur_component->data.trait), magictech_cur_target_obj_type);
 }
 
 // 0x452B00
@@ -2904,8 +3821,8 @@ void magictech_component_trait(int64_t obj, MagicTechComponentTrait* trait, int 
             int rot;
 
             for (inventory_location = FIRST_WEAR_INV_LOC; inventory_location <= LAST_WEAR_INV_LOC; inventory_location++) {
-                sub_464C50(obj, inventory_location);
-                if (!sub_464C50(obj, inventory_location)) {
+                item_unequip_location(obj, inventory_location);
+                if (!item_unequip_location(obj, inventory_location)) {
                     int64_t item_obj = item_wield_get(obj, inventory_location);
                     if (item_obj != OBJ_HANDLE_NULL) {
                         if (!item_drop(item_obj)) {
@@ -2915,7 +3832,10 @@ void magictech_component_trait(int64_t obj, MagicTechComponentTrait* trait, int 
                 }
             }
 
-            weapon = tig_art_critter_id_weapon_get(art_id);
+            // FIX (porting bug #398): armed or not, 0 or 1 (0x452C18
+            // `neg; sbb; neg`). A body's monster art has no weapon past 1, so
+            // a dagger's 2 drew nothing standing and had no attack.
+            weapon = tig_art_critter_id_weapon_get(art_id) != 0 ? 1 : 0;
             anim = tig_art_id_anim_get(art_id);
             rot = tig_art_id_rotation_get(art_id);
 
@@ -2932,13 +3852,13 @@ void magictech_component_trait(int64_t obj, MagicTechComponentTrait* trait, int 
                 obj_field_int32_set(obj, OBJ_F_BLIT_FLAGS, TIG_ART_BLT_BLEND_ADD);
             }
         } else {
-            sub_452CD0(obj, art_id);
+            magictech_polymorph_apply_art(obj, art_id);
         }
     }
 }
 
 // 0x452CD0
-void sub_452CD0(int64_t obj, tig_art_id_t art_id)
+void magictech_polymorph_apply_art(int64_t obj, tig_art_id_t art_id)
 {
     int specie;
     unsigned int flags;
@@ -2977,12 +3897,12 @@ void MTComponentTraitIdx_ProcFunc(void)
 {
     int value;
 
-    if (stru_5E6D28.target_obj != OBJ_HANDLE_NULL && obj_type_is_critter(magictech_cur_target_obj_type)) {
+    if (magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL && obj_type_is_critter(magictech_cur_target_obj_type)) {
         if (magictech_cur_component->data.trait_idx.field_44 == OBJ_F_CRITTER_STAT_BASE_IDX) {
-            value = stat_base_get(stru_5E6D28.target_obj,
+            value = stat_base_get(magictech_cur_target_ctx.target_obj,
                 magictech_cur_component->data.trait_idx.field_40);
         } else {
-            value = obj_arrayfield_int32_get(stru_5E6D28.target_obj,
+            value = obj_arrayfield_int32_get(magictech_cur_target_ctx.target_obj,
                 magictech_cur_component->data.trait_idx.field_44,
                 magictech_cur_component->data.trait_idx.field_40);
         }
@@ -2990,11 +3910,11 @@ void MTComponentTraitIdx_ProcFunc(void)
         if (magictech_cur_component->data.trait_idx.field_48 == 0) {
             value = value * magictech_cur_component->data.trait_idx.field_4C / magictech_cur_component->data.trait_idx.field_50 + magictech_cur_component->data.trait_idx.field_54;
             if (magictech_cur_component->data.trait_idx.field_44 == OBJ_F_CRITTER_STAT_BASE_IDX) {
-                stat_base_set(stru_5E6D28.target_obj,
+                stat_base_set(magictech_cur_target_ctx.target_obj,
                     magictech_cur_component->data.trait_idx.field_40,
                     value);
             } else {
-                obj_arrayfield_int32_set(stru_5E6D28.target_obj,
+                obj_arrayfield_int32_set(magictech_cur_target_ctx.target_obj,
                     magictech_cur_component->data.trait_idx.field_44,
                     magictech_cur_component->data.trait_idx.field_40, value);
             }
@@ -3007,13 +3927,13 @@ void MTComponentTrait64_ProcFunc(void)
 {
     switch (magictech_cur_component->data.trait64.field_44) {
     case 0:
-        obj_field_int64_set(stru_5E6D28.target_obj, magictech_cur_component->data.trait64.field_40, stru_5E6D28.target_loc);
-        obj_field_int32_set(stru_5E6D28.target_obj, OBJ_F_CRITTER_TELEPORT_MAP, map_current_map());
+        obj_field_int64_set(magictech_cur_target_ctx.target_obj, magictech_cur_component->data.trait64.field_40, magictech_cur_target_ctx.target_loc);
+        obj_field_int32_set(magictech_cur_target_ctx.target_obj, OBJ_F_CRITTER_TELEPORT_MAP, map_current_map());
         break;
     case 1:
     case 2:
-        qword_5E75B8 = magictech_cur_run_info->parent_obj.obj;
-        obj_field_handle_set(stru_5E6D28.target_obj, magictech_cur_component->data.trait64.field_40, qword_5E75B8);
+        magictech_scratch_obj = magictech_cur_run_info->parent_obj.obj;
+        obj_field_handle_set(magictech_cur_target_ctx.target_obj, magictech_cur_component->data.trait64.field_40, magictech_scratch_obj);
         break;
     }
 }
@@ -3021,10 +3941,10 @@ void MTComponentTrait64_ProcFunc(void)
 // 0x452ED0
 void MTComponentUse_ProcFunc(void)
 {
-    if (stru_5E6D28.target_obj != OBJ_HANDLE_NULL) {
-        object_script_execute(stru_5E6D28.target_obj,
-            stru_5E6D28.target_obj,
-            stru_5E6D28.target_obj,
+    if (magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL) {
+        object_script_execute(magictech_cur_target_ctx.target_obj,
+            magictech_cur_target_ctx.target_obj,
+            magictech_cur_target_ctx.target_obj,
             SAP_USE,
             0);
     }
@@ -3042,7 +3962,7 @@ void MTComponentEnvFlag_ProcFunc(void)
 }
 
 // 0x452F20
-bool sub_452F20(void)
+bool magictech_process_upkeep(void)
 {
     bool v1;
     bool v2;
@@ -3082,7 +4002,8 @@ bool sub_452F20(void)
 
             if (v2) {
                 if ((magictech_cur_spell_info->flags & 0x100) == 0
-                    && !sub_4507D0(magictech_cur_run_info->source_obj.obj, magictech_cur_run_info->spell)) {
+                    && (magictech_cur_run_info->flags & MAGICTECH_RUN_CE_PREPAID) == 0
+                    && !magictech_charge_spell_fatigue(magictech_cur_run_info->source_obj.obj, magictech_cur_run_info->spell)) {
                     v1 = true;
                     mes_file_entry.num = 600; // "Not enough Energy."
                 }
@@ -3098,23 +4019,29 @@ bool sub_452F20(void)
             }
         }
 
-        qword_5E75B8 = magictech_cur_run_info->target_obj.obj;
+        magictech_scratch_obj = magictech_cur_run_info->target_obj.obj;
 
-        if (qword_5E75B8 == OBJ_HANDLE_NULL) {
-            qword_5E75B8 = magictech_cur_run_info->source_obj.obj;
+        if (magictech_scratch_obj == OBJ_HANDLE_NULL) {
+            magictech_scratch_obj = magictech_cur_run_info->source_obj.obj;
         }
 
-        if (qword_5E75B8 != OBJ_HANDLE_NULL) {
-            if (magictech_cur_spell_info->no_stack) {
+        if (magictech_scratch_obj != OBJ_HANDLE_NULL) {
+            // CE (magic, milestone MG-3): under `spell no stacking` the
+            // table's `NoStack` spells are refused here too, for a cast that
+            // reached this point some other way than a critter's own casting
+            // (which `anim_pay_spell_cost` refuses before paying).
+            if (magictech_cur_spell_info->no_stack
+                || (feature_enabled(FEATURE_SPELL_NO_STACKING)
+                    && spell_rules_no_stack(magictech_cur_run_info->spell))) {
                 int other_mt_id;
-                if (sub_453410(magictech_cur_run_info->id, magictech_cur_run_info->spell, qword_5E75B8, &other_mt_id)
+                if (magictech_run_duplicate_find(magictech_cur_run_info->id, magictech_cur_run_info->spell, magictech_scratch_obj, &other_mt_id)
                     && magictech_cur_run_info->id != other_mt_id) {
                     return false;
                 }
             }
         }
 
-        sub_4534E0(magictech_cur_run_info);
+        magictech_cancel_conflicting_runs(magictech_cur_run_info);
         return true;
     }
 
@@ -3137,14 +4064,14 @@ bool sub_452F20(void)
             }
 
             if (v2) {
-                if (!sub_4532F0(magictech_cur_run_info->source_obj.obj, magictech_cur_run_info->spell)) {
+                if (!magictech_charge_maintain_fatigue(magictech_cur_run_info->source_obj.obj, magictech_cur_run_info->spell)) {
                     v1 = true;
                     mes_file_entry.num = 601; // "Maintain terminated."
                 }
             }
 
             if (magictech_cur_run_info->field_144 != 0) {
-                if (!sub_453370(magictech_cur_run_info->source_obj.obj, magictech_cur_run_info->spell, magictech_cur_run_info->field_144)) {
+                if (!magictech_charge_maintain_fatigue_pct(magictech_cur_run_info->source_obj.obj, magictech_cur_run_info->spell, magictech_cur_run_info->field_144)) {
                     v1 = true;
                     mes_file_entry.num = 601; // "Maintain terminated."
                 }
@@ -3159,8 +4086,8 @@ bool sub_452F20(void)
 
                 magictech_cur_run_info->action = MAGICTECH_ACTION_END;
 
-                stru_5E3518.cnt = 0;
-                sub_451070(magictech_cur_run_info);
+                magictech_cur_targets.cnt = 0;
+                magictech_process_run_info(magictech_cur_run_info);
 
                 return false;
             }
@@ -3173,7 +4100,7 @@ bool sub_452F20(void)
 }
 
 // 0x4532F0
-bool sub_4532F0(int64_t obj, int magictech)
+bool magictech_charge_maintain_fatigue(int64_t obj, int magictech)
 {
     int cost;
 
@@ -3187,11 +4114,11 @@ bool sub_4532F0(int64_t obj, int magictech)
         cost *= 2;
     }
 
-    return sub_450420(obj, cost, true, magictech);
+    return magictech_charge_fatigue(obj, cost, true, magictech);
 }
 
 // 0x453370
-bool sub_453370(int64_t obj, int magictech, int a3)
+bool magictech_charge_maintain_fatigue_pct(int64_t obj, int magictech, int a3)
 {
     int cost;
     int v1;
@@ -3212,11 +4139,11 @@ bool sub_453370(int64_t obj, int magictech, int a3)
         cost *= 2;
     }
 
-    return sub_450420(obj, cost, true, magictech);
+    return magictech_charge_fatigue(obj, cost, true, magictech);
 }
 
 // 0x453410
-bool sub_453410(int mt_id, int spell, int64_t obj, int* other_mt_id_ptr)
+bool magictech_run_duplicate_find(int mt_id, int spell, int64_t obj, int* other_mt_id_ptr)
 {
     int idx;
 
@@ -3249,8 +4176,25 @@ bool sub_453410(int mt_id, int spell, int64_t obj, int* other_mt_id_ptr)
     return false;
 }
 
+bool magictech_recast_refused(int64_t caster_obj, int spell, int64_t target_obj, int mt_id)
+{
+    int64_t obj;
+
+    if (!feature_enabled(FEATURE_SPELL_NO_STACKING)
+        || !spell_rules_no_stack(spell)
+        || caster_obj == OBJ_HANDLE_NULL) {
+        return false;
+    }
+
+    // As the stock duplicate check reads it: the target, or the caster.
+    obj = target_obj != OBJ_HANDLE_NULL ? target_obj : caster_obj;
+
+    return magictech_run_duplicate_find(mt_id, spell, obj, NULL)
+        || !magictech_disallowed_flags_check(caster_obj, target_obj, &(magictech_spells[spell]));
+}
+
 // 0x4534E0
-void sub_4534E0(MagicTechRunInfo* run_info)
+void magictech_cancel_conflicting_runs(MagicTechRunInfo* run_info)
 {
     int index;
     MagicTechInfo* info;
@@ -3287,26 +4231,26 @@ void sub_4534E0(MagicTechRunInfo* run_info)
 }
 
 // 0x453630
-void sub_453630(void)
+void magictech_cur_target_ctx_init(void)
 {
-    target_context_init(&stru_5E6D28, 0, magictech_cur_run_info->source_obj.obj);
-    stru_5E6D28.targets = &stru_5E3518;
-    stru_5E6D28.obj_list = &magictech_cur_run_info->objlist;
-    stru_5E6D28.summoned_obj_list = &magictech_cur_run_info->summoned_obj;
-    stru_5E6D28.orig_target_obj = magictech_cur_run_info->target_obj.obj;
-    stru_5E6D28.orig_target_loc = magictech_cur_run_info->target_obj.loc;
-    stru_5E6D28.attacker_obj = magictech_cur_run_info->attacker_obj.obj;
-    stru_5E6D28.summoned_obj = OBJ_HANDLE_NULL;
-    stru_5E6D28.self_obj = magictech_cur_run_info->parent_obj.obj;
-    qword_5E75B0 = magictech_cur_run_info->source_obj.obj;
+    target_context_init(&magictech_cur_target_ctx, 0, magictech_cur_run_info->source_obj.obj);
+    magictech_cur_target_ctx.targets = &magictech_cur_targets;
+    magictech_cur_target_ctx.obj_list = &magictech_cur_run_info->objlist;
+    magictech_cur_target_ctx.summoned_obj_list = &magictech_cur_run_info->summoned_obj;
+    magictech_cur_target_ctx.orig_target_obj = magictech_cur_run_info->target_obj.obj;
+    magictech_cur_target_ctx.orig_target_loc = magictech_cur_run_info->target_obj.loc;
+    magictech_cur_target_ctx.attacker_obj = magictech_cur_run_info->attacker_obj.obj;
+    magictech_cur_target_ctx.summoned_obj = OBJ_HANDLE_NULL;
+    magictech_cur_target_ctx.self_obj = magictech_cur_run_info->parent_obj.obj;
+    magictech_cur_source_obj = magictech_cur_run_info->source_obj.obj;
 
     if (magictech_cur_run_info->source_obj.obj == OBJ_HANDLE_NULL) {
-        stru_5E6D28.source_loc = magictech_cur_run_info->source_obj.loc;
+        magictech_cur_target_ctx.source_loc = magictech_cur_run_info->source_obj.loc;
     }
 }
 
 // 0x453710
-bool sub_453710(void)
+bool magictech_source_anti_magic_check(void)
 {
     MesFileEntry mes_file_entry;
 
@@ -3318,8 +4262,8 @@ bool sub_453710(void)
         return true;
     }
 
-    stru_5E6D28.source_spell_flags = obj_field_int32_get(magictech_cur_run_info->source_obj.obj, OBJ_F_SPELL_FLAGS);
-    if ((stru_5E6D28.source_spell_flags & OSF_ANTI_MAGIC_SHELL) == 0
+    magictech_cur_target_ctx.source_spell_flags = obj_field_int32_get(magictech_cur_run_info->source_obj.obj, OBJ_F_SPELL_FLAGS);
+    if ((magictech_cur_target_ctx.source_spell_flags & OSF_ANTI_MAGIC_SHELL) == 0
         || (magictech_cur_run_info->field_138 & 0x800) != 0) {
         return true;
     }
@@ -3335,9 +4279,11 @@ bool sub_453710(void)
 }
 
 // 0x4537B0
-bool sub_4537B0(void)
+bool magictech_resistance_roll(void)
 {
     int v1 = 0;
+
+    magictech_cur_friendly_cut = 0;
 
     if (magictech_cur_run_info->action != MAGICTECH_ACTION_BEGIN) {
         return true;
@@ -3354,27 +4300,45 @@ bool sub_4537B0(void)
     dword_5E75A0 = 0;
     magictech_cur_run_info->field_144 = 0;
 
-    if (stru_5E6D28.target_obj == OBJ_HANDLE_NULL) {
+    if (magictech_cur_target_ctx.target_obj == OBJ_HANDLE_NULL) {
         return true;
     }
 
     if (magictech_cur_run_info->spell == SPELL_DISINTEGRATE
-        && obj_type_is_critter(obj_field_int32_get(stru_5E6D28.target_obj, OBJ_F_TYPE))
-        && (obj_field_int32_get(stru_5E6D28.target_obj, OBJ_F_CRITTER_FLAGS2) & OCF2_NO_DISINTEGRATE) != 0) {
+        && obj_type_is_critter(obj_field_int32_get(magictech_cur_target_ctx.target_obj, OBJ_F_TYPE))
+        && (obj_field_int32_get(magictech_cur_target_ctx.target_obj, OBJ_F_CRITTER_FLAGS2) & OCF2_NO_DISINTEGRATE) != 0) {
         return false;
     }
 
-    if (magictech_cur_run_info->parent_obj.obj != stru_5E6D28.target_obj) {
-        if (obj_field_int32_get(stru_5E6D28.target_obj, OBJ_F_TYPE) == OBJ_TYPE_PC
-            && fate_resolve(stru_5E6D28.target_obj, FATE_SAVE_AGAINST_MAGICK)) {
+    // CE (`aptitude balance`, card AP1): a friendly spell is not resisted:
+    // a heal heals less (`MTComponentHeal_ProcFunc`), a buff may fail.
+    {
+        int strength = magictech_friendly_tech_strength(magictech_cur_run_info->parent_obj.obj,
+            magictech_cur_target_ctx.target_obj,
+            magictech_cur_run_info->spell);
+        if (strength >= 0) {
+            int cut = item_aptitude_cut(strength);
+            if (magictech_spell_heals(magictech_cur_run_info->spell)) {
+                magictech_cur_friendly_cut = cut;
+                return true;
+            }
+            return random_between(1, 100) > cut;
+        }
+    }
+
+    if (magictech_cur_run_info->parent_obj.obj != magictech_cur_target_ctx.target_obj) {
+        if (obj_field_int32_get(magictech_cur_target_ctx.target_obj, OBJ_F_TYPE) == OBJ_TYPE_PC
+            && fate_resolve(magictech_cur_target_ctx.target_obj, FATE_SAVE_AGAINST_MAGICK)) {
             dword_5E75A0 = 100;
             magictech_cur_run_info->field_144 = 10;
         } else {
             // CE: The original code does not account for magic resistance
-            // adjustments from equipped items.
-            int resistance = object_get_resistance(stru_5E6D28.target_obj, RESISTANCE_TYPE_MAGIC, false);
+            // adjustments from equipped items. Kept, unswitched, by zsogg's
+            // decision (2026-10-21): worn armour's magic resistance counts
+            // against spells.
+            int resistance = object_get_resistance(magictech_cur_target_ctx.target_obj, RESISTANCE_TYPE_MAGIC, false);
             if (!magictech_cur_is_fate_maximized) {
-                int aptitude = stat_level_get(stru_5E6D28.target_obj, STAT_MAGICK_TECH_APTITUDE);
+                int aptitude = stat_level_get(magictech_cur_target_ctx.target_obj, STAT_MAGICK_TECH_APTITUDE);
                 if (aptitude < 0) {
                     resistance = 100 - (100 - resistance) * (aptitude + 100) / 100;
                 }
@@ -3400,23 +4364,23 @@ bool sub_4537B0(void)
         }
     }
 
-    if (stru_5E6D28.target_obj == OBJ_HANDLE_NULL
-        || magictech_cur_run_info->parent_obj.obj == stru_5E6D28.target_obj
+    if (magictech_cur_target_ctx.target_obj == OBJ_HANDLE_NULL
+        || magictech_cur_run_info->parent_obj.obj == magictech_cur_target_ctx.target_obj
         || magictech_cur_resistance->stat == -1
         || !obj_type_is_critter(magictech_cur_target_obj_type)) {
         return true;
     }
 
     if (magictech_cur_resistance->stat == STAT_WILLPOWER
-        && stat_is_extraordinary(stru_5E6D28.target_obj, STAT_WILLPOWER)) {
+        && stat_is_extraordinary(magictech_cur_target_ctx.target_obj, STAT_WILLPOWER)) {
         if ((magictech_cur_spell_info->flags & MAGICTECH_AGGRESSIVE) != 0
             && magictech_cur_run_info->action != MAGICTECH_ACTION_END) {
-            sub_453F20(magictech_cur_run_info->parent_obj.obj, stru_5E6D28.target_obj);
+            magictech_register_attack(magictech_cur_run_info->parent_obj.obj, magictech_cur_target_ctx.target_obj);
         }
         return false;
     }
 
-    int v2 = magictech_cur_resistance->value + stat_level_get(stru_5E6D28.target_obj, magictech_cur_resistance->stat) - v1;
+    int v2 = magictech_cur_resistance->value + stat_level_get(magictech_cur_target_ctx.target_obj, magictech_cur_resistance->stat) - v1;
     if (v2 > 0) {
         int v3 = random_between(1, 20);
         if (v3 <= v2) {
@@ -3462,11 +4426,20 @@ int magictech_cast_spell_fail_chance(int64_t attacker_obj, int64_t target_obj, i
     if ((info->flags & MAGICTECH_IS_TECH) == 0) {
         // Self-cast spells should never fail.
         if (attacker_obj != target_obj) {
+            // CE (`aptitude balance`, card AP1): a friendly spell heals for
+            // certain; a buff fails on the curve.
+            int strength = magictech_friendly_tech_strength(attacker_obj, target_obj, spell);
+            if (strength >= 0) {
+                return magictech_spell_heals(spell) ? 0 : item_aptitude_cut(strength);
+            }
+
             // Retrieve the target's base magic resistance, which is also the
             // base chance for a spell to fail.
 
             // CE: The original code does not account for magic resistance
-            // adjustments from equipped items.
+            // adjustments from equipped items. Kept, unswitched, by zsogg's
+            // decision (2026-10-21): worn armour's magic resistance counts
+            // against spells.
             resistance = object_get_resistance(target_obj, RESISTANCE_TYPE_MAGIC, false);
 
             if (!magictech_cur_is_fate_maximized) {
@@ -3480,6 +4453,15 @@ int magictech_cast_spell_fail_chance(int64_t attacker_obj, int64_t target_obj, i
                 if (aptitude < 0) {
                     resistance = 100 - (100 - resistance) * (aptitude + 100) / 100;
                 }
+            }
+
+            // CE (`aptitude balance`, zsogg 2026-11-12; card AP1): a damage
+            // spell never fails for resistance, it loses the margin. Stock
+            // reported the resistance as its failure, so an enemy refused
+            // Fireflash at a tech player from resistance 38 (code 8) and
+            // used its staff (measured 2026-11-12).
+            if (feature_enabled(FEATURE_APTITUDE_BALANCE) && (info->flags & MAGICTECH_HAVE_DAMAGE) != 0) {
+                resistance = magictech_damage_resisted(resistance);
             }
 
             // "If the spell does not do damage, but has a "saving throw"
@@ -3571,68 +4553,94 @@ int magictech_use_item_fail_chance(int64_t attacker_obj, int64_t item_obj, int64
 }
 
 // 0x453D40
-void sub_453D40(void)
+void magictech_apply_aoe_target(void)
 {
     if (magictech_cur_component->apply_aoe.tgt == TGT_NONE) {
         return;
     }
 
     if ((magictech_cur_component->apply_aoe.tgt & TGT_SELF) != 0) {
-        stru_5E6D28.target_obj = magictech_cur_run_info->parent_obj.obj;
-        if (stru_5E6D28.target_obj != OBJ_HANDLE_NULL) {
-            magictech_cur_target_obj_type = obj_field_int32_get(stru_5E6D28.target_obj, OBJ_F_TYPE);
+        magictech_cur_target_ctx.target_obj = magictech_cur_run_info->parent_obj.obj;
+        if (magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL) {
+            magictech_cur_target_obj_type = obj_field_int32_get(magictech_cur_target_ctx.target_obj, OBJ_F_TYPE);
         }
     }
 
     if ((magictech_cur_component->apply_aoe.tgt & TGT_SOURCE) != 0) {
-        stru_5E6D28.target_obj = magictech_cur_run_info->source_obj.obj;
-        if (stru_5E6D28.target_obj != OBJ_HANDLE_NULL) {
-            magictech_cur_target_obj_type = obj_field_int32_get(stru_5E6D28.target_obj, OBJ_F_TYPE);
+        magictech_cur_target_ctx.target_obj = magictech_cur_run_info->source_obj.obj;
+        if (magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL) {
+            magictech_cur_target_obj_type = obj_field_int32_get(magictech_cur_target_ctx.target_obj, OBJ_F_TYPE);
         }
     }
 
     if ((magictech_cur_component->apply_aoe.tgt & TGT_SUMMONED) != 0) {
-        stru_5E6D28.target_obj = stru_5E6D28.summoned_obj;
-        if (stru_5E6D28.target_obj != OBJ_HANDLE_NULL) {
-            magictech_cur_target_obj_type = obj_field_int32_get(stru_5E6D28.target_obj, OBJ_F_TYPE);
+        magictech_cur_target_ctx.target_obj = magictech_cur_target_ctx.summoned_obj;
+        if (magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL) {
+            magictech_cur_target_obj_type = obj_field_int32_get(magictech_cur_target_ctx.target_obj, OBJ_F_TYPE);
         }
     }
 
     if ((magictech_cur_component->apply_aoe.tgt & TGT_TILE) != 0) {
         if ((magictech_cur_component->apply_aoe.tgt & TGT_TILE_OFFSCREEN) != 0) {
-            if (stru_5E6D28.target_obj != OBJ_HANDLE_NULL) {
-                stru_5E6D28.target_loc = obj_field_int64_get(stru_5E6D28.target_obj, OBJ_F_LOCATION);
+            if (magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL) {
+                magictech_cur_target_ctx.target_loc = obj_field_int64_get(magictech_cur_target_ctx.target_obj, OBJ_F_LOCATION);
             }
         } else {
             if (magictech_cur_run_info->target_obj.loc != 0) {
-                stru_5E6D28.target_loc = magictech_cur_run_info->target_obj.loc;
+                magictech_cur_target_ctx.target_loc = magictech_cur_run_info->target_obj.loc;
             } else {
-                stru_5E6D28.target_loc = obj_field_int64_get(magictech_cur_run_info->target_obj.obj, OBJ_F_LOCATION);
+                magictech_cur_target_ctx.target_loc = obj_field_int64_get(magictech_cur_run_info->target_obj.obj, OBJ_F_LOCATION);
             }
         }
     }
 }
 
 // 0x453EE0
-void sub_453EE0(void)
+void magictech_register_cur_attack(void)
 {
     if ((magictech_cur_spell_info->flags & MAGICTECH_AGGRESSIVE) != 0
-        && stru_5E6D28.target_obj != OBJ_HANDLE_NULL
+        && magictech_cur_target_ctx.target_obj != OBJ_HANDLE_NULL
         && magictech_cur_run_info->action != MAGICTECH_ACTION_END) {
-        sub_453F20(magictech_cur_run_info->parent_obj.obj, stru_5E6D28.target_obj);
+        magictech_register_attack(magictech_cur_run_info->parent_obj.obj, magictech_cur_target_ctx.target_obj);
     }
 }
 
-// 0x453F20
-void sub_453F20(int64_t a1, int64_t a2)
+// CE (`grenade blasts`; zsogg, 2026-10-28): the `ai_attack` flags for a
+// spell or blast hit. A hit between members of one party is accidental
+// (0x01), as a stray shot is: the victim complains ("watch it!") instead of
+// turning on the attacker. Stock registers every spell victim as deliberately
+// attacked, and a follower deliberately hit by its leader has its reaction
+// set to 0 and leaves once the fight is over; stock grenades never reached
+// the party, but under the switch they do (follower AI survey, finding 1).
+// Under `grazing hits` (zsogg, 2026-11-09) a hit on someone the spell was not
+// aimed at (`aimed_obj`) that only grazed it is accidental and a graze
+// (`ai_attack_is_graze`).
+int magictech_attack_flags(int64_t attacker_obj, int64_t target_obj, int64_t aimed_obj)
 {
-    if (qword_5E75E0 != a2) {
-        qword_5E75E0 = a2;
-        ai_attack(a1, a2, 1, 0);
+    // A graze first: within the party it is also accidental, and more.
+    if (ai_attack_is_graze(attacker_obj, aimed_obj, target_obj)) {
+        return 0x01 | AI_ATTACK_GRAZE;
+    }
+    if (feature_enabled(FEATURE_GRENADE_BLASTS)
+        && obj_type_is_critter(obj_field_int32_get(attacker_obj, OBJ_F_TYPE))
+        && obj_type_is_critter(obj_field_int32_get(target_obj, OBJ_F_TYPE))
+        && critter_party_same(attacker_obj, target_obj)) {
+        return 0x01;
+    }
+    return 0;
+}
+
+// 0x453F20
+void magictech_register_attack(int64_t a1, int64_t a2)
+{
+    if (magictech_last_attack_target != a2) {
+        magictech_last_attack_target = a2;
+        ai_attack(a1, a2, 1, magictech_attack_flags(a1, a2, magictech_cur_run_info->target_obj.obj));
 
         if (magictech_cur_run_info->attacker_obj.obj != OBJ_HANDLE_NULL
             && a1 != magictech_cur_run_info->attacker_obj.obj) {
-            ai_attack(magictech_cur_run_info->attacker_obj.obj, a2, LOUDNESS_NORMAL, 0);
+            ai_attack(magictech_cur_run_info->attacker_obj.obj, a2, LOUDNESS_NORMAL,
+                magictech_attack_flags(magictech_cur_run_info->attacker_obj.obj, a2, magictech_cur_run_info->target_obj.obj));
         }
     }
 }
@@ -3640,7 +4648,7 @@ void sub_453F20(int64_t a1, int64_t a2)
 // TODO: Lots of jumps, rewrite without goto.
 //
 // 0x453FA0
-void sub_453FA0(void)
+void magictech_run_advance(void)
 {
     bool v0;
     bool v1;
@@ -3653,15 +4661,15 @@ void sub_453FA0(void)
     v0 = false;
     v1 = true;
 
-    if (dword_5E75D4) {
-        if (!dword_5E7630) {
-            dword_5E7630 = true;
-            if (dword_5E75D8) {
-                sub_457030(magictech_cur_run_info->id, MAGICTECH_ACTION_END_CALLBACK);
+    if (magictech_in_callback) {
+        if (!magictech_callback_reenter_guard) {
+            magictech_callback_reenter_guard = true;
+            if (magictech_callback_is_end) {
+                magictech_run_action_in_callback(magictech_cur_run_info->id, MAGICTECH_ACTION_END_CALLBACK);
             } else {
-                sub_457030(magictech_cur_run_info->id, MAGICTECH_ACTION_CALLBACK);
+                magictech_run_action_in_callback(magictech_cur_run_info->id, MAGICTECH_ACTION_CALLBACK);
             }
-            dword_5E7630 = false;
+            magictech_callback_reenter_guard = false;
             return;
         }
     } else {
@@ -3688,10 +4696,10 @@ void sub_453FA0(void)
 
             if ((magictech_cur_run_info->action != MAGICTECH_ACTION_BEGIN
                     || magictech_cur_spell_info->components[MAGICTECH_ACTION_CALLBACK].cnt == 0
-                    || !dword_5E75CC)
+                    || !magictech_callback_fx_added)
                 && v0) {
                 magictech_cur_run_info->action = MAGICTECH_ACTION_END;
-                sub_451070(magictech_cur_run_info);
+                magictech_process_run_info(magictech_cur_run_info);
                 return;
             }
 
@@ -3711,32 +4719,32 @@ void sub_453FA0(void)
         if (maintenance->period > 0) {
             if (dword_5E75DC) {
                 if (magictech_cur_run_info->source_obj.obj != OBJ_HANDLE_NULL) {
-                    if (!sub_4545E0(magictech_cur_run_info)) {
+                    if (!magictech_maintain_capacity_check(magictech_cur_run_info)) {
                         if (player_is_pc_obj(magictech_cur_run_info->parent_obj.obj)) {
                             mes_file_entry.num = 601; // "Maintain terminated."
                             mes_get_msg(magictech_spell_mes_file, &mes_file_entry);
                             ui_display_warning(mes_file_entry.str);
                         }
                         magictech_cur_run_info->action = MAGICTECH_ACTION_END;
-                        sub_451070(magictech_cur_run_info);
+                        magictech_process_run_info(magictech_cur_run_info);
                         return;
                     }
 
-                    sub_454790(&timeevent, magictech_cur_run_info->id, maintenance->period, &datetime);
+                    magictech_setup_maintain_timeevent(&timeevent, magictech_cur_run_info->id, maintenance->period, &datetime);
 
-                    if (sub_4547F0(&timeevent, &datetime)) {
+                    if (magictech_maintain_schedule(&timeevent, &datetime)) {
                     LABEL_25:
                         if (magictech_cur_run_info->action != MAGICTECH_ACTION_END) {
                             return;
                         }
 
-                        if (dword_5E75CC
+                        if (magictech_callback_fx_added
                             && magictech_cur_spell_info->components[MAGICTECH_ACTION_END_CALLBACK].cnt == 0) {
-                            dword_5E75CC = false;
+                            magictech_callback_fx_added = false;
                         }
 
                         if (magictech_cur_run_info->action != MAGICTECH_ACTION_END
-                            || dword_5E75CC
+                            || magictech_callback_fx_added
                             || magictech_cur_run_info->id == -1) {
                             return;
                         }
@@ -3748,7 +4756,7 @@ void sub_453FA0(void)
                 }
 
                 if (magictech_cur_run_info->field_150 == 0) {
-                    sub_454790(&timeevent, magictech_cur_run_info->id, maintenance->period, &datetime);
+                    magictech_setup_maintain_timeevent(&timeevent, magictech_cur_run_info->id, maintenance->period, &datetime);
                     v1 = false;
                     if (magictech_cur_spell_info->duration_trigger_count != 0) {
                         magictech_cur_run_info->field_150 = magictech_cur_spell_info->duration_trigger_count;
@@ -3757,7 +4765,7 @@ void sub_453FA0(void)
                     }
 
                 LABEL_22:
-                    if (sub_4547F0(&timeevent, &datetime)) {
+                    if (magictech_maintain_schedule(&timeevent, &datetime)) {
                         if (!v1) {
                             return;
                         }
@@ -3770,7 +4778,7 @@ void sub_453FA0(void)
 
                 magictech_cur_run_info->field_150--;
                 if (magictech_cur_run_info->field_150 > 0) {
-                    sub_454790(&timeevent, magictech_cur_run_info->id, maintenance->period, &datetime);
+                    magictech_setup_maintain_timeevent(&timeevent, magictech_cur_run_info->id, maintenance->period, &datetime);
                     goto LABEL_22;
                 }
             }
@@ -3789,7 +4797,7 @@ void sub_453FA0(void)
                     magictech_cur_run_info->flags |= MAGICTECH_RUN_UNRESISTABLE;
                 }
 
-                sub_45A950(&datetime, duration->period);
+                datetime_from_milliseconds(&datetime, duration->period);
 
                 if (duration->stat > -1) {
                     if (magictech_cur_run_info->parent_obj.type != -1) {
@@ -3821,10 +4829,10 @@ void sub_453FA0(void)
 
                 datetime.milliseconds *= 1000;
 
-                sub_455250(magictech_cur_run_info, &datetime);
+                magictech_duration_adjust(magictech_cur_run_info, &datetime);
 
                 datetime.milliseconds *= 8;
-                if (sub_4548D0(&timeevent, &datetime, &magictech_cur_run_info->field_148)) {
+                if (magictech_timeevent_ensure_scheduled(&timeevent, &datetime, &magictech_cur_run_info->field_148)) {
                     return;
                 }
 
@@ -3860,23 +4868,22 @@ END:
     magictech_id_free_lock(magictech_cur_run_info->id);
 
     if (player_is_pc_obj(magictech_cur_run_info->target_obj.obj)) {
-        sub_4601C0();
+        ui_refresh_interface();
     }
 }
 
 // 0x4545E0
-bool sub_4545E0(MagicTechRunInfo* run_info)
+bool magictech_maintain_capacity_check(MagicTechRunInfo* run_info)
 {
-    int idx;
-    int cnt = 0;
-
     if (run_info->source_obj.obj == OBJ_HANDLE_NULL) {
         return true;
     }
 
-    // FIXME: Meaningless.
+    // NOTE: The result of this range check is discarded, in the original
+    // too - 0x4545E0 calls 0x454700 and adds esp without testing eax. A
+    // faithful dead call, kept for structure.
     if (run_info->parent_obj.obj != OBJ_HANDLE_NULL) {
-        sub_454700(obj_field_int64_get(run_info->parent_obj.obj, OBJ_F_LOCATION),
+        magictech_target_in_range(obj_field_int64_get(run_info->parent_obj.obj, OBJ_F_LOCATION),
             run_info->target_obj.loc,
             run_info->target_obj.obj,
             run_info->spell);
@@ -3886,25 +4893,35 @@ bool sub_4545E0(MagicTechRunInfo* run_info)
         return false;
     }
 
-    for (idx = 0; idx < 512; idx++) {
-        if ((magictech_run_info[idx].flags & MAGICTECH_RUN_ACTIVE) != 0
-            && (magictech_spells[magictech_run_info[idx].spell].flags & MAGICTECH_IS_TECH) == 0
-            && magictech_run_info[idx].parent_obj.obj == run_info->parent_obj.obj
-            && (magictech_run_info[idx].flags & MAGICTECH_RUN_0x04) != 0
-            && magictech_spells[magictech_run_info[idx].spell].maintenance.period > 0) {
-            cnt++;
-        }
-    }
-
-    if (sub_450B90(run_info->parent_obj.obj) < cnt) {
+    if (magictech_maintain_capacity_get(run_info->parent_obj.obj) < magictech_maintained_count(run_info->parent_obj.obj)) {
         return false;
     }
 
     return true;
 }
 
+// The spells `parent_obj` maintains: magic runs it has begun that have an
+// upkeep. Taken out of 0x4545E0 for `magictech_maintain_capacity_full`.
+static int magictech_maintained_count(int64_t parent_obj)
+{
+    int idx;
+    int cnt = 0;
+
+    for (idx = 0; idx < 512; idx++) {
+        if ((magictech_run_info[idx].flags & MAGICTECH_RUN_ACTIVE) != 0
+            && (magictech_spells[magictech_run_info[idx].spell].flags & MAGICTECH_IS_TECH) == 0
+            && magictech_run_info[idx].parent_obj.obj == parent_obj
+            && (magictech_run_info[idx].flags & MAGICTECH_RUN_0x04) != 0
+            && magictech_spells[magictech_run_info[idx].spell].maintenance.period > 0) {
+            cnt++;
+        }
+    }
+
+    return cnt;
+}
+
 // 0x454700
-bool sub_454700(int64_t source_loc, int64_t target_loc, int64_t target_obj, int spell)
+bool magictech_target_in_range(int64_t source_loc, int64_t target_loc, int64_t target_obj, int spell)
 {
     if (source_loc == 0) {
         return true;
@@ -3926,23 +4943,23 @@ bool sub_454700(int64_t source_loc, int64_t target_loc, int64_t target_obj, int 
 }
 
 // 0x454790
-void sub_454790(TimeEvent* timeevent, int a2, int a3, DateTime* datetime)
+void magictech_setup_maintain_timeevent(TimeEvent* timeevent, int a2, int a3, DateTime* datetime)
 {
     timeevent->type = TIMEEVENT_TYPE_MAGICTECH;
     timeevent->params[0].integer_value = a2;
     timeevent->params[2].integer_value = 1;
     magictech_cur_run_info->action = MAGICTECH_ACTION_MAINTAIN;
-    sub_45A950(datetime, 1000 * a3);
-    sub_455250(magictech_cur_run_info, datetime);
+    datetime_from_milliseconds(datetime, 1000 * a3);
+    magictech_duration_adjust(magictech_cur_run_info, datetime);
     datetime->milliseconds *= 8;
 }
 
 // 0x4547F0
-bool sub_4547F0(TimeEvent* timeevent, DateTime* datetime)
+bool magictech_maintain_schedule(TimeEvent* timeevent, DateTime* datetime)
 {
     int player;
 
-    if (!sub_4548D0(timeevent, datetime, &(magictech_cur_run_info->field_148))) {
+    if (!magictech_timeevent_ensure_scheduled(timeevent, datetime, &(magictech_cur_run_info->field_148))) {
         return false;
     }
 
@@ -3968,13 +4985,13 @@ bool sub_4547F0(TimeEvent* timeevent, DateTime* datetime)
 }
 
 // 0x4548D0
-bool sub_4548D0(TimeEvent* timeevent, DateTime* a2, DateTime* a3)
+bool magictech_timeevent_ensure_scheduled(TimeEvent* timeevent, DateTime* a2, DateTime* a3)
 {
     bool v1;
 
-    dword_5B0BA0 = timeevent->params[0].integer_value;
-    v1 = timeevent_any(TIMEEVENT_TYPE_MAGICTECH, sub_4570E0);
-    dword_5B0BA0 = -1;
+    magictech_timeevent_match_id = timeevent->params[0].integer_value;
+    v1 = timeevent_any(TIMEEVENT_TYPE_MAGICTECH, magictech_timeevent_matches_current);
+    magictech_timeevent_match_id = -1;
 
     if (v1) {
         return true;
@@ -4019,7 +5036,7 @@ bool magictech_component_recharge(int64_t obj, int num, int max)
             spell_mana_store = max;
         }
         obj_field_int32_set(obj, OBJ_F_ITEM_SPELL_MANA_STORE, spell_mana_store);
-        sub_4605D0();
+        ui_refresh_counters();
     }
 
     return true;
@@ -4042,7 +5059,7 @@ void magictech_component_obj_flag(int64_t obj, int64_t a2, int fld, int a4, int 
     flags = obj_field_int32_get(obj, fld);
 
     if (a5 == 1) {
-        if (sub_455100(obj, fld, a4, true) > 0) {
+        if (magictech_spell_flag_effect_count(obj, fld, a4, true) > 0) {
             return;
         }
 
@@ -4052,7 +5069,7 @@ void magictech_component_obj_flag(int64_t obj, int64_t a2, int fld, int a4, int 
         case OBJ_F_SPELL_FLAGS:
             if ((a4 & (OSF_DETECTING_INVISIBLE | OSF_DETECTING_TRAPS | OSF_DETECTING_ALIGNMENT | OSF_DETECTING_MAGIC)) != 0) {
                 if (player_is_local_pc_obj(obj)) {
-                    dword_5E6D24(NULL);
+                    magictech_invalidate_rect(NULL);
                 }
             } else if ((a4 & OSF_INVISIBLE) != 0) {
                 if (!player_is_local_pc_obj(obj)) {
@@ -4089,9 +5106,12 @@ void magictech_component_obj_flag(int64_t obj, int64_t a2, int fld, int a4, int 
             } else if ((a4 & OSF_CHARMED) != 0) {
                 if (obj_type == OBJ_TYPE_NPC) {
                     if ((obj_field_int32_get(obj, OBJ_F_CRITTER_FLAGS) & OCF_ANIMAL) != 0) {
-                        sub_4AA300(obj, a6);
+                        ai_make_peace(obj, a6);
                     } else if (player_is_pc_obj(a6)) {
                         // CE: Bypass effects to make this bonus reversible.
+                        // Kept by zsogg's decision (2026-10-21): a charm must
+                        // leave no permanent change in reaction, which the
+                        // original's asymmetric good/bad modifiers did.
                         reaction_adj_ex(obj, a6, 30, false);
                     }
 
@@ -4132,7 +5152,7 @@ void magictech_component_obj_flag(int64_t obj, int64_t a2, int fld, int a4, int 
             break;
         }
     } else if (a5 == 0) {
-        if (sub_455100(obj, fld, a4, false) > 1) {
+        if (magictech_spell_flag_effect_count(obj, fld, a4, false) > 1) {
             return;
         }
 
@@ -4142,7 +5162,7 @@ void magictech_component_obj_flag(int64_t obj, int64_t a2, int fld, int a4, int 
         case OBJ_F_SPELL_FLAGS:
             if ((a4 & (OSF_DETECTING_INVISIBLE | OSF_DETECTING_TRAPS | OSF_DETECTING_ALIGNMENT | OSF_DETECTING_MAGIC)) != 0) {
                 if (player_is_local_pc_obj(obj)) {
-                    dword_5E6D24(NULL);
+                    magictech_invalidate_rect(NULL);
                 }
             } else if ((a4 & OSF_INVISIBLE) != 0) {
                 if (!player_is_local_pc_obj(obj)) {
@@ -4154,11 +5174,12 @@ void magictech_component_obj_flag(int64_t obj, int64_t a2, int fld, int a4, int 
             } else if ((a4 & OSF_WATER_WALKING) != 0) {
                 object_flags_unset(obj, OF_WATER_WALKING);
                 if (tile_is_blocking(obj_field_int64_get(obj, OBJ_F_LOCATION), false)) {
-                    sub_4B2210(OBJ_HANDLE_NULL, obj, &combat);
+                    combat_context_init(OBJ_HANDLE_NULL, obj, &combat);
                     combat.dam_flags |= CDF_FULL;
                     combat_dmg(&combat);
 
-                    // FIXME: Meaningless.
+                    // NOTE: Verified at 0x454EAE-0x454EB2 - the original
+                    // also discards this getter's result.
                     obj_field_int32_get(combat.target_obj, OBJ_F_FLAGS);
                 }
             } else if ((a4 & OSF_STONED) != 0) {
@@ -4172,7 +5193,8 @@ void magictech_component_obj_flag(int64_t obj, int64_t a2, int fld, int a4, int 
                 }
             } else if ((a4 & OSF_CHARMED) != 0) {
                 if (obj_type == OBJ_TYPE_NPC) {
-                    // CE: Reversing charm bonus bypasses effects.
+                    // CE: Reversing charm bonus bypasses effects. Kept by
+                    // zsogg's decision (2026-10-21), as at the cast.
                     reaction_adj_ex(obj, a6, -30, false);
                 }
             }
@@ -4206,32 +5228,32 @@ void magictech_component_obj_flag(int64_t obj, int64_t a2, int fld, int a4, int 
             break;
         case OBJ_F_PORTAL_FLAGS:
             if ((a4 & OPF_LOCKED) != 0) {
-                if (!sub_4551C0(a6, a7, obj)) {
+                if (!magictech_can_unlock(a6, a7, obj)) {
                     v16 = false;
-                    sub_45A520(a6, obj);
+                    magictech_add_resurrect_fx(a6, obj);
                 }
 
                 ai_notify_portal_container_guards(a6, obj, false, LOUDNESS_LOUD);
                 v17 = true;
 
                 if (!v16) {
-                    sub_460C30(obj);
+                    ui_refresh_examine(obj);
                     return;
                 }
             }
             break;
         case OBJ_F_CONTAINER_FLAGS:
             if ((a4 & OCOF_LOCKED) != 0) {
-                if (!sub_4551C0(a6, a7, obj)) {
+                if (!magictech_can_unlock(a6, a7, obj)) {
                     v16 = false;
-                    sub_45A520(a6, obj);
+                    magictech_add_resurrect_fx(a6, obj);
                 }
 
                 ai_notify_portal_container_guards(a6, obj, false, LOUDNESS_LOUD);
                 v17 = true;
 
                 if (!v16) {
-                    sub_460C30(obj);
+                    ui_refresh_examine(obj);
                     return;
                 }
             }
@@ -4242,12 +5264,12 @@ void magictech_component_obj_flag(int64_t obj, int64_t a2, int fld, int a4, int 
     obj_field_int32_set(obj, fld, flags);
 
     if (v17) {
-        sub_460C30(obj);
+        ui_refresh_examine(obj);
     }
 }
 
 // 0x455100
-int sub_455100(int64_t obj, int fld, unsigned int a3, bool a4)
+int magictech_spell_flag_effect_count(int64_t obj, int fld, unsigned int a3, bool a4)
 {
     unsigned int flags;
     int mt_id;
@@ -4276,7 +5298,7 @@ int sub_455100(int64_t obj, int fld, unsigned int a3, bool a4)
 }
 
 // 0x4551C0
-bool sub_4551C0(int64_t a1, int64_t a2, int64_t a3)
+bool magictech_can_unlock(int64_t a1, int64_t a2, int64_t a3)
 {
     int lock_difficulty;
 
@@ -4294,7 +5316,10 @@ bool sub_4551C0(int64_t a1, int64_t a2, int64_t a3)
             return false;
         }
 
-        if (lock_difficulty >= 0 && magictech_cur_run_info->parent_obj.aptitude < lock_difficulty) {
+        // FIX (porting bug #116): only a lock of difficulty 20 or more can
+        // resist (0x455223 `cmp $0x14`, `jl` to success); CE tested `>= 0`,
+        // so easy locks resisted low-aptitude casters.
+        if (lock_difficulty >= 20 && magictech_cur_run_info->parent_obj.aptitude < lock_difficulty) {
             return false;
         }
     }
@@ -4303,7 +5328,7 @@ bool sub_4551C0(int64_t a1, int64_t a2, int64_t a3)
 }
 
 // 0x455250
-void sub_455250(MagicTechRunInfo* run_info, DateTime* datetime)
+void magictech_duration_adjust(MagicTechRunInfo* run_info, DateTime* datetime)
 {
     unsigned int millis;
     int source_aptitude;
@@ -4338,6 +5363,11 @@ void sub_455250(MagicTechRunInfo* run_info, DateTime* datetime)
                 delta = target_aptitude - source_aptitude;
             }
 
+            // NOTE: Dead in the original too - delta is an absolute
+            // difference, so it can never be negative. 0x455250 computes the
+            // same delta and then tests `test eax, eax; jge` over it,
+            // skipping the identical scaling unconditionally (0x455324).
+            // Faithful, so the aptitude scaling never runs in either binary.
             if (delta < 0) {
                 millis = 100 * millis / (delta + 100);
             }
@@ -4348,7 +5378,7 @@ void sub_455250(MagicTechRunInfo* run_info, DateTime* datetime)
 }
 
 // 0x455350
-void sub_455350(int64_t obj, int64_t target_loc)
+void magictech_teleport_move(int64_t obj, int64_t target_loc)
 {
     int64_t source_loc;
     AnimPath path;
@@ -4375,8 +5405,8 @@ void sub_455350(int64_t obj, int64_t target_loc)
             tile_script_exec(source_loc, obj);
         }
 
-        sub_424070(obj, 5, false, true);
-        sub_43E770(obj, source_loc, 0, 0);
+        anim_interrupt_all_goals_of_obj(obj, 5, false, true);
+        object_move_to(obj, source_loc, 0, 0);
 
         if (player_is_local_pc_obj(obj)) {
             location_origin_set(source_loc);
@@ -4387,7 +5417,7 @@ void sub_455350(int64_t obj, int64_t target_loc)
 }
 
 // 0x4554B0
-void sub_4554B0(MagicTechRunInfo* run_info, int64_t obj)
+void magictech_summoned_obj_add(MagicTechRunInfo* run_info, int64_t obj)
 {
     MagicTechObjectNode* node;
 
@@ -4405,11 +5435,17 @@ void sub_4554B0(MagicTechRunInfo* run_info, int64_t obj)
         run_info->summoned_obj->aptitude = stat_level_get(obj, STAT_MAGICK_TECH_APTITUDE);
     }
 
-    sub_443EB0(obj, &(run_info->summoned_obj->field_8));
+    object_locator_init(obj, &(run_info->summoned_obj->field_8));
+
+    // CE (combat AI, milestone AI-2): remember the caster.
+    if (obj_type_is_critter(run_info->summoned_obj->type)
+        && run_info->parent_obj.obj != OBJ_HANDLE_NULL) {
+        magictech_summons_record(run_info->parent_obj.obj, obj);
+    }
 }
 
 // 0x455550
-bool sub_455550(TargetContext* target_ctx, MagicTechRunInfo* run_info)
+bool magictech_target_shield_check(TargetContext* target_ctx, MagicTechRunInfo* run_info)
 {
     MesFileEntry mes_file_entry;
     int64_t parent_obj;
@@ -4464,8 +5500,8 @@ bool sub_455550(TargetContext* target_ctx, MagicTechRunInfo* run_info)
     run_info->flags |= MAGICTECH_RUN_REFLECTED;
 
     if ((run_info->field_138 & 0x2000) == 0
-        && sub_459040(target_ctx->target_obj, OSF_FULL_REFLECTION, &parent_obj)) {
-        sub_450420(parent_obj, dword_5E762C, true, 10000);
+        && magictech_find_effect_caster(target_ctx->target_obj, OSF_FULL_REFLECTION, &parent_obj)) {
+        magictech_charge_fatigue(parent_obj, magictech_pending_fatigue_cost, true, 10000);
     }
 
     if (target_ctx->target_obj == run_info->source_obj.obj) {
@@ -4494,8 +5530,9 @@ bool sub_455550(TargetContext* target_ctx, MagicTechRunInfo* run_info)
 }
 
 // 0x455710
-void sub_455710(void)
+void magictech_run_info_clear_all(void)
 {
+    magictech_summons_clear();
     int index;
     MagicTechRunInfo* run_info;
 
@@ -4508,7 +5545,7 @@ void sub_455710(void)
 }
 
 // 0x455740
-void magictech_id_new_lock(MagicTechRunInfo** run_info_ptr)
+bool magictech_id_new_lock(MagicTechRunInfo** run_info_ptr)
 {
     int index;
 
@@ -4518,13 +5555,17 @@ void magictech_id_new_lock(MagicTechRunInfo** run_info_ptr)
             magictech_run_info[index].flags = MAGICTECH_RUN_ACTIVE;
             magictech_run_info[index].action = MAGICTECH_ACTION_BEGIN;
             *run_info_ptr = &(magictech_run_info[index]);
-            dword_6876DC++;
-            return;
+            magictech_active_run_count++;
+            return true;
         }
     }
 
+    // FIX: the spell is refused. The original quits the game here
+    // (0x45576A `push 1; call exit`); a run more than the 512 the save
+    // format holds is better lost than the game (card HW1).
     tig_debug_printf("magictech_id_new_lock: Error: ran out of id's!\n");
-    exit(EXIT_FAILURE);
+    *run_info_ptr = NULL;
+    return false;
 }
 
 // 0x4557C0
@@ -4532,7 +5573,7 @@ bool magictech_id_to_run_info(int mt_id, MagicTechRunInfo** run_info_ptr)
 {
     if (mt_id != -1
         && magictech_run_info[mt_id].id != -1
-        && sub_455820(&(magictech_run_info[mt_id]))) {
+        && magictech_run_info_validate(&(magictech_run_info[mt_id]))) {
         *run_info_ptr = &(magictech_run_info[mt_id]);
         return true;
     }
@@ -4542,22 +5583,30 @@ bool magictech_id_to_run_info(int mt_id, MagicTechRunInfo** run_info_ptr)
 }
 
 // 0x455820
-bool sub_455820(MagicTechRunInfo* run_info)
+bool magictech_run_info_validate(MagicTechRunInfo* run_info)
 {
     bool success = true;
     MagicTechObjectNode* node;
 
-    if (!sub_444020(&(run_info->source_obj.obj), &(run_info->source_obj.field_8))) {
+    if (!object_locator_validate(&(run_info->source_obj.obj), &(run_info->source_obj.field_8))) {
         success = false;
     }
 
-    if (!sub_444020(&(run_info->parent_obj.obj), &(run_info->parent_obj.field_8))) {
+    if (!object_locator_validate(&(run_info->parent_obj.obj), &(run_info->parent_obj.field_8))) {
+        success = false;
+    }
+
+    // FIX (porting bug #117): the target is validated too (0x455858-0x455866,
+    // `lea 0xa8`/`lea 0xa0`, the third call to 0x444020); CE skipped it, so a
+    // run whose target was destroyed kept going, and a target handle left
+    // stale by a load was never re-resolved.
+    if (!object_locator_validate(&(run_info->target_obj.obj), &(run_info->target_obj.field_8))) {
         success = false;
     }
 
     node = run_info->objlist;
     while (node != NULL) {
-        if (!sub_444020(&(node->obj), &(node->field_8))) {
+        if (!object_locator_validate(&(node->obj), &(node->field_8))) {
             success = false;
         }
         node = node->next;
@@ -4565,7 +5614,7 @@ bool sub_455820(MagicTechRunInfo* run_info)
 
     node = run_info->summoned_obj;
     while (node != NULL) {
-        if (!sub_444020(&(node->obj), &(node->field_8))) {
+        if (!object_locator_validate(&(node->obj), &(node->field_8))) {
             success = false;
         }
         node = node->next;
@@ -4582,12 +5631,15 @@ void magictech_id_free_lock(int mt_id)
 
     run_info = &(magictech_run_info[mt_id]);
     if (run_info->id != -1) {
-        dword_5B0BA0 = run_info->id;
-        timeevent_clear_one_ex(TIMEEVENT_TYPE_MAGICTECH, sub_4570E0);
-        dword_5B0BA0 = -1;
+        // CE (`interrupted casts end`): no cast goal keeps a freed run's id.
+        anim_spell_run_freed(mt_id);
 
-        sub_455960(run_info);
-        dword_6876DC--;
+        magictech_timeevent_match_id = run_info->id;
+        timeevent_clear_one_ex(TIMEEVENT_TYPE_MAGICTECH, magictech_timeevent_matches_current);
+        magictech_timeevent_match_id = -1;
+
+        magictech_run_info_release(run_info);
+        magictech_active_run_count--;
 
         if (tig_net_is_active()
             && tig_net_is_host()) {
@@ -4599,7 +5651,7 @@ void magictech_id_free_lock(int mt_id)
 }
 
 // 0x455960
-void sub_455960(MagicTechRunInfo* run_info)
+void magictech_run_info_release(MagicTechRunInfo* run_info)
 {
     MagicTechObjectNode* node;
     MagicTechObjectNode* next;
@@ -4630,7 +5682,7 @@ void sub_455960(MagicTechRunInfo* run_info)
 }
 
 // 0x4559E0
-void sub_4559E0(MagicTechRunInfo* run_info)
+void magictech_run_info_clear(MagicTechRunInfo* run_info)
 {
     if (run_info->id != -1) {
         run_info->id = -1;
@@ -4646,16 +5698,16 @@ void sub_4559E0(MagicTechRunInfo* run_info)
 void magictech_invocation_init(MagicTechInvocation* mt_invocation, int64_t obj, int spell)
 {
     mt_invocation->spell = spell;
-    sub_4440E0(obj, &(mt_invocation->source_obj));
+    object_ref_init(obj, &(mt_invocation->source_obj));
     if (obj != OBJ_HANDLE_NULL) {
         mt_invocation->loc = obj_field_int64_get(obj, OBJ_F_LOCATION);
     } else {
         mt_invocation->loc = 0;
     }
-    sub_4440E0(OBJ_HANDLE_NULL, &(mt_invocation->target_obj));
+    object_ref_init(OBJ_HANDLE_NULL, &(mt_invocation->target_obj));
     mt_invocation->target_loc = 0;
-    sub_4440E0(sub_450A50(obj), &(mt_invocation->parent_obj));
-    sub_4440E0(OBJ_HANDLE_NULL, &(mt_invocation->attacker_obj));
+    object_ref_init(magictech_invocation_parent_get(obj), &(mt_invocation->parent_obj));
+    object_ref_init(OBJ_HANDLE_NULL, &(mt_invocation->attacker_obj));
     mt_invocation->trigger = 0;
     mt_invocation->flags = 0;
 }
@@ -4673,32 +5725,32 @@ void magictech_invocation_run(MagicTechInvocation* mt_invocation)
 
             pkt.type = 58;
             pkt.player = multiplayer_find_slot_from_obj(mt_invocation->source_obj.obj);
-            sub_4440E0(mt_invocation->source_obj.obj, &(mt_invocation->source_obj));
-            sub_4440E0(mt_invocation->parent_obj.obj, &(mt_invocation->parent_obj));
-            sub_4440E0(mt_invocation->target_obj.obj, &(mt_invocation->target_obj));
-            sub_4440E0(mt_invocation->attacker_obj.obj, &(mt_invocation->attacker_obj));
+            object_ref_init(mt_invocation->source_obj.obj, &(mt_invocation->source_obj));
+            object_ref_init(mt_invocation->parent_obj.obj, &(mt_invocation->parent_obj));
+            object_ref_init(mt_invocation->target_obj.obj, &(mt_invocation->target_obj));
+            object_ref_init(mt_invocation->attacker_obj.obj, &(mt_invocation->attacker_obj));
             pkt.invocation = *mt_invocation;
             tig_net_send_app_all(&pkt, sizeof(pkt));
-            sub_455C30(mt_invocation);
+            magictech_invocation_process(mt_invocation);
         } else {
             PacketPlayerRequestCastSpell pkt;
 
             pkt.type = 57;
             pkt.player = multiplayer_find_slot_from_obj(mt_invocation->source_obj.obj);
-            sub_4440E0(mt_invocation->source_obj.obj, &(mt_invocation->source_obj));
-            sub_4440E0(mt_invocation->parent_obj.obj, &(mt_invocation->parent_obj));
-            sub_4440E0(mt_invocation->target_obj.obj, &(mt_invocation->target_obj));
-            sub_4440E0(mt_invocation->attacker_obj.obj, &(mt_invocation->attacker_obj));
+            object_ref_init(mt_invocation->source_obj.obj, &(mt_invocation->source_obj));
+            object_ref_init(mt_invocation->parent_obj.obj, &(mt_invocation->parent_obj));
+            object_ref_init(mt_invocation->target_obj.obj, &(mt_invocation->target_obj));
+            object_ref_init(mt_invocation->attacker_obj.obj, &(mt_invocation->attacker_obj));
             pkt.invocation = *mt_invocation;
             tig_net_send_app_all(&pkt, sizeof(pkt));
         }
     } else {
-        sub_455C30(mt_invocation);
+        magictech_invocation_process(mt_invocation);
     }
 }
 
 // 0x455C30
-void sub_455C30(MagicTechInvocation* mt_invocation)
+void magictech_invocation_process(MagicTechInvocation* mt_invocation)
 {
     MagicTechInfo* info;
     MagicTechRunInfo* run_info;
@@ -4714,10 +5766,13 @@ void sub_455C30(MagicTechInvocation* mt_invocation)
     }
 
     info = &(magictech_spells[mt_invocation->spell]);
-    magictech_id_new_lock(&run_info);
+    // FIX: with every id in use the spell does not start (card HW1).
+    if (!magictech_id_new_lock(&run_info)) {
+        return;
+    }
 
     run_info->source_obj.obj = mt_invocation->source_obj.obj;
-    sub_443EB0(run_info->source_obj.obj, &(run_info->source_obj.field_8));
+    object_locator_init(run_info->source_obj.obj, &(run_info->source_obj.field_8));
     if (run_info->source_obj.obj != OBJ_HANDLE_NULL) {
         run_info->source_obj.type = obj_field_int32_get(run_info->source_obj.obj, OBJ_F_TYPE);
         if (obj_type_is_critter(run_info->source_obj.type)) {
@@ -4729,7 +5784,7 @@ void sub_455C30(MagicTechInvocation* mt_invocation)
     run_info->source_obj.loc = mt_invocation->loc;
 
     run_info->parent_obj.obj = mt_invocation->parent_obj.obj;
-    sub_443EB0(run_info->parent_obj.obj, &(run_info->parent_obj.field_8));
+    object_locator_init(run_info->parent_obj.obj, &(run_info->parent_obj.field_8));
     if (run_info->parent_obj.obj != OBJ_HANDLE_NULL) {
         run_info->parent_obj.type = obj_field_int32_get(run_info->parent_obj.obj, OBJ_F_TYPE);
         if (obj_type_is_critter(run_info->parent_obj.type)) {
@@ -4741,7 +5796,7 @@ void sub_455C30(MagicTechInvocation* mt_invocation)
     run_info->parent_obj.loc = mt_invocation->loc;
 
     run_info->target_obj.obj = mt_invocation->target_obj.obj;
-    sub_443EB0(run_info->target_obj.obj, &(run_info->target_obj.field_8));
+    object_locator_init(run_info->target_obj.obj, &(run_info->target_obj.field_8));
     if (run_info->target_obj.obj != OBJ_HANDLE_NULL) {
         run_info->target_obj.type = obj_field_int32_get(run_info->target_obj.obj, OBJ_F_TYPE);
         if (obj_type_is_critter(run_info->target_obj.type)) {
@@ -4753,7 +5808,7 @@ void sub_455C30(MagicTechInvocation* mt_invocation)
     run_info->target_obj.loc = mt_invocation->target_loc;
 
     run_info->attacker_obj.obj = mt_invocation->attacker_obj.obj;
-    sub_443EB0(run_info->attacker_obj.obj, &(run_info->attacker_obj.field_8));
+    object_locator_init(run_info->attacker_obj.obj, &(run_info->attacker_obj.field_8));
     if (run_info->attacker_obj.obj != OBJ_HANDLE_NULL) {
         run_info->attacker_obj.type = obj_field_int32_get(run_info->attacker_obj.obj, OBJ_F_TYPE);
         if (obj_type_is_critter(run_info->attacker_obj.type)) {
@@ -4774,6 +5829,10 @@ void sub_455C30(MagicTechInvocation* mt_invocation)
 
     if ((mt_invocation->flags & MAGICTECH_INVOCATION_UNRESISTABLE) != 0) {
         run_info->flags |= MAGICTECH_RUN_UNRESISTABLE;
+    }
+
+    if ((mt_invocation->flags & MAGICTECH_INVOCATION_CE_ON_HIT) != 0) {
+        run_info->flags |= MAGICTECH_RUN_CE_ON_HIT;
     }
 
     run_info->field_138 = 0;
@@ -4813,7 +5872,7 @@ void sub_455C30(MagicTechInvocation* mt_invocation)
             : AG_THROW_SPELL;
 
         if ((mt_invocation->flags & MAGICTECH_INVOCATION_FRIENDLY) != 0) {
-            if (sub_44D500(&goal_data, run_info->parent_obj.obj, AG_THROW_SPELL_FRIENDLY)) {
+            if (anim_goal_data_init_no_interrupt(&goal_data, run_info->parent_obj.obj, AG_THROW_SPELL_FRIENDLY)) {
                 goal_data.params[AGDATA_SPELL_DATA].data = run_info->id;
                 goal_data.params[AGDATA_TARGET_OBJ].obj = run_info->target_obj.obj;
                 goal_data.params[AGDATA_TARGET_TILE].obj = run_info->target_obj.loc;
@@ -4829,9 +5888,15 @@ void sub_455C30(MagicTechInvocation* mt_invocation)
                 }
             }
         } else if (anim_is_current_goal_type(run_info->parent_obj.obj, AG_THROW_SPELL, &anim_id)) {
+            // CE (real-time session B): rule 4 allows one request waiting. A
+            // cast already queued behind the one under way fills the queue, so
+            // a later one is refused, and freed below as a full queue's is.
+            // Interim: the rule asks for the newest to replace the waiting one,
+            // which the queue has no way to do.
             if (num_goal_subslots_in_use(&anim_id) < 4
                 && !combat_turn_based_is_active()
-                && sub_44D500(&goal_data, run_info->parent_obj.obj, anim)) {
+                && !rt_budget_cast_waiting(&anim_id)
+                && anim_goal_data_init_no_interrupt(&goal_data, run_info->parent_obj.obj, anim)) {
                 goal_data.params[AGDATA_SPELL_DATA].data = run_info->id;
                 goal_data.params[AGDATA_TARGET_OBJ].obj = run_info->target_obj.obj;
                 goal_data.params[AGDATA_TARGET_TILE].obj = run_info->target_obj.loc;
@@ -4854,7 +5919,7 @@ void sub_455C30(MagicTechInvocation* mt_invocation)
                     return;
                 }
             }
-        } else if (sub_44D4E0(&goal_data, run_info->parent_obj.obj, anim)) {
+        } else if (anim_goal_data_init(&goal_data, run_info->parent_obj.obj, anim)) {
             goal_data.params[AGDATA_SPELL_DATA].data = run_info->id;
             goal_data.params[AGDATA_TARGET_OBJ].obj = run_info->target_obj.obj;
             goal_data.params[AGDATA_TARGET_TILE].obj = run_info->target_obj.loc;
@@ -4873,7 +5938,7 @@ void sub_455C30(MagicTechInvocation* mt_invocation)
 
             if (anim_goal_add(&goal_data, &anim_id)) {
                 if (info->casting_anim != -1) {
-                    if (sub_44D500(&goal_data, run_info->parent_obj.obj, AG_THROW_SPELL_W_CAST_ANIM_2NDARY)) {
+                    if (anim_goal_data_init_no_interrupt(&goal_data, run_info->parent_obj.obj, AG_THROW_SPELL_W_CAST_ANIM_2NDARY)) {
                         goal_data.params[AGDATA_SPELL_DATA].data = run_info->id;
                         goal_data.params[AGDATA_TARGET_OBJ].obj = run_info->target_obj.obj;
                         goal_data.params[AGDATA_TARGET_TILE].obj = run_info->target_obj.loc;
@@ -4885,14 +5950,14 @@ void sub_455C30(MagicTechInvocation* mt_invocation)
             }
         }
     } else {
-        if (sub_458B70(run_info->id) == -1) {
-            sub_456E00(run_info->id);
+        if (magictech_projectile_art_id_get(run_info->id) == -1) {
+            magictech_add_casting_eye_candy(run_info->id);
         }
 
         timeevent.type = TIMEEVENT_TYPE_MAGICTECH;
         timeevent.params[0].integer_value = run_info->id;
         timeevent.params[2].integer_value = 3;
-        sub_45A950(&datetime, 2);
+        datetime_from_milliseconds(&datetime, 2);
         if (timeevent_add_delay(&timeevent, &datetime)) {
             return;
         }
@@ -4902,7 +5967,7 @@ void sub_455C30(MagicTechInvocation* mt_invocation)
 }
 
 // 0x456430
-bool sub_456430(int64_t a1, int64_t a2, MagicTechInfo* magictech)
+bool magictech_disallowed_flags_check(int64_t a1, int64_t a2, MagicTechInfo* magictech)
 {
     if (a1 == OBJ_HANDLE_NULL) {
         return true;
@@ -4910,6 +5975,28 @@ bool sub_456430(int64_t a1, int64_t a2, MagicTechInfo* magictech)
 
     if ((obj_field_int32_get(a1, OBJ_F_SPELL_FLAGS) & magictech->disallowed_sf) != 0) {
         return false;
+    }
+
+    // FIX: the original guards the TARGET handle here too - `or eax, edi; je`
+    // at 0x45646F, jumping to the `mov eax, 1` at 0x4564D4. Without it a call
+    // with `a2 == OBJ_HANDLE_NULL` reads the three fields below off whatever
+    // object `obj_lock(OBJ_HANDLE_NULL)` lands on - index 0 of the object
+    // pool - instead of answering true.
+    //
+    // NOT NUMBERED, and the reason is a measurement rather than an argument.
+    // A null target does reach here, on every spell aimed at a tile. But the
+    // three masks it would be tested against are only ever non-zero for
+    // spells that require a critter target: `Rules\spelllist.mes` has 42
+    // spells whose targeting admits a tile and 21 carrying `Disallowed_TSF:`
+    // or `Disallowed_TCF:`, and **the two sets do not intersect**. So on
+    // shipped data every call that arrives here with a null target has all
+    // three masks zero, and the unguarded version ANDs an unrelated object's
+    // flags with 0 and answers true - the same answer. A mod that puts
+    // `Disallowed_TSF:` on a tile-targeted spell inherits the correct path;
+    // that is what this guard is for. See PORTING-BUGS.md, *Deliberately not
+    // numbered*.
+    if (a2 == OBJ_HANDLE_NULL) {
+        return true;
     }
 
     if ((obj_field_int32_get(a2, OBJ_F_SPELL_FLAGS) & magictech->disallowed_tsf) != 0) {
@@ -4934,7 +6021,7 @@ bool magictech_invocation_check(MagicTechInvocation* mt_invocation)
 
     if (mt_invocation->parent_obj.obj != OBJ_HANDLE_NULL
         && combat_turn_based_is_active()
-        && combat_turn_based_whos_turn_get() != mt_invocation->parent_obj.obj
+        && !combat_turn_based_is_acting(mt_invocation->parent_obj.obj)
         && obj_type_is_critter(obj_field_int32_get(mt_invocation->parent_obj.obj, OBJ_F_TYPE))) {
         return false;
     }
@@ -4946,7 +6033,7 @@ bool magictech_invocation_check(MagicTechInvocation* mt_invocation)
 
     if (mt_invocation->parent_obj.obj != OBJ_HANDLE_NULL) {
         int64_t parent_loc = obj_field_int64_get(mt_invocation->parent_obj.obj, OBJ_F_LOCATION);
-        if (!sub_454700(parent_loc, mt_invocation->target_loc, mt_invocation->target_obj.obj, mt_invocation->spell)) {
+        if (!magictech_target_in_range(parent_loc, mt_invocation->target_loc, mt_invocation->target_obj.obj, mt_invocation->spell)) {
             return false;
         }
     }
@@ -4955,7 +6042,7 @@ bool magictech_invocation_check(MagicTechInvocation* mt_invocation)
         return false;
     }
 
-    if (!sub_456430(mt_invocation->parent_obj.obj, mt_invocation->target_obj.obj, info)) {
+    if (!magictech_disallowed_flags_check(mt_invocation->parent_obj.obj, mt_invocation->target_obj.obj, info)) {
         return false;
     }
 
@@ -4973,7 +6060,7 @@ bool magictech_invocation_check(MagicTechInvocation* mt_invocation)
         uint64_t* tgt;
 
         target_params_init(&target_params);
-        sub_459F20(mt_invocation->spell, &tgt);
+        magictech_target_flags_get(mt_invocation->spell, &tgt);
         target_params.tgt = *tgt;
         target_params.radius = 2;
 
@@ -5016,7 +6103,7 @@ bool magictech_invocation_check(MagicTechInvocation* mt_invocation)
 
             mt_invocation->target_loc = target_ctx.target_loc;
             mt_invocation->target_obj.obj = OBJ_HANDLE_NULL;
-            mt_invocation->target_obj.field_8.objid.type = OID_TYPE_NULL;
+            mt_invocation->target_obj.locator.objid.type = OID_TYPE_NULL;
         }
     }
 
@@ -5032,7 +6119,7 @@ bool magictech_invocation_check(MagicTechInvocation* mt_invocation)
             && source_aptitude < 0
             && mt_invocation->parent_obj.obj != mt_invocation->source_obj.obj
             && item_effective_power(mt_invocation->source_obj.obj, mt_invocation->parent_obj.obj) <= 0) {
-            sub_45A520(mt_invocation->parent_obj.obj, mt_invocation->target_obj.obj);
+            magictech_add_resurrect_fx(mt_invocation->parent_obj.obj, mt_invocation->target_obj.obj);
             return false;
         }
 
@@ -5041,7 +6128,7 @@ bool magictech_invocation_check(MagicTechInvocation* mt_invocation)
                 target_aptitude = target_aptitude * (100 - source_aptitude) / 100;
             }
             if (random_between(1, 100) <= target_aptitude) {
-                sub_45A520(mt_invocation->parent_obj.obj, mt_invocation->target_obj.obj);
+                magictech_add_resurrect_fx(mt_invocation->parent_obj.obj, mt_invocation->target_obj.obj);
                 return false;
             }
         }
@@ -5069,7 +6156,7 @@ bool magictech_invocation_check(MagicTechInvocation* mt_invocation)
 }
 
 // 0x456A10
-bool sub_456A10(int64_t a1, int64_t a2, int64_t a3)
+bool magictech_item_spell_user_check(int64_t a1, int64_t a2, int64_t a3)
 {
     int aptitude;
 
@@ -5083,12 +6170,18 @@ bool sub_456A10(int64_t a1, int64_t a2, int64_t a3)
 
     aptitude = stat_level_get(a1, STAT_MAGICK_TECH_APTITUDE);
 
-    // FIXME: Useless.
+    // NOTE: Verified at 0x456A56-0x456A5F: the original also discards the
+    // a2 aptitude lookup here.
     if (a2 != OBJ_HANDLE_NULL) {
         stat_level_get(a2, STAT_MAGICK_TECH_APTITUDE);
     }
 
-    if (aptitude > 0) {
+    // NOTE: Verified against 0x456A62-0x456A65: the original tests the a1
+    // aptitude with a signed jge (>= 0).
+    //
+    // FIX (porting bug #20): an earlier transcription used > 0, so
+    // aptitude-0 users fell through to the effective-power check.
+    if (aptitude >= 0) {
         return true;
     }
 
@@ -5100,7 +6193,7 @@ bool sub_456A10(int64_t a1, int64_t a2, int64_t a3)
 }
 
 // 0x456A90
-bool sub_456A90(int mt_id)
+bool magictech_target_is_valid(int mt_id)
 {
     MagicTechRunInfo* run_info;
     uint64_t* tgt_ptr;
@@ -5118,7 +6211,7 @@ bool sub_456A90(int mt_id)
         return false;
     }
 
-    sub_459F20(run_info->spell, &tgt_ptr);
+    magictech_target_flags_get(run_info->spell, &tgt_ptr);
 
     if (*tgt_ptr == TGT_NONE
         || ((*tgt_ptr & TGT_SELF) != 0
@@ -5138,7 +6231,7 @@ bool sub_456A90(int mt_id)
     v3.field_0 = run_info->source_obj.obj;
     v3.field_8 = run_info->parent_obj.obj;
     v3.td = &td;
-    rc = sub_4F2680(&v3);
+    rc = target_is_valid(&v3);
     target_flags_set(prev_tgt);
 
     return rc;
@@ -5167,7 +6260,7 @@ bool magictech_check_los(MagicTechInvocation* mt_invocation)
     }
 
     if (loc != 0) {
-        if (sub_4ADE00(mt_invocation->parent_obj.obj, loc, &blocking_obj) >= 100) {
+        if (ai_line_of_fire_cost(mt_invocation->parent_obj.obj, loc, &blocking_obj) >= 100) {
             return false;
         }
 
@@ -5188,7 +6281,7 @@ void magictech_preload_art(MagicTechRunInfo* run_info)
     AnimFxNode node;
 
     for (type = 0; type < MAGICTECH_EYE_CANDY_TYPE_COUNT; type++) {
-        sub_4CCD20(&spell_eye_candies,
+        animfx_node_init(&spell_eye_candies,
             &node,
             run_info->parent_obj.obj,
             run_info->id,
@@ -5198,7 +6291,7 @@ void magictech_preload_art(MagicTechRunInfo* run_info)
 }
 
 // 0x456D20
-bool sub_456D20(int mt_id, tig_art_id_t* art_id_ptr, tig_art_id_t* light_art_id_ptr, tig_color_t* light_color_ptr, int* a5, int* a6, int* a7, int* a8)
+bool magictech_eye_candy_overlay_add(int mt_id, tig_art_id_t* art_id_ptr, tig_art_id_t* light_art_id_ptr, tig_color_t* light_color_ptr, int* a5, int* a6, int* a7, int* a8)
 {
     MagicTechRunInfo* run_info;
     AnimFxNode node;
@@ -5207,7 +6300,7 @@ bool sub_456D20(int mt_id, tig_art_id_t* art_id_ptr, tig_art_id_t* light_art_id_
         return false;
     }
 
-    sub_4CCD20(&spell_eye_candies,
+    animfx_node_init(&spell_eye_candies,
         &node,
         run_info->parent_obj.obj,
         run_info->id,
@@ -5234,13 +6327,13 @@ bool sub_456D20(int mt_id, tig_art_id_t* art_id_ptr, tig_art_id_t* light_art_id_
 }
 
 // 0x456E00
-void sub_456E00(int mt_id)
+void magictech_add_casting_eye_candy(int mt_id)
 {
     MagicTechRunInfo* run_info;
     AnimFxNode node;
 
     if (magictech_id_to_run_info(mt_id, &run_info)) {
-        sub_4CCD20(&spell_eye_candies,
+        animfx_node_init(&spell_eye_candies,
             &node,
             run_info->parent_obj.obj,
             run_info->id,
@@ -5255,7 +6348,7 @@ void magictech_fx_add(int64_t obj, int fx)
 {
     AnimFxNode node;
 
-    sub_4CCD20(&spell_eye_candies, &node, obj, -1, fx % 10 + 6 * (fx / 10));
+    animfx_node_init(&spell_eye_candies, &node, obj, -1, fx % 10 + 6 * (fx / 10));
     node.animate = true;
     animfx_add(&node);
 }
@@ -5282,54 +6375,124 @@ void magictech_fx_remove(int64_t obj, int fx)
 }
 
 // 0x456F70
-void sub_456F70(int mt_id)
+void magictech_begin(int mt_id)
 {
     MagicTechRunInfo* run_info;
 
     if (magictech_id_to_run_info(mt_id, &run_info)) {
         run_info->action = MAGICTECH_ACTION_BEGIN;
-        sub_451070(run_info);
+        magictech_process_run_info(run_info);
     }
 }
 
 // 0x456FA0
-void sub_456FA0(int mt_id, unsigned int flags)
+void magictech_release(int mt_id, unsigned int flags)
 {
     if (mt_id != -1
         && (!tig_net_is_active()
             || tig_net_is_host())) {
-        if ((flags & 0x1) != 0) {
-            sub_4507D0(magictech_run_info[mt_id].source_obj.obj,
+        if ((flags & 0x1) != 0
+            && (magictech_run_info[mt_id].flags & (MAGICTECH_RUN_CE_REFUSED | MAGICTECH_RUN_CE_PREPAID)) == 0) {
+            magictech_charge_spell_fatigue(magictech_run_info[mt_id].source_obj.obj,
                 magictech_run_info[mt_id].spell);
         }
         magictech_id_free_lock(mt_id);
     }
 }
 
+// CE (`missile spells paid at launch`, zsogg 2026-11-12): stock charges a
+// missile spell's fatigue when it lands (the begin, in
+// `magictech_process_upkeep`), and its caster is free once it has thrown it,
+// so in real time a caster could throw four Fireflashes before the first was
+// paid for and end far below its floor (the molten spider, measured
+// 2026-11-12). The charge is the begin's own, made earlier.
+bool magictech_prepay_missile(int mt_id)
+{
+    MagicTechRunInfo* run_info;
+    MesFileEntry mes_file_entry;
+
+    if (!feature_enabled(FEATURE_MISSILE_PAID_AT_LAUNCH)
+        || !magictech_id_to_run_info(mt_id, &run_info)
+        || (run_info->flags & MAGICTECH_RUN_CE_PREPAID) != 0
+        || !obj_type_is_critter(run_info->parent_obj.type)
+        || !magictech_is_magic(run_info->spell)
+        || (magictech_spells[run_info->spell].flags & 0x100) != 0) {
+        return true;
+    }
+
+    // Marked before the charge: a charge that knocks the caster out ends its
+    // cast inside the set, and that release must not charge again.
+    run_info->flags |= MAGICTECH_RUN_CE_PREPAID;
+    if (!magictech_charge_spell_fatigue(run_info->source_obj.obj, run_info->spell)) {
+        run_info->flags &= ~MAGICTECH_RUN_CE_PREPAID;
+        if (player_is_local_pc_obj(run_info->parent_obj.obj)) {
+            mes_file_entry.num = 600; // "Not enough Energy."
+            mes_get_msg(magictech_spell_mes_file, &mes_file_entry);
+            ui_display_warning(mes_file_entry.str);
+        }
+        magictech_release(mt_id, 0);
+        return false;
+    }
+
+    return true;
+}
+
+// CE (`missile spells paid at launch`): a prepaid missile destroyed before
+// it landed (`anim_interrupted_cast_end`) gives its caster back the fatigue
+// its throw was charged, and its run is freed, unpaid.
+void magictech_missile_cancelled(int mt_id)
+{
+    MagicTechRunInfo* run_info;
+
+    if (!magictech_id_to_run_info(mt_id, &run_info)) {
+        return;
+    }
+
+    if ((run_info->flags & MAGICTECH_RUN_CE_PREPAID) != 0
+        && run_info->source_obj.obj != OBJ_HANDLE_NULL
+        && obj_type_is_critter(obj_field_int32_get(run_info->source_obj.obj, OBJ_F_TYPE))) {
+        int64_t obj = run_info->source_obj.obj;
+        int damage = critter_fatigue_damage_get(obj) - magictech_spell_fatigue_cost(obj, run_info->spell);
+
+        critter_fatigue_damage_set(obj, damage > 0 ? damage : 0);
+    }
+    magictech_release(mt_id, 0);
+}
+
 // 0x457000
-void sub_457000(int mt_id, int action)
+void magictech_run_action(int mt_id, int action)
 {
     MagicTechRunInfo* run_info;
 
     if (magictech_id_to_run_info(mt_id, &run_info)) {
         run_info->action = action;
-        sub_451070(run_info);
+        magictech_process_run_info(run_info);
     }
 }
 
 // 0x457030
-void sub_457030(int mt_id, int action)
+void magictech_run_action_in_callback(int mt_id, int action)
 {
     MagicTechRunInfo* run_info;
 
     if (magictech_id_to_run_info(mt_id, &run_info)) {
         run_info->action = action;
-        sub_457060(run_info);
+        magictech_process_in_callback(run_info);
     }
 }
 
-// 0x457060
-void sub_457060(MagicTechRunInfo* run_info)
+/**
+ * As `magictech_process_run_info`, but marks the run as being processed from
+ * inside an animation-fx callback.
+ *
+ * That is the only difference: `magictech_in_callback`. The process function reads it to
+ * decide whether to re-enter itself with MAGICTECH_ACTION_CALLBACK or
+ * MAGICTECH_ACTION_END_CALLBACK, and it is set when the fx node carries
+ * ANIMFX_PLAY_CALLBACK or ANIMFX_PLAY_END_CALLBACK.
+ *
+ * 0x457060
+ */
+void magictech_process_in_callback(MagicTechRunInfo* run_info)
 {
     if (magictech_cur_id != -1 && magictech_cur_id != run_info->id) {
         tig_debug_printf("\n\nMagicTech: ERROR: Process function is NOT Re-Entrant, Spell: %d (%s)!\n",
@@ -5340,25 +6503,27 @@ void sub_457060(MagicTechRunInfo* run_info)
 
     magictech_cur_run_info = run_info;
     magictech_cur_target_obj_type = -1;
-    dword_5E75CC = 0;
-    dword_5E75D4 = 1;
+    magictech_callback_fx_added = 0;
+    magictech_in_callback = 1;
     dword_5E75DC = 0;
-    qword_5E75E0 = 0;
-    dword_5E75E8 = run_info->action;
+    magictech_last_attack_target = 0;
+    magictech_entry_action = run_info->action;
     magictech_process();
 }
 
 // 0x4570E0
-bool sub_4570E0(TimeEvent* timeevent)
+bool magictech_timeevent_matches_current(TimeEvent* timeevent)
 {
-    return timeevent->params[0].integer_value == dword_5B0BA0
+    return timeevent->params[0].integer_value == magictech_timeevent_match_id
         && timeevent->params[2].integer_value == 1;
 }
 
 // 0x457100
-void sub_457100(void)
+void magictech_reset_run_infos(void)
 {
-    sub_455710();
+    // NOTE: The original 0x457100 is a bare `jmp 0x455710` - the same
+    // run-info pool clear under a second address, exported for map_reset.
+    magictech_run_info_clear_all();
 }
 
 // 0x457110
@@ -5391,15 +6556,15 @@ void magictech_interrupt(int mt_id)
         }
     }
 
-    stru_5E3518.cnt = 0;
-    if (!dword_5E7604) {
-        dword_5E7604 = true;
-        dword_5B0BA0 = mt_id;
-        timeevent_clear_one_ex(TIMEEVENT_TYPE_MAGICTECH, sub_4570E0);
-        dword_5E7604 = false;
+    magictech_cur_targets.cnt = 0;
+    if (!magictech_timeevent_clear_guard) {
+        magictech_timeevent_clear_guard = true;
+        magictech_timeevent_match_id = mt_id;
+        timeevent_clear_one_ex(TIMEEVENT_TYPE_MAGICTECH, magictech_timeevent_matches_current);
+        magictech_timeevent_clear_guard = false;
     }
 
-    sub_451070(run_info);
+    magictech_process_run_info(run_info);
 }
 
 // 0x4571E0
@@ -5414,14 +6579,14 @@ void magictech_interrupt_delayed(int mt_id)
     if (magictech_id_to_run_info(mt_id, &run_info)
         && run_info->action == MAGICTECH_ACTION_BEGIN
         && (run_info->flags & MAGICTECH_RUN_0x04) == 0) {
-        sub_456FA0(mt_id, 1);
+        magictech_release(mt_id, 1);
         return;
     }
 
     timeevent.type = TIMEEVENT_TYPE_MAGICTECH;
     timeevent.params[0].integer_value = mt_id;
     timeevent.params[2].integer_value = 2;
-    sub_45A950(&datetime, 1);
+    datetime_from_milliseconds(&datetime, 1);
 
     if (!timeevent_add_delay(&timeevent, &datetime)) {
         tig_debug_printf("magictech_interrupt_delayed: Error: failed to queue timeevent!\n");
@@ -5429,26 +6594,26 @@ void magictech_interrupt_delayed(int mt_id)
 }
 
 // 0x457270
-void sub_457270(int mt_id)
+void magictech_end(int mt_id)
 {
     MagicTechRunInfo* run_info;
 
     if (magictech_id_to_run_info(mt_id, &run_info)) {
         run_info->action = MAGICTECH_ACTION_END;
-        stru_5E3518.cnt = 0;
-        if (!dword_5E7604) {
-            dword_5E7604 = true;
-            dword_5B0BA0 = mt_id;
-            timeevent_clear_one_ex(TIMEEVENT_TYPE_MAGICTECH, sub_4570E0);
-            dword_5E7604 = false;
+        magictech_cur_targets.cnt = 0;
+        if (!magictech_timeevent_clear_guard) {
+            magictech_timeevent_clear_guard = true;
+            magictech_timeevent_match_id = mt_id;
+            timeevent_clear_one_ex(TIMEEVENT_TYPE_MAGICTECH, magictech_timeevent_matches_current);
+            magictech_timeevent_clear_guard = false;
         }
         run_info->flags |= MAGICTECH_RUN_0x40;
-        sub_451070(run_info);
+        magictech_process_run_info(run_info);
     }
 }
 
 // 0x4573D0
-void sub_4573D0(MagicTechInvocation* mt_invocation)
+void magictech_interrupt_matching(MagicTechInvocation* mt_invocation)
 {
     int idx;
     MagicTechRunInfo* run_info;
@@ -5487,8 +6652,35 @@ void magictech_demaintain_spells(int64_t obj)
     }
 }
 
+// CE (follower casting, zsogg 2026-11-12): `magictech_demaintain_spells`
+// sparing the summoning spells (the AI's summon list, as
+// `magictech_summons_alive` counts them), for a follower whose summons are
+// held: its buffs go at the fight's end as stock.
+void magictech_demaintain_spells_except_summons(int64_t obj)
+{
+    int index;
+    MagicTechInfo* info;
+
+    if (obj == OBJ_HANDLE_NULL) {
+        return;
+    }
+
+    for (index = 0; index < 512; index++) {
+        if (magictech_run_info[index].source_obj.obj == obj
+            && magictech_run_info[index].spell >= 0
+            && magictech_run_info[index].spell < MT_SPELL_COUNT) {
+            info = &(magictech_spells[magictech_run_info[index].spell]);
+            if ((info->flags & MAGICTECH_IS_TECH) == 0
+                && (info->item_triggers == 0 || info->maintenance.period > 0)
+                && info->ai.values[MAGICTECH_AI_ACTION_SUMMON] == -1) {
+                magictech_interrupt_delayed(magictech_run_info[index].id);
+            }
+        }
+    }
+}
+
 // 0x4574D0
-void sub_4574D0(int64_t obj)
+void magictech_clear_source_refs(int64_t obj)
 {
     int index;
 
@@ -5499,32 +6691,32 @@ void sub_4574D0(int64_t obj)
     for (index = 0; index < 512; index++) {
         if (magictech_run_info[index].parent_obj.obj == obj
             || magictech_run_info[index].source_obj.obj == obj) {
-            sub_457530(magictech_run_info[index].id);
+            magictech_clear_run_source(magictech_run_info[index].id);
         }
     }
 }
 
 // 0x457530
-void sub_457530(int mt_id)
+void magictech_clear_run_source(int mt_id)
 {
     MagicTechRunInfo* run_info;
 
     if (magictech_id_to_run_info(mt_id, &run_info)) {
         run_info->source_obj.obj = OBJ_HANDLE_NULL;
-        sub_443EB0(OBJ_HANDLE_NULL, &(run_info->source_obj.field_8));
+        object_locator_init(OBJ_HANDLE_NULL, &(run_info->source_obj.field_8));
         run_info->source_obj.type = -1;
     }
 }
 
 // 0x457580
-void sub_457580(MagicTechInfo* info, int magictech)
+void magictech_spell_info_init(MagicTechInfo* info, int magictech)
 {
     int index;
 
     if (dword_5E7600 != 0) {
         info->iq = 0;
     } else {
-        info->iq = dword_5B0DE0[magictech % 5];
+        info->iq = magictech_default_iq_tbl[magictech % 5];
     }
 
     info->cost = 0;
@@ -5575,14 +6767,14 @@ void magictech_build_aoe_info(MagicTechInfo* info, char* str)
 
     tig_str_parse_set_separator(',');
 
-    if (!tig_str_parse_named_flag_list_64(&str, "AoE:", off_5BBD70, qword_596140, 65, &tgt)) {
+    if (!tig_str_parse_named_flag_list_64(&str, "AoE:", magictech_target_names, magictech_target_flags, 65, &tgt)) {
         tig_debug_printf("magictech_build_aoe_info: Error: failed match target AoE strings!\n");
     }
 
     for (action = 0; action < MAGICTECH_ACTION_COUNT; action++) {
-        if (dword_5E7628 == 2
-            || dword_5E7628 == 9
-            || dword_5E7628 == 1) {
+        if (magictech_loading_spell == 2
+            || magictech_loading_spell == 9
+            || magictech_loading_spell == 1) {
             info->target_params[action].tgt = tgt;
         } else {
             info->target_params[action].tgt = tgt;
@@ -5623,30 +6815,30 @@ void magictech_build_aoe_info(MagicTechInfo* info, char* str)
     }
 
     for (action = 0; action < MAGICTECH_ACTION_COUNT; action++) {
-        if (tig_str_parse_named_flag_list_64(&str, off_5B0D64[action].aoe, off_5BBD70, qword_596140, 65, &tgt)) {
+        if (tig_str_parse_named_flag_list_64(&str, magictech_action_aoe_keys[action].aoe, magictech_target_names, magictech_target_flags, 65, &tgt)) {
             info->target_params[action].tgt |= tgt;
         }
 
-        if (tig_str_parse_named_flag_list_direct(&str, off_5B0D64[action].aoe_sf, obj_flags_tbl[OFS_SPELL_FLAGS], obj_flags_size_tbl[OFS_SPELL_FLAGS], &flags)) {
+        if (tig_str_parse_named_flag_list_direct(&str, magictech_action_aoe_keys[action].aoe_sf, obj_flags_tbl[OFS_SPELL_FLAGS], obj_flags_size_tbl[OFS_SPELL_FLAGS], &flags)) {
             info->target_params[action].spell_flags |= flags;
         }
 
-        if (tig_str_parse_named_flag_list_direct(&str, off_5B0D64[action].aoe_no_sf, obj_flags_tbl[OFS_SPELL_FLAGS], obj_flags_size_tbl[OFS_SPELL_FLAGS], &flags)) {
+        if (tig_str_parse_named_flag_list_direct(&str, magictech_action_aoe_keys[action].aoe_no_sf, obj_flags_tbl[OFS_SPELL_FLAGS], obj_flags_size_tbl[OFS_SPELL_FLAGS], &flags)) {
             info->target_params[action].no_spell_flags |= flags;
         }
 
-        if (tig_str_parse_named_value(&str, off_5B0D64[action].radius, &value)) {
+        if (tig_str_parse_named_value(&str, magictech_action_aoe_keys[action].radius, &value)) {
             info->target_params[action].radius = value;
         }
 
-        if (tig_str_parse_named_value(&str, off_5B0D64[action].count, &value)) {
+        if (tig_str_parse_named_value(&str, magictech_action_aoe_keys[action].count, &value)) {
             info->target_params[action].count = value;
         }
     }
 }
 
 // 0x4578F0
-void sub_4578F0(MagicTechInfo* info, char* str)
+void magictech_build_spell_stats(MagicTechInfo* info, char* str)
 {
     char* curr = str;
     int value1;
@@ -5704,8 +6896,8 @@ void sub_4578F0(MagicTechInfo* info, char* str)
         }
     }
 
-    if (tig_str_match_named_str_to_list(&curr, "Info:", off_5B0C20, 4, &value1)) {
-        info->flags |= dword_5B0C30[value1];
+    if (tig_str_match_named_str_to_list(&curr, "Info:", magictech_disposition_names, 4, &value1)) {
+        info->flags |= magictech_disposition_flags[value1];
     }
 
     if (!tig_str_parse_named_value(&curr, "Disabled:", &value1) || value1 == 0) {
@@ -5714,7 +6906,7 @@ void sub_4578F0(MagicTechInfo* info, char* str)
 }
 
 // 0x457B20
-void sub_457B20(MagicTechInfo* info, char* str)
+void magictech_build_spell_anim_info(MagicTechInfo* info, char* str)
 {
     char* curr = str;
     int value;
@@ -5777,7 +6969,7 @@ void sub_457B20(MagicTechInfo* info, char* str)
 }
 
 // 0x457D00
-void sub_457D00(MagicTechInfo* info, char* str)
+void magictech_build_spell_conflict_info(MagicTechInfo* info, char* str)
 {
     char* curr = str;
     unsigned int flags;
@@ -5885,7 +7077,7 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
 
     tig_str_parse_set_separator(',');
 
-    tig_str_match_str_to_list(&str, off_5B0C0C, MAGICTECH_ACTION_COUNT, &action);
+    tig_str_match_str_to_list(&str, magictech_action_names, MAGICTECH_ACTION_COUNT, &action);
 
     component_list = &(info->components[action]);
     if (component_list->entries != NULL) {
@@ -5905,7 +7097,7 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
     component_info->aoe.radius = 0;
     component_info->aoe.count = -1;
 
-    if (tig_str_parse_named_flag_list_64(&str, "AoE:", off_5BBD70, qword_596140, 65, &tgt)) {
+    if (tig_str_parse_named_flag_list_64(&str, "AoE:", magictech_target_names, magictech_target_flags, 65, &tgt)) {
         component_info->aoe.tgt = tgt;
     }
 
@@ -5933,7 +7125,7 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
     component_info->apply_aoe.radius = 0;
     component_info->apply_aoe.count = -1;
 
-    tig_str_parse_named_flag_list_64(&str, "Apply_AoE:", off_5BBD70, qword_596140, 65, &(component_info->apply_aoe.tgt));
+    tig_str_parse_named_flag_list_64(&str, "Apply_AoE:", magictech_target_names, magictech_target_flags, 65, &(component_info->apply_aoe.tgt));
 
     if (tig_str_parse_named_flag_list(&str, "ItemTriggers:", mt_item_trig_keys, mt_item_trig_values, 26, &flags)) {
         component_info->item_triggers = flags;
@@ -5944,8 +7136,8 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
     if (tig_str_match_named_str_to_list(&str, "Type:", magictech_component_names, 25, &(component_info->type))) {
         switch (component_info->type) {
         case MTC_AGOAL:
-            tig_str_match_str_to_list(&str, off_5B0C40, 6, &value);
-            component_info->data.agoal.goal = dword_5B0C58[value];
+            tig_str_match_str_to_list(&str, magictech_anim_goal_names, 6, &value);
+            component_info->data.agoal.goal = magictech_anim_goal_values[value];
             if (tig_str_parse_named_value(&str, "SubGoal:", &value)) {
                 component_info->data.agoal.subgoal = value;
             } else {
@@ -5953,8 +7145,8 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
             }
             break;
         case MTC_AGOALTERMINATE:
-            tig_str_match_str_to_list(&str, off_5B0C40, 6, &value);
-            component_info->data.agoal_terminate.goal = dword_5B0C58[value];
+            tig_str_match_str_to_list(&str, magictech_anim_goal_names, 6, &value);
+            component_info->data.agoal_terminate.goal = magictech_anim_goal_values[value];
             break;
         case MTC_AIREDIRECT:
             tig_str_match_str_to_list(&str, obj_flags_ocf, 32, &value);
@@ -5982,15 +7174,15 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
             }
             break;
         case MTC_DAMAGE:
-            tig_str_match_named_str_to_list(&str, "DmgType:", off_5B0C70, 6, &(component_info->data.damage.damage_type));
+            tig_str_match_named_str_to_list(&str, "DmgType:", magictech_damage_type_names, 6, &(component_info->data.damage.damage_type));
             tig_str_parse_named_range(&str, "Dmg:", &(component_info->data.damage.damage_min), &(component_info->data.damage.damage_max));
             component_info->data.damage.damage_flags = 0;
-            tig_str_parse_named_flag_list(&str, "Dmg_Flags:", off_5B0D14, dword_5B0D3C, 10, &(component_info->data.damage.damage_flags));
+            tig_str_parse_named_flag_list(&str, "Dmg_Flags:", magictech_damage_flag_names, magictech_damage_flag_values, 10, &(component_info->data.damage.damage_flags));
             info->flags |= MAGICTECH_HAVE_DAMAGE;
             break;
         case MTC_EFFECT:
             tig_str_parse_value(&str, &(component_info->data.effect.num));
-            tig_str_match_str_to_list(&str, off_5B0C88, 2, &(component_info->data.effect.add_remove));
+            tig_str_match_str_to_list(&str, magictech_add_remove_names, 2, &(component_info->data.effect.add_remove));
             if (tig_str_parse_named_value(&str, "Count:", &value)) {
                 component_info->data.effect.count = value;
             } else {
@@ -6012,11 +7204,11 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
         case MTC_ENVFLAG:
             tig_str_match_str_to_list(&str, obj_flags_tbl[OFS_SPELL_FLAGS], obj_flags_size_tbl[OFS_SPELL_FLAGS], &value);
             component_info->data.env_flags.flags = 1 << value;
-            tig_str_match_str_to_list(&str, off_5B0C90, 2, &(component_info->data.env_flags.state));
+            tig_str_match_str_to_list(&str, magictech_flag_state_names, 2, &(component_info->data.env_flags.state));
             break;
         case MTC_EYECANDY:
             tig_str_parse_value(&str, &(component_info->data.eye_candy.num));
-            tig_str_match_str_to_list(&str, off_5B0C88, 2, &(component_info->data.eye_candy.add_remove));
+            tig_str_match_str_to_list(&str, magictech_add_remove_names, 2, &(component_info->data.eye_candy.add_remove));
             tig_str_parse_named_flag_list(&str,
                 "Play:",
                 animfx_play_flags_lookup_tbl_keys,
@@ -6025,10 +7217,10 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
                 &(component_info->data.eye_candy.flags));
             break;
         case MTC_HEAL:
-            tig_str_match_named_str_to_list(&str, "DmgType:", off_5B0C70, 6, &(component_info->data.heal.damage_type));
+            tig_str_match_named_str_to_list(&str, "DmgType:", magictech_damage_type_names, 6, &(component_info->data.heal.damage_type));
             tig_str_parse_named_range(&str, "Dmg:", &(component_info->data.heal.damage_min), &(component_info->data.heal.damage_max));
             component_info->data.heal.damage_flags = 0;
-            tig_str_parse_named_flag_list(&str, "Dmg_Flags:", off_5B0D14, dword_5B0D3C, 10, &(component_info->data.heal.damage_flags));
+            tig_str_parse_named_flag_list(&str, "Dmg_Flags:", magictech_damage_flag_names, magictech_damage_flag_values, 10, &(component_info->data.heal.damage_flags));
             break;
         case MTC_INTERRUPT:
             if (tig_str_parse_named_value(&str, "MagicTech:", &value)) {
@@ -6039,7 +7231,7 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
             }
             break;
         case MTC_MOVEMENT:
-            if (tig_str_match_named_str_to_list(&str, "Move_Location:", off_5B0D04, 4, &(component_info->data.movement.move_location))
+            if (tig_str_match_named_str_to_list(&str, "Move_Location:", magictech_move_location_names, 4, &(component_info->data.movement.move_location))
                 && component_info->data.movement.move_location == 1) {
                 tig_str_parse_named_value(&str, "Tile_Radius:", &(component_info->data.movement.tile_radius));
             }
@@ -6049,7 +7241,7 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
             component_info->data.obj_flag.flags_fld = obj_flags_fields_lookup_tbl_values[value];
             tig_str_match_str_to_list(&str, obj_flags_tbl[value], obj_flags_size_tbl[value], &value);
             component_info->data.obj_flag.value = 1u << value;
-            tig_str_match_str_to_list(&str, off_5B0C90, 2, &(component_info->data.obj_flag.state));
+            tig_str_match_str_to_list(&str, magictech_flag_state_names, 2, &(component_info->data.obj_flag.state));
             if (component_info->data.obj_flag.flags_fld == OBJ_F_SPELL_FLAGS
                 && component_info->data.obj_flag.state) {
                 info->field_114 |= component_info->data.obj_flag.value;
@@ -6067,7 +7259,7 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
             }
 
             if (value > 0) {
-                component_info->data.summon.oid = obj_get_id(sub_4685A0(value));
+                component_info->data.summon.oid = obj_get_id(proto_get_by_description(value));
             } else {
                 component_info->data.summon.oid.type = OID_TYPE_NULL;
             }
@@ -6093,9 +7285,9 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
         case MTC_TESTNBRANCH:
             component_info->data.test_in_branch.field_48 = 0;
             component_info->data.test_in_branch.field_4C = -1;
-            tig_str_match_str_to_list(&str, off_5B0CAC, 4, &value);
-            component_info->data.test_in_branch.field_40 = dword_5B0CBC[value];
-            tig_str_match_str_to_list(&str, off_5B0C98, 5, &value);
+            tig_str_match_str_to_list(&str, magictech_obj_field_names, 4, &value);
+            component_info->data.test_in_branch.field_40 = magictech_obj_field_values[value];
+            tig_str_match_str_to_list(&str, magictech_comparison_names, 5, &value);
             component_info->data.test_in_branch.field_44 = value;
             if (tig_str_parse_named_value(&str, "TestVal:", &value)) {
                 component_info->data.test_in_branch.field_48 = value;
@@ -6105,8 +7297,8 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
             }
             break;
         case MTC_TRAIT:
-            tig_str_match_str_to_list(&str, off_5B0CAC, 4, &value);
-            component_info->data.trait.fld = dword_5B0CBC[value];
+            tig_str_match_str_to_list(&str, magictech_obj_field_names, 4, &value);
+            component_info->data.trait.fld = magictech_obj_field_values[value];
             component_info->data.trait.field_4 = 0;
             tig_str_parse_value(&str, &value);
             component_info->data.trait.value = value;
@@ -6115,9 +7307,9 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
             tig_str_parse_named_value(&str, "Palette:", &(component_info->data.trait.palette));
             break;
         case MTC_TRAITIDX:
-            tig_str_match_str_to_list(&str, off_5B0CCC, 2, &value);
-            component_info->data.trait_idx.field_44 = dword_5B0CD4[value];
-            tig_str_match_str_to_list(&str, off_5B0CDC[value], dword_5B0CE4[value], &value);
+            tig_str_match_str_to_list(&str, magictech_indexed_field_names, 2, &value);
+            component_info->data.trait_idx.field_44 = magictech_indexed_field_values[value];
+            tig_str_match_str_to_list(&str, magictech_indexed_field_key_tbls[value], magictech_indexed_field_key_counts[value], &value);
             component_info->data.trait_idx.field_40 = value;
             component_info->data.trait_idx.field_48 = 0;
             tig_str_parse_value(&str, &value);
@@ -6126,9 +7318,9 @@ void magictech_build_effect_info(MagicTechInfo* info, char* str)
             component_info->data.trait_idx.field_4C = 1;
             break;
         case MTC_TRAIT64:
-            tig_str_match_str_to_list(&str, off_5B0CAC, 4, &value);
-            component_info->data.trait64.field_40 = dword_5B0CBC[value];
-            tig_str_match_str_to_list(&str, off_5B0CF8, 3, &value);
+            tig_str_match_str_to_list(&str, magictech_obj_field_names, 4, &value);
+            component_info->data.trait64.field_40 = magictech_obj_field_values[value];
+            tig_str_match_str_to_list(&str, magictech_obj_source_names, 3, &value);
             component_info->data.trait64.field_44 = value;
             break;
         }
@@ -6158,7 +7350,7 @@ bool magictech_check_env_sf(unsigned int flags)
 }
 
 // 0x458AE0
-tig_art_id_t sub_458AE0(int mt_id)
+tig_art_id_t magictech_spell_icon_art_id_get(int mt_id)
 {
     MagicTechRunInfo* run_info;
     tig_art_id_t art_id;
@@ -6181,7 +7373,7 @@ const char* magictech_get_name(int magictech)
 }
 
 // 0x458B70
-tig_art_id_t sub_458B70(int mt_id)
+tig_art_id_t magictech_projectile_art_id_get(int mt_id)
 {
     MagicTechRunInfo* run_info;
     AnimFxListEntry* v2;
@@ -6204,13 +7396,22 @@ tig_art_id_t sub_458B70(int mt_id)
 }
 
 // 0x458C00
-void sub_458C00(int spell, int64_t obj)
+void magictech_projectile_impact_fx(int mt_id, int64_t obj)
 {
     MagicTechRunInfo* run_info;
     AnimFxListEntry* fx_info;
 
-    if (obj == OBJ_HANDLE_NULL
-        && magictech_id_to_run_info(spell, &run_info)
+    // FIX (porting bug #13): the port inverted the original's null test.
+    // The original bails when no run id or object is present (0x458C0E: `or
+    // eax, edi; je` over mt_id and the handle's high word), so the impact
+    // light and sound run only for a real object; CE ran them only when
+    // `obj` was null - never, since the sole caller `anim_projectile_create`
+    // always passes a real object. (The original's own calls then receive a
+    // mangled handle - its low word is the mt_id, the real low word having
+    // been clobbered by the run_info out-param - so CE passing the intact
+    // `obj` is plainly the intent.)
+    if (obj != OBJ_HANDLE_NULL
+        && magictech_id_to_run_info(mt_id, &run_info)
         && animfx_id_get(&spell_eye_candies, run_info->spell * 6 + MAGICTECH_EYE_CANDY_TYPE_PROJECTILE, &fx_info)) {
         if (tig_art_exists(fx_info->light_art_id) == TIG_OK) {
             object_set_light(obj, 0x20, fx_info->light_art_id, fx_info->light_color);
@@ -6223,7 +7424,7 @@ void sub_458C00(int spell, int64_t obj)
 }
 
 // 0x458CA0
-int sub_458CA0(int mt_id)
+int magictech_projectile_speed_get(int mt_id)
 {
     MagicTechRunInfo* run_info;
     AnimFxListEntry* fx_info;
@@ -6329,7 +7530,7 @@ bool magictech_find_next(int64_t obj, int* mt_id_ptr)
 }
 
 // 0x459040
-bool sub_459040(int64_t obj, unsigned int flags, int64_t* parent_obj_ptr)
+bool magictech_find_effect_caster(int64_t obj, unsigned int flags, int64_t* parent_obj_ptr)
 {
     int idx;
     MagicTechObjectNode* node;
@@ -6383,7 +7584,7 @@ bool sub_459040(int64_t obj, unsigned int flags, int64_t* parent_obj_ptr)
 }
 
 // 0x459170
-bool sub_459170(int64_t obj, unsigned int flags, int* index_ptr)
+bool magictech_find_effect_run(int64_t obj, unsigned int flags, int* index_ptr)
 {
     int idx;
     MagicTechObjectNode* node;
@@ -6437,7 +7638,7 @@ bool sub_459170(int64_t obj, unsigned int flags, int* index_ptr)
 }
 
 // 0x459290
-bool sub_459290(int64_t obj, int spell, int* index_ptr)
+bool magictech_find_by_spell(int64_t obj, int spell, int* index_ptr)
 {
     int idx;
     MagicTechObjectNode* node;
@@ -6485,6 +7686,302 @@ bool sub_459290(int64_t obj, int spell, int* index_ptr)
     return false;
 }
 
+// CE (combat AI, milestone AI-2): who summoned whom. A summon spell that is not
+// maintained ends once its creature appears, and its run's list of summoned
+// objects goes with it, so nothing in the original links the creature back
+// to its caster afterwards. Not saved: after a load the count starts again.
+#define MAGICTECH_SUMMONS_MAX 64
+
+static struct {
+    int64_t summoner;
+    int64_t summon;
+    // CE (magic, milestone MG-3): the order summons were made in, and
+    // summoning sickness - set when one is made in combat, cleared when its
+    // caster's turn comes round (turn-based) or 2 seconds after (real time).
+    unsigned int seq;
+    bool sick;
+    unsigned int made_ms;
+    // The turn-based round it was made in, -1 before turn-based began: its
+    // caster's turn cures it only in a later round (zsogg, 2026-10-11).
+    int round;
+    // CE (follower casting, zsogg 2026-11-11): the blows it has landed that did
+    // damage; each lengthens a follower's hold on it.
+    int hits;
+} magictech_summons[MAGICTECH_SUMMONS_MAX];
+static int magictech_summons_next;
+static unsigned int magictech_summons_seq;
+// MG-3: real milliseconds while the game is not paused, as critical
+// protection's clock.
+static unsigned int magictech_summons_clock_ms;
+
+static bool magictech_summon_lives(int64_t obj)
+{
+    return obj != OBJ_HANDLE_NULL
+        && obj_handle_is_valid(obj)
+        && (obj_field_int32_get(obj, OBJ_F_FLAGS) & (OF_OFF | OF_DESTROYED)) == 0
+        && obj_type_is_critter(obj_field_int32_get(obj, OBJ_F_TYPE))
+        && !critter_is_dead(obj);
+}
+
+// CE (magic, milestone MG-3): whether a summon made now is made in combat.
+// In real time the player's side shows it by combat mode; an NPC fighting
+// there need not be in combat mode, so its AI's own state counts too
+// (measured 2026-10-11: Joachim's fire elementals, called as zsogg's attack
+// opened the fight, were neither).
+static bool magictech_summoner_in_combat(int64_t summoner_obj)
+{
+    if (combat_turn_based_is_active() || combat_critter_is_combat_mode_active(summoner_obj)) {
+        return true;
+    }
+
+    return obj_field_int32_get(summoner_obj, OBJ_F_TYPE) == OBJ_TYPE_NPC
+        && ((obj_field_int32_get(summoner_obj, OBJ_F_NPC_FLAGS) & ONF_FIGHTING) != 0
+            || (obj_field_int32_get(summoner_obj, OBJ_F_CRITTER_FLAGS) & OCF_FLEEING) != 0);
+}
+
+static void magictech_summons_record(int64_t summoner_obj, int64_t summon_obj)
+{
+    int slot;
+
+    for (slot = 0; slot < MAGICTECH_SUMMONS_MAX; slot++) {
+        if (magictech_summons[slot].summon == OBJ_HANDLE_NULL
+            || !magictech_summon_lives(magictech_summons[slot].summon)) {
+            break;
+        }
+    }
+    if (slot == MAGICTECH_SUMMONS_MAX) {
+        slot = magictech_summons_next;
+        magictech_summons_next = (magictech_summons_next + 1) % MAGICTECH_SUMMONS_MAX;
+    }
+    magictech_summons[slot].summoner = summoner_obj;
+    magictech_summons[slot].summon = summon_obj;
+    magictech_summons[slot].seq = ++magictech_summons_seq;
+    magictech_summons[slot].sick = false;
+    magictech_summons[slot].made_ms = magictech_summons_clock_ms;
+    magictech_summons[slot].round = combat_turn_based_is_active() ? combat_turn_based_turn_get() : -1;
+    magictech_summons[slot].hits = 0;
+
+    // CE (magic, milestone MG-3): a summon made in combat - including its
+    // opening - cannot act until its caster's next turn has come round, or in
+    // real time for 2 seconds (zsogg, 2026-09-18 and 2026-10-11). One made
+    // before the fight enters it ready.
+    if (feature_enabled(FEATURE_SUMMONING_SICKNESS)
+        && magictech_summoner_in_combat(summoner_obj)) {
+        magictech_summons[slot].sick = true;
+        tf_add(summon_obj, TF_TYPE_WHITE, "Summoning sickness");
+        if (combat_observer_is_enabled()) {
+            char summoner[COMBAT_OBSERVER_IDENTITY_SIZE];
+            char summon[COMBAT_OBSERVER_IDENTITY_SIZE];
+
+            combat_observer_object_id(summoner_obj, summoner);
+            combat_observer_object_id(summon_obj, summon);
+            combat_observer_summon_sick(summoner, summon, combat_turn_based_is_active());
+        }
+    }
+}
+
+static void magictech_summon_cured(int slot, const char* reason)
+{
+    magictech_summons[slot].sick = false;
+    if (combat_observer_is_enabled()) {
+        char summon[COMBAT_OBSERVER_IDENTITY_SIZE];
+
+        combat_observer_object_id(magictech_summons[slot].summon, summon);
+        combat_observer_summon_ready(summon, reason);
+    }
+}
+
+static int magictech_summons_find(int64_t summon_obj)
+{
+    int slot;
+
+    if (summon_obj == OBJ_HANDLE_NULL) {
+        return -1;
+    }
+
+    for (slot = 0; slot < MAGICTECH_SUMMONS_MAX; slot++) {
+        if (magictech_summons[slot].summon == summon_obj) {
+            return slot;
+        }
+    }
+
+    return -1;
+}
+
+bool magictech_summon_is_sick(int64_t obj)
+{
+    int slot;
+
+    if (!feature_enabled(FEATURE_SUMMONING_SICKNESS)) {
+        return false;
+    }
+
+    slot = magictech_summons_find(obj);
+    if (slot == -1 || !magictech_summons[slot].sick) {
+        return false;
+    }
+
+    // In real time it passes with the clock; in turn-based only its caster's
+    // turn ends it.
+    if (!combat_turn_based_is_active()
+        && magictech_summons_clock_ms - magictech_summons[slot].made_ms >= MAGICTECH_SUMMONING_SICKNESS_MS) {
+        magictech_summon_cured(slot, "time");
+        return false;
+    }
+
+    return true;
+}
+
+void magictech_summons_turn_reached(int64_t caster_obj)
+{
+    int slot;
+
+    if (!feature_enabled(FEATURE_SUMMONING_SICKNESS) || caster_obj == OBJ_HANDLE_NULL) {
+        return;
+    }
+
+    for (slot = 0; slot < MAGICTECH_SUMMONS_MAX; slot++) {
+        if (magictech_summons[slot].sick
+            && magictech_summons[slot].summoner == caster_obj
+            && magictech_summons[slot].round != -1
+            && combat_turn_based_turn_get() > magictech_summons[slot].round
+            && magictech_summon_lives(magictech_summons[slot].summon)) {
+            magictech_summon_cured(slot, "caster_turn");
+        }
+    }
+}
+
+void magictech_summons_round_began(void)
+{
+    int slot;
+
+    if (!feature_enabled(FEATURE_SUMMONING_SICKNESS)) {
+        return;
+    }
+
+    // A summon made in real time and still sick when turn-based begins sits
+    // out the whole first round: its caster's turn in that round may well
+    // come first, before anyone has had a turn against it (zsogg's playtest,
+    // 2026-10-11: Joachim's turn opened the round and cured an elemental
+    // made 1.9 seconds before).
+    for (slot = 0; slot < MAGICTECH_SUMMONS_MAX; slot++) {
+        if (magictech_summons[slot].sick && magictech_summons[slot].round == -1) {
+            magictech_summons[slot].round = combat_turn_based_turn_get();
+        }
+    }
+}
+
+void magictech_summon_ready(int64_t summon_obj, const char* reason)
+{
+    int slot = magictech_summons_find(summon_obj);
+
+    if (slot != -1 && magictech_summons[slot].sick) {
+        magictech_summon_cured(slot, reason);
+    }
+}
+
+int64_t magictech_summon_summoner(int64_t summon_obj, unsigned int* seq)
+{
+    int slot = magictech_summons_find(summon_obj);
+
+    if (slot == -1 || !magictech_summon_lives(summon_obj)) {
+        return OBJ_HANDLE_NULL;
+    }
+
+    if (seq != NULL) {
+        *seq = magictech_summons[slot].seq;
+    }
+    return magictech_summons[slot].summoner;
+}
+
+void magictech_summons_tick(int delta_ms)
+{
+    if (delta_ms > 0) {
+        magictech_summons_clock_ms += (unsigned int)delta_ms;
+    }
+}
+
+static void magictech_summons_clear(void)
+{
+    memset(magictech_summons, 0, sizeof(magictech_summons));
+    magictech_summons_next = 0;
+    magictech_summons_seq = 0;
+}
+
+// CE (follower casting, zsogg 2026-11-11): a player's follower keeps a summon
+// at least 150 seconds, and 40 more (zsogg, 2026-11-12; was 60) for each blow
+// it lands that does damage, rather than dropping it as a fight ends and
+// calling another next time.
+bool magictech_summon_hold_active(unsigned int age_ms, int hits)
+{
+    return age_ms < MAGICTECH_SUMMON_HOLD_MS + MAGICTECH_SUMMON_HOLD_PER_HIT_MS * (unsigned int)hits;
+}
+
+void magictech_summon_dealt_damage(int64_t summon_obj)
+{
+    int slot = magictech_summons_find(summon_obj);
+
+    if (slot != -1) {
+        magictech_summons[slot].hits++;
+    }
+}
+
+// Whether any living summon of `caster_obj` is still within its hold.
+bool magictech_summons_held(int64_t caster_obj)
+{
+    int slot;
+
+    if (caster_obj == OBJ_HANDLE_NULL) {
+        return false;
+    }
+
+    for (slot = 0; slot < MAGICTECH_SUMMONS_MAX; slot++) {
+        if (magictech_summons[slot].summoner == caster_obj
+            && magictech_summon_lives(magictech_summons[slot].summon)
+            && magictech_summon_hold_active(magictech_summons_clock_ms - magictech_summons[slot].made_ms,
+                magictech_summons[slot].hits)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+int magictech_summons_alive(int64_t caster_obj)
+{
+    int slot;
+    int idx;
+    int count = 0;
+
+    if (caster_obj == OBJ_HANDLE_NULL) {
+        return 0;
+    }
+
+    for (slot = 0; slot < MAGICTECH_SUMMONS_MAX; slot++) {
+        if (magictech_summons[slot].summoner == caster_obj
+            && magictech_summon_lives(magictech_summons[slot].summon)) {
+            count++;
+        }
+    }
+
+    // A summon still being cast: its run is active and has produced nothing
+    // yet. The AI decides before the creature appears, so without these a
+    // caster could start a fourth summon while its third was in the air
+    // (measured 2026-10-04).
+    for (idx = 0; idx < 512; idx++) {
+        if ((magictech_run_info[idx].flags & MAGICTECH_RUN_ACTIVE) != 0
+            && magictech_run_info[idx].parent_obj.obj == caster_obj
+            && magictech_run_info[idx].summoned_obj == NULL
+            && magictech_run_info[idx].spell >= 0
+            && magictech_run_info[idx].spell < MT_SPELL_COUNT
+            && magictech_spells[magictech_run_info[idx].spell].ai.values[MAGICTECH_AI_ACTION_SUMMON] != -1) {
+            count++;
+        }
+    }
+
+    return count;
+}
+
 // 0x459380
 bool magictech_is_under_influence_of(int64_t obj, int magictech)
 {
@@ -6507,7 +8004,7 @@ bool magictech_stop_spell(int64_t obj, int magictech)
 {
     int mt_id;
 
-    if (!sub_459290(obj, magictech, &mt_id)) {
+    if (!magictech_find_by_spell(obj, magictech, &mt_id)) {
         return false;
     }
 
@@ -6523,14 +8020,14 @@ bool magictech_timeevent_process(TimeEvent* timeevent)
 
     switch (timeevent->params[2].integer_value) {
     case 1:
-        sub_459490(timeevent->params[0].integer_value);
+        magictech_timeevent_maintain_process(timeevent->params[0].integer_value);
         break;
     case 2:
         magictech_interrupt(timeevent->params[0].integer_value);
         break;
     case 3:
         if (magictech_id_to_run_info(timeevent->params[0].integer_value, &run_info)) {
-            sub_451070(run_info);
+            magictech_process_run_info(run_info);
         }
         break;
     }
@@ -6539,7 +8036,7 @@ bool magictech_timeevent_process(TimeEvent* timeevent)
 }
 
 // 0x459490
-void sub_459490(int mt_id)
+void magictech_timeevent_maintain_process(int mt_id)
 {
     MagicTechRunInfo* run_info;
 
@@ -6547,19 +8044,19 @@ void sub_459490(int mt_id)
         if (run_info->action == MAGICTECH_ACTION_BEGIN) {
             run_info->action = MAGICTECH_ACTION_MAINTAIN;
         }
-        sub_451070(run_info);
+        magictech_process_run_info(run_info);
     }
 }
 
 // 0x4594D0
-bool sub_4594D0(TimeEvent* timeevent)
+bool magictech_reschedule_timeevent_match(TimeEvent* timeevent)
 {
-    return timeevent->params[0].integer_value == dword_5B0F20
-        && timeevent->params[2].integer_value == dword_5E7634;
+    return timeevent->params[0].integer_value == magictech_reschedule_timeevent_id
+        && timeevent->params[2].integer_value == magictech_reschedule_timeevent_flag;
 }
 
 // 0x459500
-bool sub_459500(int index)
+bool magictech_reschedule_run(int index)
 {
     MagicTechRunInfo* run_info;
     TimeEvent timeevent;
@@ -6570,9 +8067,9 @@ bool sub_459500(int index)
         return false;
     }
 
-    dword_5B0F20 = index;
-    dword_5E7634 = 1;
-    timeevent_clear_one_ex(TIMEEVENT_TYPE_MAGICTECH, sub_4594D0);
+    magictech_reschedule_timeevent_id = index;
+    magictech_reschedule_timeevent_flag = 1;
+    timeevent_clear_one_ex(TIMEEVENT_TYPE_MAGICTECH, magictech_reschedule_timeevent_match);
 
     timeevent.type = TIMEEVENT_TYPE_MAGICTECH;
     timeevent.params[0].integer_value = run_info->id;
@@ -6588,7 +8085,7 @@ bool magictech_recharge_timeevent_schedule(int64_t item_obj, int mana_cost, bool
 
     magictech_recharge_timeevent_mana_cost = mana_cost;
     magictech_recharge_timeevent_item_obj = item_obj;
-    dword_5E760C = sub_45A7F0();
+    magictech_timeevent_start_seconds = timeevent_game_seconds_get();
 
     if (add) {
         if (timeevent_any(TIMEEVENT_TYPE_RECHARGE_MAGIC_ITEM, magictech_recharge_timeevent_add)) {
@@ -6598,9 +8095,9 @@ bool magictech_recharge_timeevent_schedule(int64_t item_obj, int mana_cost, bool
 
     timeevent.type = TIMEEVENT_TYPE_RECHARGE_MAGIC_ITEM;
     timeevent.params[0].object_value = item_obj;
-    timeevent.params[1].integer_value = dword_5E760C;
+    timeevent.params[1].integer_value = magictech_timeevent_start_seconds;
     timeevent.params[2].integer_value = magictech_recharge_timeevent_mana_cost;
-    sub_45A950(&datetime, 60000);
+    datetime_from_milliseconds(&datetime, 60000);
     datetime.milliseconds *= 8;
     return timeevent_add_delay(&timeevent, &datetime);
 }
@@ -6637,7 +8134,7 @@ bool magictech_recharge_timeevent_process(TimeEvent* timeevent)
         return false;
     }
 
-    v3 = sub_45A820(v1) / 120;
+    v3 = timeevent_elapsed_game_seconds(v1) / 120;
     if (v3 < 1) {
         v3 = 1;
     }
@@ -6653,7 +8150,7 @@ bool magictech_recharge_timeevent_process(TimeEvent* timeevent)
 
     parent_obj = obj_field_handle_get(obj, OBJ_F_ITEM_PARENT);
     if (parent_obj != OBJ_HANDLE_NULL && player_is_local_pc_obj(parent_obj)) {
-        sub_4605D0();
+        ui_refresh_counters();
     }
 
     if (diff > 0) {
@@ -6664,7 +8161,7 @@ bool magictech_recharge_timeevent_process(TimeEvent* timeevent)
 }
 
 // 0x459740
-void sub_459740(int64_t obj)
+void magictech_interrupt_runs_for_obj(int64_t obj)
 {
     int idx;
     MagicTechObjectNode* node;
@@ -6683,7 +8180,7 @@ void sub_459740(int64_t obj)
 
     if ((obj_field_int32_get(obj, OBJ_F_SPELL_FLAGS) & OSF_SUMMONED) != 0) {
         if (!map_is_clearing_objects()) {
-            sub_463860(obj, true);
+            item_inventory_drop_all_except_summoned(obj, true);
         }
 
         for (idx = 0; idx < 512; idx++) {
@@ -6708,7 +8205,7 @@ void sub_459740(int64_t obj)
                 magictech_interrupt_delayed(magictech_run_info[idx].id);
             } else if (magictech_run_info[idx].source_obj.obj != OBJ_HANDLE_NULL
                 && magictech_run_info[idx].source_obj.obj == obj) {
-                sub_457530(magictech_run_info[idx].id);
+                magictech_clear_run_source(magictech_run_info[idx].id);
             }
         }
     }
@@ -6723,7 +8220,7 @@ void sub_459740(int64_t obj)
 }
 
 // 0x4598D0
-void sub_4598D0(int64_t obj)
+void magictech_end_runs_for_obj(int64_t obj)
 {
     int idx;
     MagicTechObjectNode* node;
@@ -6737,7 +8234,7 @@ void sub_4598D0(int64_t obj)
     }
 
     if ((obj_field_int32_get(obj, OBJ_F_SPELL_FLAGS) & OSF_SUMMONED) != 0) {
-        sub_463730(obj, true);
+        item_inventory_drop_all(obj, true);
 
         for (idx = 0; idx < 512; idx++) {
             if ((magictech_run_info[idx].flags & MAGICTECH_RUN_ACTIVE) != 0
@@ -6745,7 +8242,7 @@ void sub_4598D0(int64_t obj)
                 node = magictech_run_info[idx].summoned_obj;
                 while (node != NULL) {
                     if (node->obj == obj) {
-                        sub_457270(magictech_run_info[idx].id);
+                        magictech_end(magictech_run_info[idx].id);
                         break;
                     }
                     node = node->next;
@@ -6757,7 +8254,7 @@ void sub_4598D0(int64_t obj)
     for (idx = 0; idx < 512; idx++) {
         if (idx != magictech_cur_id) {
             if (magictech_run_info[idx].parent_obj.obj == obj) {
-                sub_457270(magictech_run_info[idx].id);
+                magictech_end(magictech_run_info[idx].id);
             }
         }
     }
@@ -6766,14 +8263,18 @@ void sub_4598D0(int64_t obj)
         if ((magictech_run_info[idx].flags & MAGICTECH_RUN_ACTIVE) != 0
             && idx != magictech_cur_id
             && magictech_run_info[idx].target_obj.obj == obj) {
-            sub_457270(magictech_run_info[idx].id);
+            magictech_end(magictech_run_info[idx].id);
         }
     }
 }
 
 // 0x459A20
-void sub_459A20(int64_t obj)
+void magictech_mirrored_hit(int64_t obj)
 {
+    // NOTE: Empty in the original too - 0x459A20 is exactly `ret`. The
+    // combat code calls this when a target under OSF_MIRRORED takes damage;
+    // the mirror never did anything in either binary.
+    (void)obj;
 }
 
 // 0x459A30
@@ -6786,8 +8287,8 @@ void magictech_anim_play_hit_fx(int64_t obj, CombatContext* combat)
     spell_flags = obj_field_int32_get(obj, OBJ_F_SPELL_FLAGS);
 
     if ((spell_flags & OSF_SHIELDED) != 0) {
-        if (sub_459170(obj, OSF_SHIELDED, &magictech)) {
-            sub_4CCD20(&spell_eye_candies,
+        if (magictech_find_effect_run(obj, OSF_SHIELDED, &magictech)) {
+            animfx_node_init(&spell_eye_candies,
                 &node,
                 obj,
                 magictech_run_info[magictech].id,
@@ -6800,8 +8301,8 @@ void magictech_anim_play_hit_fx(int64_t obj, CombatContext* combat)
     }
 
     if ((spell_flags & OSF_MAGNETIC_INVERSION) != 0) {
-        if (sub_459170(obj, OSF_MAGNETIC_INVERSION, &magictech)) {
-            sub_4CCD20(&spell_eye_candies,
+        if (magictech_find_effect_run(obj, OSF_MAGNETIC_INVERSION, &magictech)) {
+            animfx_node_init(&spell_eye_candies,
                 &node,
                 obj,
                 magictech_run_info[magictech].id,
@@ -6810,30 +8311,30 @@ void magictech_anim_play_hit_fx(int64_t obj, CombatContext* combat)
             animfx_add(&node);
         } else {
             tig_debug_printf("MagicTech: magictech_anim_play_hit_fx: Failed to match spell from flags!\n");
-            sub_4CCD20(&spell_eye_candies, &node, obj, -1, 1097);
+            animfx_node_init(&spell_eye_candies, &node, obj, -1, 1097);
             node.animate = true;
             animfx_add(&node);
         }
     }
 
     if ((spell_flags & OSF_ENTANGLED) != 0) {
-        if (sub_459170(obj, OSF_ENTANGLED, &magictech)) {
-            if (!sub_459C10(obj, magictech)) {
-                sub_45A520(combat->attacker_obj, obj);
+        if (magictech_find_effect_run(obj, OSF_ENTANGLED, &magictech)) {
+            if (!magictech_effect_resist_check(obj, magictech)) {
+                magictech_add_resurrect_fx(combat->attacker_obj, obj);
                 magictech_interrupt_delayed(magictech);
             }
         }
     }
 
-    if (sub_49B290(obj) == BP_KERGHAN_3 && !combat->total_dam) {
-        sub_4CCD20(&spell_eye_candies, &node, obj, -1, 1259);
+    if (proto_get_description(obj) == BP_KERGHAN_3 && !combat->total_dam) {
+        animfx_node_init(&spell_eye_candies, &node, obj, -1, 1259);
         node.animate = true;
         animfx_add(&node);
     }
 }
 
 // 0x459C10
-bool sub_459C10(int64_t obj, int mt_id)
+bool magictech_effect_resist_check(int64_t obj, int mt_id)
 {
     MagicTechRunInfo* run_info;
     MagicTechInfo* info;
@@ -6862,11 +8363,23 @@ bool sub_459C10(int64_t obj, int mt_id)
         return false;
     }
 
+    // CE (`aptitude balance`, card AP1): a friendly spell's effect is not
+    // resisted; it may fail on the curve, as its cast may.
+    {
+        int strength = magictech_friendly_tech_strength(run_info->parent_obj.obj, obj, run_info->spell);
+        if (strength >= 0) {
+            return magictech_spell_heals(run_info->spell)
+                || random_between(1, 100) > item_aptitude_cut(strength);
+        }
+    }
+
     if (run_info->parent_obj.obj != obj
         && (obj_field_int32_get(obj, OBJ_F_TYPE) != OBJ_TYPE_PC
             || !fate_resolve(obj, FATE_SAVE_AGAINST_MAGICK))) {
         // CE: The original code does not account for magic resistance
-        // adjustments from equipped items.
+        // adjustments from equipped items. Kept, unswitched, by zsogg's
+        // decision (2026-10-21): worn armour's magic resistance counts
+        // against spells.
         resistance = object_get_resistance(obj, RESISTANCE_TYPE_MAGIC, false);
         if (!magictech_cur_is_fate_maximized) {
             int aptitude = stat_level_get(obj, STAT_MAGICK_TECH_APTITUDE);
@@ -6898,7 +8411,7 @@ bool sub_459C10(int64_t obj, int mt_id)
             && stat_is_extraordinary(obj, STAT_WILLPOWER)) {
             if ((magictech_cur_spell_info->flags & MAGICTECH_AGGRESSIVE) != 0
                 && run_info->action != MAGICTECH_ACTION_END) {
-                sub_453F20(magictech_cur_run_info->parent_obj.obj, obj);
+                magictech_register_attack(magictech_cur_run_info->parent_obj.obj, obj);
             }
             return false;
         } else {
@@ -6911,7 +8424,7 @@ bool sub_459C10(int64_t obj, int mt_id)
 }
 
 // 0x459EA0
-void sub_459EA0(int64_t obj)
+void magictech_death_flags_clear(int64_t obj)
 {
     unsigned int flags;
     int64_t leader_obj;
@@ -6935,16 +8448,18 @@ void sub_459EA0(int64_t obj)
 }
 
 // 0x459F20
-bool sub_459F20(int magictech, uint64_t** a2)
+bool magictech_target_flags_get(int magictech, uint64_t** a2)
 {
-    // TODO: Unclear.
     *a2 = &(magictech_spells[magictech].target_params[0].tgt);
     return true;
 }
 
 // 0x459F50
-void sub_459F50(void)
+void magictech_mt_ai_reset(void)
 {
+    // NOTE: The original 0x459F50 is a bare `jmp mt_ai_reset` (0x4CC210) -
+    // a second exported entry for teleport.c to reset the tech-AI after a
+    // cross-map teleport.
     mt_ai_reset();
 }
 
@@ -6967,7 +8482,7 @@ bool magictech_is_tech(int magictech)
 }
 
 // 0x459FF0
-bool sub_459FF0(int mt_id)
+bool magictech_run_spell_valid(int mt_id)
 {
     MagicTechRunInfo* run_info;
 
@@ -6979,7 +8494,7 @@ bool sub_459FF0(int mt_id)
 }
 
 // 0x45A030
-bool sub_45A030(int magictech)
+bool magictech_has_item_triggers(int magictech)
 {
     return magictech_spells[magictech].item_triggers != 0;
 }
@@ -7000,7 +8515,10 @@ int magictech_get_aptitude_adj(int64_t sector_id)
 }
 
 // 0x45A480
-void sub_45A480(MagicTechRunInfo* run_info)
+// NOTE: Unreferenced in CE and in the original (xrefs.tsv: named=0 anon=0).
+// Kept as exported surface: it is the only caller-shaped destructor for a
+// heap run-info, and the pool itself is never freed piecewise.
+void magictech_run_info_destroy(MagicTechRunInfo* run_info)
 {
     MagicTechObjectNode* node;
 
@@ -7020,13 +8538,16 @@ void sub_45A480(MagicTechRunInfo* run_info)
 }
 
 // 0x45A4F0
-void sub_45A4F0(int64_t obj, int fx_id, int mt_id)
+// NOTE: Unreferenced in CE and in the original (xrefs.tsv: named=0 anon=0).
+// The likely shape is a packet-77 receive hook for magictech_fx_remove; the
+// direct call is a faithful transcription of the original's body.
+void magictech_fx_remove_ex(int64_t obj, int fx_id, int mt_id)
 {
     animfx_remove(&spell_eye_candies, obj, fx_id, mt_id);
 }
 
 // 0x45A520
-void sub_45A520(int64_t a1, int64_t a2)
+void magictech_add_resurrect_fx(int64_t a1, int64_t a2)
 {
     (void)a1;
 
@@ -7046,7 +8567,7 @@ void magictech_error_unressurectable(int64_t obj)
 }
 
 // 0x45A580
-bool sub_45A580(int64_t a1, int64_t a2)
+bool magictech_invisibility_target_check(int64_t a1, int64_t a2)
 {
     if ((obj_field_int32_get(a2, OBJ_F_SPELL_FLAGS) & OSF_INVISIBLE) == 0
         || (obj_field_int32_get(a1, OBJ_F_SPELL_FLAGS) & OSF_DETECTING_INVISIBLE) != 0) {
@@ -7093,18 +8614,18 @@ void magictech_debug_lists(void)
                 index,
                 magictech_spell_name(run_info->spell),
                 run_info->spell);
-            tig_debug_printf("\tAction: %s\n", off_5B0C0C[run_info->action]);
-            sub_45A760(run_info->parent_obj.obj, "Parent");
-            sub_45A760(run_info->source_obj.obj, "Source");
-            sub_45A760(run_info->target_obj.obj, "Target");
+            tig_debug_printf("\tAction: %s\n", magictech_action_names[run_info->action]);
+            magictech_debug_print_obj(run_info->parent_obj.obj, "Parent");
+            magictech_debug_print_obj(run_info->source_obj.obj, "Source");
+            magictech_debug_print_obj(run_info->target_obj.obj, "Target");
             node = run_info->summoned_obj;
             while (node != NULL) {
-                sub_45A760(node->obj, "SummonedObj");
+                magictech_debug_print_obj(node->obj, "SummonedObj");
                 node = node->next;
             }
             node = run_info->objlist;
             while (node != NULL) {
-                sub_45A760(node->obj, "ObjList");
+                magictech_debug_print_obj(node->obj, "ObjList");
                 node = node->next;
             }
             tig_debug_printf("\n");
@@ -7112,23 +8633,32 @@ void magictech_debug_lists(void)
     }
 
     tig_debug_printf("Local PC Has %d Maintained Spells\n",
-        sub_450AC0(player_get_local_pc_obj()));
+        magictech_maintained_count_get(player_get_local_pc_obj()));
     tig_debug_printf("\n\n");
 }
 
 // 0x45A760
-void sub_45A760(int64_t obj, const char* msg)
+void magictech_debug_print_obj(int64_t obj, const char* msg)
 {
     // 0x5E6D94
     static char buffer[2000];
 
     if (obj != OBJ_HANDLE_NULL) {
         object_examine(obj, obj, buffer);
-        tig_debug_printf("\t%s: %s(%I64d), Loc: [%I64d x %I64d]\n",
+        // FIX: The `Loc: [%lld x %lld]` pair was passed the whole packed
+        // location twice instead of its x and y, so both numbers came out as
+        // the packed value. The original splits it: it fetches the field once
+        // for the low half (0x45A78D) and again for the high half (0x45A796),
+        // pushing x zero-extended and y sign-extended (0x45A79F-0x45A7A2).
+        //
+        // Same defect family as the one fixed in `map_gender_check` - the
+        // `%I64d` spelling hid it, since glibc renders that as a 64-column
+        // `%d` and the output looked like padding rather than a wrong value.
+        tig_debug_printf("\t%s: %s(%lld), Loc: [%lld x %lld]\n",
             msg,
             buffer,
-            obj,
-            obj_field_int64_get(obj, OBJ_F_LOCATION),
-            obj_field_int64_get(obj, OBJ_F_LOCATION));
+            (long long)obj,
+            (long long)LOCATION_GET_X(obj_field_int64_get(obj, OBJ_F_LOCATION)),
+            (long long)LOCATION_GET_Y(obj_field_int64_get(obj, OBJ_F_LOCATION)));
     }
 }

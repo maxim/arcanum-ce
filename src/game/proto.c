@@ -18,6 +18,7 @@
 #include "game/spell.h"
 #include "game/stat.h"
 #include "game/tech.h"
+#include "game/uap.h"
 
 typedef enum ProtoField {
     PROTO_F_DESCRIPTION,
@@ -60,34 +61,34 @@ typedef enum ProtoField {
     PROTO_F_COUNT,
 } ProtoField;
 
-static ObjectType sub_4685D0(int description);
-static int sub_468600(ObjectType object_type);
-static void sub_468660(bool* rescan_ptr);
-static int sub_468720(ObjectType object_type);
-static void sub_468800(void);
+static ObjectType proto_description_to_type(int description);
+static int proto_first_description_of_type(ObjectType object_type);
+static void proto_recreate_missing(bool* rescan_ptr);
+static int proto_default_name(ObjectType object_type);
+static void proto_deallocate_all(void);
 static bool proto_save(int64_t obj);
-static ObjectID sub_468860(int a1);
-static void sub_468890(int description);
-static void sub_468930(int64_t obj, int description);
-static void sub_49AFF0(int64_t obj, int description);
-static void sub_49B010(int64_t obj, int description);
-static void sub_49B220(int64_t obj, int description);
-static void sub_49B240(int64_t obj, int f, int percent);
-static void sub_49B2E0(int64_t obj);
-static void sub_49B340(int64_t obj, int description);
-static int sub_49B5A0(TigFile* stream, int64_t obj, int type);
-static void sub_49BB40(int64_t obj, int a2);
-static bool sub_49BB70(const char* str, int* fld_ptr, int* a3, int* a4, int* a5);
-static int sub_49BF10(const char* str, const char** identifiers, int size);
-static void sub_49C060(int64_t obj, TigFile* stream, int type);
-static void sub_49C610(TigFile* stream, const char* name, int value, const char** identifiers, int size);
+static ObjectID proto_description_to_oid(int description);
+static void proto_recreate(int description);
+static void proto_init_properties(int64_t obj, int description);
+static void proto_init_npc(int64_t obj, int description);
+static void proto_init_unique_npc(int64_t obj, int description);
+static void proto_init_monster(int64_t obj, int description);
+static void proto_adjust_field_percent(int64_t obj, int f, int percent);
+static void proto_adjust_worth_by_complexity(int64_t obj);
+static void proto_load_critter_stats(int64_t obj, int description);
+static int proto_parse_critter_stats(TigFile* stream, int64_t obj, int type);
+static void proto_set_max_hp(int64_t obj, int hp);
+static bool proto_parse_field(const char* str, int* fld_ptr, int* a3, int* a4, int* a5);
+static int proto_parse_flag(const char* str, const char** identifiers, int size);
+static void proto_write_critter_stats(int64_t obj, TigFile* stream, int type);
+static void proto_write_flags(TigFile* stream, const char* name, int value, const char** identifiers, int size);
 static void proto_id_list_create(int** proto_ids_ptr, int* cnt_ptr);
 static int proto_id_list_sort(const void* va, const void* vb);
 static bool proto_id_list_check(int* proto_ids, int cnt, int id);
 static void proto_id_list_destroy(int* proto_ids);
 
 // 0x5B37FC
-static int dword_5B37FC[OBJ_TYPE_COUNT] = {
+static int proto_description_begin[OBJ_TYPE_COUNT] = {
     /*          OBJ_TYPE_WALL */ 1000,
     /*        OBJ_TYPE_PORTAL */ 2008,
     /*     OBJ_TYPE_CONTAINER */ 3023,
@@ -111,7 +112,7 @@ static int dword_5B37FC[OBJ_TYPE_COUNT] = {
 };
 
 // 0x5B384C
-static int dword_5B384C[OBJ_TYPE_COUNT] = {
+static int proto_description_end[OBJ_TYPE_COUNT] = {
     /*          OBJ_TYPE_WALL */ 1008,
     /*        OBJ_TYPE_PORTAL */ 2023,
     /*     OBJ_TYPE_CONTAINER */ 3061,
@@ -134,6 +135,47 @@ static int dword_5B384C[OBJ_TYPE_COUNT] = {
     /*    OBJ_TYPE_UNIQUE_NPC */ 28472,
 };
 
+/**
+ * The exclusive upper bound of an object type's prototype description range.
+ *
+ * UAP (0x5B3884, 0x5B3894) widens two of them to cover prototypes its archives
+ * add: `OBJ_TYPE_GENERIC` gains 15213 and `OBJ_TYPE_MONSTER` gains 27394-27396.
+ *
+ * The generic one is visible without UAP's data even loaded: the stock
+ * `Rules\InvenSource.mes` already references basic prototype 15213, which the
+ * original bound excludes, so a clean run logs "Invalid prototype in
+ * [Rules\InvenSource.mes] ... basic prototype 15213" twice and empties the two
+ * sets that mention it. Turning the switch on clears those errors.
+ *
+ * CE: Arcanum CE reserves 15214-16064 (GENERIC) and 8293-9054 (ARMOR) as the
+ * mod-item range, gated behind the same switch so stock validation is
+ * unchanged. The slots classify as GENERIC/ARMOR because they sit below the
+ * next type's begin (16066 PC / 9056 GOLD); proto_recreate_missing
+ * materializes a default .pro for each slot on the first run with the
+ * switch on. See mods/ID-BUDGETS.md, "reserved range".
+ */
+static int proto_description_end_get(int object_type)
+{
+    if (uap_fixes_enabled()) {
+        switch (object_type) {
+        // CE: Arcanum CE reserves GENERIC 15214-16064 and ARMOR 8293-9054
+        // as the mod-item range, gated behind the same switch as the UAP
+        // widenings so stock validation is unchanged. See
+        // mods/ID-BUDGETS.md, "reserved range".
+        case OBJ_TYPE_GENERIC:
+            return 16065;
+        case OBJ_TYPE_ARMOR:
+            return 9055;
+        case OBJ_TYPE_MONSTER:
+            return 27397;
+        default:
+            break;
+        }
+    }
+
+    return proto_description_end[object_type];
+}
+
 // 0x5B389C
 static int race_to_body_type_tbl[RACE_COUNT] = {
     /*     RACE_HUMAN */ TIG_ART_CRITTER_BODY_TYPE_HUMAN,
@@ -149,8 +191,26 @@ static int race_to_body_type_tbl[RACE_COUNT] = {
     /*       RACE_ORC */ TIG_ART_CRITTER_BODY_TYPE_HUMAN,
 };
 
+/**
+ * The body type UAP's Race Mod gives a new character of `race` (card RM1).
+ *
+ * UAP (0x5453DD, Race Mod): character creation reads this table instead of
+ * its own. UAP (0x5B38C4): the Orc's entry becomes 5, which
+ * `tig_art_critter_id_body_type_set` turns into the orc monster art. Orc NPCs
+ * are made with monster art directly (`proto_load_critter_stats`) and never
+ * read that entry.
+ */
+int proto_race_mod_body_type(int race)
+{
+    if (race == RACE_ORC) {
+        return TIG_ART_CRITTER_BODY_TYPE_UAP_ORC;
+    }
+
+    return race_to_body_type_tbl[race];
+}
+
 // 0x5B38C8
-static const char* off_5B38C8[] = {
+static const char* proto_field_names[] = {
     /*             PROTO_F_DESCRIPTION */ "Description",
     /*           PROTO_F_INTERNAL_NAME */ "Internal Name",
     /*                   PROTO_F_LEVEL */ "Level",
@@ -191,7 +251,7 @@ static const char* off_5B38C8[] = {
 };
 
 // 0x5B395C
-static const char* off_5B395C[] = {
+static const char* proto_blit_flag_names[] = {
     "TAB_FLIP_X",
     "TAB_FLIP_Y",
     "TAB_PALETTE_ORIGINAL",
@@ -220,7 +280,7 @@ static const char* off_5B395C[] = {
 static bool in_proto_save;
 
 // 0x5E882C
-static ObjectID* dword_5E882C;
+static ObjectID* proto_first_oids;
 
 // 0x5E8830
 static bool initialized;
@@ -239,21 +299,21 @@ bool proto_init(GameInitInfo* init_info)
         return true;
     }
 
-    dword_5E882C = (ObjectID*)CALLOC(OBJ_TYPE_COUNT, sizeof(ObjectID));
+    proto_first_oids = (ObjectID*)CALLOC(OBJ_TYPE_COUNT, sizeof(ObjectID));
 
     tig_file_mkdir("proto");
 
     for (index = 0; index < OBJ_TYPE_COUNT; index++) {
-        dword_5E882C[index] = sub_468860(sub_468600(index));
+        proto_first_oids[index] = proto_description_to_oid(proto_first_description_of_type(index));
     }
 
     rescan = false;
-    sub_468660(&rescan);
+    proto_recreate_missing(&rescan);
 
     if (rescan) {
         obj_exit();
         if (!obj_init(init_info)) {
-            FREE(dword_5E882C);
+            FREE(proto_first_oids);
             return false;
         }
     }
@@ -277,8 +337,8 @@ bool proto_init(GameInitInfo* init_info)
 // 0x468310
 void proto_exit(void)
 {
-    sub_468800();
-    FREE(dword_5E882C);
+    proto_deallocate_all();
+    FREE(proto_first_oids);
     initialized = false;
 }
 
@@ -316,25 +376,42 @@ bool proto_save(int64_t obj)
     return true;
 }
 
-// 0x468570
-int64_t sub_468570(ObjectType object_type)
+/**
+ * Returns the prototype object for the first description of `object_type` -
+ * the type's canonical base prototype (e.g. the single PC proto for
+ * OBJ_TYPE_PC, basic coins for OBJ_TYPE_GOLD).
+ *
+ * 0x468570
+ */
+int64_t proto_get_first_by_type(ObjectType object_type)
 {
-    return obj_pool_perm_lookup(dword_5E882C[object_type]);
+    return obj_pool_perm_lookup(proto_first_oids[object_type]);
 }
 
-// 0x4685A0
-int64_t sub_4685A0(int a1)
+/**
+ * Returns the prototype object for a description (`BP_*`), or `OBJ_HANDLE_NULL`
+ * if it is not loaded.
+ *
+ * 0x4685A0
+ */
+int64_t proto_get_by_description(int description)
 {
-    return obj_pool_perm_lookup(sub_468860(a1));
+    return obj_pool_perm_lookup(proto_description_to_oid(description));
 }
 
-// 0x4685D0
-ObjectType sub_4685D0(int description)
+/**
+ * Maps a description (`BP_*`) to its object type via the per-type description
+ * ranges. Monsters and unique NPCs fold into OBJ_TYPE_NPC, matching how the
+ * ranges nest (see `proto_is_valid`).
+ *
+ * 0x4685D0
+ */
+ObjectType proto_description_to_type(int description)
 {
     ObjectType object_type;
 
     for (object_type = OBJ_TYPE_WALL; object_type < OBJ_TYPE_MONSTER; object_type++) {
-        if (description < dword_5B37FC[object_type + 1]) {
+        if (description < proto_description_begin[object_type + 1]) {
             break;
         }
     }
@@ -347,9 +424,9 @@ ObjectType sub_4685D0(int description)
 }
 
 // 0x468600
-int sub_468600(ObjectType object_type)
+int proto_first_description_of_type(ObjectType object_type)
 {
-    return dword_5B37FC[object_type];
+    return proto_description_begin[object_type];
 }
 
 // 0x468610
@@ -357,7 +434,7 @@ bool proto_is_valid(int description)
 {
     ObjectType object_type;
 
-    object_type = sub_4685D0(description);
+    object_type = proto_description_to_type(description);
     if (object_type == OBJ_TYPE_NPC) {
         if (description >= 28310) {
             object_type = OBJ_TYPE_UNIQUE_NPC;
@@ -366,11 +443,17 @@ bool proto_is_valid(int description)
         }
     }
 
-    return description >= dword_5B37FC[object_type] && description < dword_5B384C[object_type];
+    return description >= proto_description_begin[object_type] && description < proto_description_end_get(object_type);
 }
 
-// 0x468660
-void sub_468660(bool* rescan_ptr)
+/**
+ * Scans every description of every type and recreates any prototype whose
+ * .pro file is missing from the repository, setting `*rescan_ptr` when it had
+ * to. This is what regenerates the stock protos on first run.
+ *
+ * 0x468660
+ */
+void proto_recreate_missing(bool* rescan_ptr)
 {
     int type;
     int oname;
@@ -401,10 +484,10 @@ void sub_468660(bool* rescan_ptr)
     proto_id_list_create(&proto_ids, &proto_ids_cnt);
 
     for (type = 0; type < 20; type++) {
-        for (oname = dword_5B37FC[type]; oname < dword_5B384C[type]; oname++) {
-            oid = sub_468860(oname);
+        for (oname = proto_description_begin[type]; oname < proto_description_end_get(type); oname++) {
+            oid = proto_description_to_oid(oname);
             if (!proto_id_list_check(proto_ids, proto_ids_cnt, oid.d.a)) {
-                sub_468890(oname);
+                proto_recreate(oname);
                 *rescan_ptr = true;
             }
         }
@@ -415,8 +498,15 @@ void sub_468660(bool* rescan_ptr)
     tig_debug_printf("Reading prototypes completed.\n");
 }
 
-// 0x468720
-int sub_468720(ObjectType object_type)
+/**
+ * The generic o_name line for a type ("Wall", "Weapon", ...), used as
+ * OBJ_F_NAME until `proto_init_properties` assigns a specific one. Community
+ * proto research (MiscProtoOffsets, offset 0x13F) documents the same
+ * behaviour from the data side: most items carry their type's generic value.
+ *
+ * 0x468720
+ */
+int proto_default_name(ObjectType object_type)
 {
     switch (object_type) {
     case OBJ_TYPE_WALL:
@@ -456,52 +546,74 @@ int sub_468720(ObjectType object_type)
     case OBJ_TYPE_TRAP:
         return 10001;
     case OBJ_TYPE_MONSTER:
-        return 6401;
+        // UAP (0x46879C): monsters and unique NPCs fall back to the plain NPC
+        // generic name, 6400, instead of 6401 and 6402.
+        return uap_fixes_enabled() ? 6400 : 6401;
     case OBJ_TYPE_UNIQUE_NPC:
-        return 6402;
+        // UAP (0x4687A2): see above.
+        return uap_fixes_enabled() ? 6400 : 6402;
     default:
         return 0;
     }
 }
 
 // 0x468800
-void sub_468800(void)
+void proto_deallocate_all(void)
 {
     ObjectType object_type;
     int description;
 
     for (object_type = 0; object_type < OBJ_TYPE_COUNT; object_type++) {
-        for (description = dword_5B37FC[object_type]; description < dword_5B384C[object_type]; description++) {
-            obj_deallocate(obj_pool_perm_lookup(sub_468860(description)));
+        for (description = proto_description_begin[object_type]; description < proto_description_end_get(object_type); description++) {
+            obj_deallocate(obj_pool_perm_lookup(proto_description_to_oid(description)));
         }
     }
 }
 
-// 0x468860
-ObjectID sub_468860(int a1)
+/**
+ * Builds the object ID of the prototype for a description (`BP_*`).
+ *
+ * Prototype IDs are offset by 20 from their description.
+ *
+ * 0x468860
+ */
+ObjectID proto_description_to_oid(int description)
 {
-    return sub_4E6540(a1 + 20);
+    return objid_create_a(description + 20);
 }
 
-// 0x468890
-void sub_468890(int description)
+/**
+ * Builds the prototype for `description` from scratch - creates the proto
+ * object, applies the hardcoded per-description properties, saves it as a
+ * .pro file - then releases the in-memory copy.
+ *
+ * 0x468890
+ */
+void proto_recreate(int description)
 {
     ObjectType object_type;
     int64_t obj;
 
-    object_type = sub_4685D0(description);
+    object_type = proto_description_to_type(description);
     obj_create_proto(object_type, &obj);
-    obj_field_int32_set(obj, OBJ_F_NAME, sub_468720(object_type));
-    sub_408020(obj, description + 20);
-    sub_468930(obj, description);
+    obj_field_int32_set(obj, OBJ_F_NAME, proto_default_name(object_type));
+    obj_assign_perm_id_a(obj, description + 20);
+    proto_init_properties(obj, description);
     in_proto_save = true;
     proto_save(obj);
     in_proto_save = false;
     obj_deallocate(obj);
 }
 
-// 0x468930
-void sub_468930(int64_t obj, int description)
+/**
+ * The prototype properties initialization routine (referenced by the FIX note
+ * in `proto_recreate_missing`): a per-description switch spanning every
+ * object type that sets each stock prototype's fields. Critters defer to
+ * `proto_init_npc` / `proto_init_unique_npc` / `proto_init_monster`.
+ *
+ * 0x468930
+ */
+void proto_init_properties(int64_t obj, int description)
 {
     Script scr;
     tig_art_id_t art_id;
@@ -513,11 +625,11 @@ void sub_468930(int64_t obj, int description)
     scr.hdr.flags = 0;
     scr.hdr.counters = 0;
 
-    switch (sub_4685D0(description)) {
+    switch (proto_description_to_type(description)) {
     case OBJ_TYPE_WALL:
         switch (description) {
         case BP_RED_BRICK_WALL:
-            sub_49B240(obj, OBJ_F_HP_PTS, -30);
+            proto_adjust_field_percent(obj, OBJ_F_HP_PTS, -30);
             obj_field_int32_set(obj, OBJ_F_MATERIAL, MATERIAL_BRICK);
             break;
         case BP_GREY_BRICK_WALL:
@@ -528,19 +640,19 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) | 0x400000);
             break;
         case BP_LIGHT_WOOD_WALL:
-            sub_49B240(obj, OBJ_F_HP_PTS, -50);
+            proto_adjust_field_percent(obj, OBJ_F_HP_PTS, -50);
             obj_field_int32_set(obj, OBJ_F_MATERIAL, MATERIAL_WOOD);
             break;
         case BP_HEAVY_WOOD_WALL:
             obj_field_int32_set(obj, OBJ_F_MATERIAL, MATERIAL_WOOD);
             break;
         case BP_WOOD_FENCE:
-            sub_49B240(obj, OBJ_F_HP_PTS, -60);
+            proto_adjust_field_percent(obj, OBJ_F_HP_PTS, -60);
             obj_field_int32_set(obj, OBJ_F_MATERIAL, MATERIAL_WOOD);
             obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) | 0x30);
             break;
         case BP_METAL_FENCE:
-            sub_49B240(obj, OBJ_F_HP_PTS, -30);
+            proto_adjust_field_percent(obj, OBJ_F_HP_PTS, -30);
             obj_field_int32_set(obj, OBJ_F_MATERIAL, MATERIAL_METAL);
             obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) | 0x30);
             break;
@@ -555,7 +667,7 @@ void sub_468930(int64_t obj, int description)
         obj_field_int32_set(obj, OBJ_F_PORTAL_FLAGS, 9);
         switch (description) {
         case BP_LIGHT_WOOD_DOOR:
-            sub_49B240(obj, OBJ_F_HP_PTS, -30);
+            proto_adjust_field_percent(obj, OBJ_F_HP_PTS, -30);
             obj_field_int32_set(obj, OBJ_F_MATERIAL, MATERIAL_WOOD);
             obj_field_int32_set(obj, OBJ_F_SOUND_EFFECT, 8060);
             break;
@@ -574,7 +686,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_SOUND_EFFECT, 8075);
             break;
         case BP_GLASS_DOOR:
-            sub_49B240(obj, OBJ_F_HP_PTS, -70);
+            proto_adjust_field_percent(obj, OBJ_F_HP_PTS, -70);
             obj_field_int32_set(obj, OBJ_F_MATERIAL, MATERIAL_GLASS);
             obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) | 0x10);
             obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) & ~0x4000);
@@ -590,14 +702,14 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_SOUND_EFFECT, 8070);
             break;
         case BP_WINDOW:
-            sub_49B240(obj, OBJ_F_HP_PTS, -70);
+            proto_adjust_field_percent(obj, OBJ_F_HP_PTS, -70);
             obj_field_int32_set(obj, OBJ_F_MATERIAL, MATERIAL_GLASS);
             obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) | 0x10);
             obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) & ~0x4000);
             obj_field_int32_set(obj, OBJ_F_SOUND_EFFECT, 8100);
             break;
         case BP_NON_OPENING_WINDOW:
-            sub_49B240(obj, OBJ_F_HP_PTS, -70);
+            proto_adjust_field_percent(obj, OBJ_F_HP_PTS, -70);
             obj_field_int32_set(obj, OBJ_F_MATERIAL, MATERIAL_GLASS);
             obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) | 0x10);
             obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) & ~0x4000);
@@ -605,7 +717,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_SOUND_EFFECT, 8100);
             break;
         case BP_CURTAINS:
-            sub_49B240(obj, OBJ_F_HP_PTS, -90);
+            proto_adjust_field_percent(obj, OBJ_F_HP_PTS, -90);
             obj_field_int32_set(obj, OBJ_F_MATERIAL, MATERIAL_CLOTH);
             obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) | 0x420);
             obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) & ~0x4000);
@@ -619,7 +731,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_SOUND_EFFECT, 8100);
             break;
         case BP_WOODEN_SHUTTERS:
-            sub_49B240(obj, OBJ_F_HP_PTS, -30);
+            proto_adjust_field_percent(obj, OBJ_F_HP_PTS, -30);
             obj_field_int32_set(obj, OBJ_F_MATERIAL, MATERIAL_WOOD);
             obj_field_int32_set(obj, OBJ_F_SOUND_EFFECT, 8110);
             break;
@@ -628,7 +740,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_SOUND_EFFECT, 8105);
             break;
         case BP_STAINED_GLASS:
-            sub_49B240(obj, OBJ_F_HP_PTS, -50);
+            proto_adjust_field_percent(obj, OBJ_F_HP_PTS, -50);
             obj_field_int32_set(obj, OBJ_F_MATERIAL, MATERIAL_GLASS);
             obj_field_int32_set(obj, OBJ_F_PORTAL_FLAGS, 2);
             obj_field_int32_set(obj, OBJ_F_SOUND_EFFECT, 8100);
@@ -1254,7 +1366,11 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_CURRENT_AID, art_id);
             obj_field_int32_set(obj, OBJ_F_MATERIAL, MATERIAL_WOOD);
             obj_field_int32_set(obj, OBJ_F_HP_PTS, 50);
-            obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) & ~4030);
+            // FIX (porting bug #280): the mask is hex, provides-cover and
+            // shoot- and see-through (0x46ba70 `and eax,0xffffbfcf`); CE wrote
+            // decimal 4030 and cleared ten other flags, click-through among
+            // them, while leaving provides-cover set.
+            obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) & ~0x4030);
             obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) | 0x400000);
             obj_field_int32_set(obj, OBJ_F_CATEGORY, 18);
             break;
@@ -6293,7 +6409,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_CATEGORY, 1);
             break;
         }
-        sub_49B2E0(obj);
+        proto_adjust_worth_by_complexity(obj);
         if (obj_field_int32_get(obj, OBJ_F_SOUND_EFFECT) == 0) {
             obj_field_int32_set(obj, OBJ_F_SOUND_EFFECT, 2 * (5 * (tig_art_item_id_subtype_get(obj_field_int32_get(obj, OBJ_F_ITEM_INV_AID)) - 2) + 2000));
         }
@@ -11267,7 +11383,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_CATEGORY, 8);
             break;
         }
-        sub_49B2E0(obj);
+        proto_adjust_worth_by_complexity(obj);
         break;
     case OBJ_TYPE_GOLD:
         obj_field_int32_set(obj, OBJ_F_ITEM_DESCRIPTION_UNKNOWN, description);
@@ -14551,6 +14667,12 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_ITEM_SPELL_MANA_STORE, -1);
             obj_field_int32_set(obj, OBJ_F_ITEM_FLAGS, 65664);
             obj_field_int32_set(obj, OBJ_F_GENERIC_FLAGS, 16);
+            // FIX (porting bug #281): each of the eleven grenades has its
+            // worth raised by its complexity, as weapons and armour do
+            // (0x495a29, 0x496698-0x496f3e call 0x49b2e0 at the end of
+            // each case); CE never adjusted them, so a grenade sold for a
+            // fraction of its price (75 for 1,155 here).
+            proto_adjust_worth_by_complexity(obj);
             break;
         case BP_AUTOMATON_NPC:
             tig_art_item_id_create(96, 0, 0, 0, 0, 9, 0, 0, &art_id);
@@ -14798,6 +14920,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_ITEM_SPELL_MANA_STORE, -1);
             obj_field_int32_set(obj, OBJ_F_ITEM_FLAGS, 65664);
             obj_field_int32_set(obj, OBJ_F_GENERIC_FLAGS, 16);
+            proto_adjust_worth_by_complexity(obj);
             break;
         case BP_SMOKE_GRENADE:
             tig_art_item_id_create(120, 0, 0, 0, 0, 9, 0, 0, &art_id);
@@ -14815,6 +14938,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_ITEM_SPELL_MANA_STORE, -1);
             obj_field_int32_set(obj, OBJ_F_ITEM_FLAGS, 65664);
             obj_field_int32_set(obj, OBJ_F_GENERIC_FLAGS, 16);
+            proto_adjust_worth_by_complexity(obj);
             break;
         case BP_STUN_GRENADE:
             tig_art_item_id_create(121, 0, 0, 0, 0, 9, 0, 0, &art_id);
@@ -14832,6 +14956,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_ITEM_SPELL_MANA_STORE, -1);
             obj_field_int32_set(obj, OBJ_F_ITEM_FLAGS, 65664);
             obj_field_int32_set(obj, OBJ_F_GENERIC_FLAGS, 16);
+            proto_adjust_worth_by_complexity(obj);
             break;
         case BP_FIRE_OBSTRUCTION_2:
             tig_art_item_id_create(122, 0, 0, 0, 0, 9, 0, 0, &art_id);
@@ -14849,6 +14974,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_ITEM_SPELL_MANA_STORE, -1);
             obj_field_int32_set(obj, OBJ_F_ITEM_FLAGS, 65664);
             obj_field_int32_set(obj, OBJ_F_GENERIC_FLAGS, 16);
+            proto_adjust_worth_by_complexity(obj);
             break;
         case BP_REVOLVER_PARTS:
             tig_art_item_id_create(117, 0, 0, 0, 0, 9, 0, 0, &art_id);
@@ -14957,6 +15083,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_ITEM_SPELL_MANA_STORE, -1);
             obj_field_int32_set(obj, OBJ_F_ITEM_FLAGS, 65664);
             obj_field_int32_set(obj, OBJ_F_GENERIC_FLAGS, 16);
+            proto_adjust_worth_by_complexity(obj);
             break;
         case BP_HALLUCINATION_GRENADE:
             tig_art_item_id_create(137, 0, 0, 0, 0, 9, 0, 0, &art_id);
@@ -14974,6 +15101,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_ITEM_SPELL_MANA_STORE, -1);
             obj_field_int32_set(obj, OBJ_F_ITEM_FLAGS, 65664);
             obj_field_int32_set(obj, OBJ_F_GENERIC_FLAGS, 16);
+            proto_adjust_worth_by_complexity(obj);
             break;
         case BP_ELECTROCUTION_GRENADE:
             tig_art_item_id_create(138, 0, 0, 0, 0, 9, 0, 0, &art_id);
@@ -14991,6 +15119,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_ITEM_SPELL_MANA_STORE, -1);
             obj_field_int32_set(obj, OBJ_F_ITEM_FLAGS, 65664);
             obj_field_int32_set(obj, OBJ_F_GENERIC_FLAGS, 16);
+            proto_adjust_worth_by_complexity(obj);
             break;
         case BP_CONCUSSION_GRENADE:
             tig_art_item_id_create(140, 0, 0, 0, 0, 9, 0, 0, &art_id);
@@ -15008,6 +15137,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_ITEM_SPELL_MANA_STORE, -1);
             obj_field_int32_set(obj, OBJ_F_ITEM_FLAGS, 65664);
             obj_field_int32_set(obj, OBJ_F_GENERIC_FLAGS, 16);
+            proto_adjust_worth_by_complexity(obj);
             break;
         case BP_PARALYSIS_GRENADE:
             tig_art_item_id_create(141, 0, 0, 0, 0, 9, 0, 0, &art_id);
@@ -15025,6 +15155,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_ITEM_SPELL_MANA_STORE, -1);
             obj_field_int32_set(obj, OBJ_F_ITEM_FLAGS, 65664);
             obj_field_int32_set(obj, OBJ_F_GENERIC_FLAGS, 16);
+            proto_adjust_worth_by_complexity(obj);
             break;
         case BP_MUSTARD_GAS_GRENADE:
             tig_art_item_id_create(142, 0, 0, 0, 0, 9, 0, 0, &art_id);
@@ -15042,6 +15173,7 @@ void sub_468930(int64_t obj, int description)
             obj_field_int32_set(obj, OBJ_F_ITEM_SPELL_MANA_STORE, -1);
             obj_field_int32_set(obj, OBJ_F_ITEM_FLAGS, 65664);
             obj_field_int32_set(obj, OBJ_F_GENERIC_FLAGS, 16);
+            proto_adjust_worth_by_complexity(obj);
             break;
         case BP_BOAT_RIGGING:
             tig_art_item_id_create(147, 0, 0, 0, 0, 9, 0, 0, &art_id);
@@ -15714,7 +15846,9 @@ void sub_468930(int64_t obj, int description)
         switch (description) {
         case BP_GENERIC_PC:
             object_set_gender_and_race(obj, TIG_ART_CRITTER_BODY_TYPE_HUMAN, GENDER_MALE, RACE_HUMAN);
-            obj_field_string_set(obj, OBJ_F_PC_PLAYER_NAME, "none");
+            // FIX (porting bug #282): the default player name is "None"
+            // (0x4998c2 pushes 0x5b1150); CE lowercased it.
+            obj_field_string_set(obj, OBJ_F_PC_PLAYER_NAME, "None");
             obj_field_int32_set(obj, OBJ_F_CRITTER_PORTRAIT, 1005);
             object_hp_damage_set(obj, 0);
             break;
@@ -15881,11 +16015,11 @@ void sub_468930(int64_t obj, int description)
         break;
     case OBJ_TYPE_NPC:
         if (description >= BP_UNIQUE_NPC_BEGIN && description < BP_UNIQUE_NPC_END) {
-            sub_49B010(obj, description);
+            proto_init_unique_npc(obj, description);
         } else if (description >= BP_MONSTER_BEGIN && description < BP_MONSTER_END) {
-            sub_49B220(obj, description);
+            proto_init_monster(obj, description);
         } else {
-            sub_49AFF0(obj, description);
+            proto_init_npc(obj, description);
         }
         break;
     case OBJ_TYPE_TRAP:
@@ -15981,37 +16115,42 @@ void sub_468930(int64_t obj, int description)
 }
 
 // 0x49AFF0
-void sub_49AFF0(int64_t obj, int description)
+void proto_init_npc(int64_t obj, int description)
 {
-    sub_49B340(obj, description);
+    proto_load_critter_stats(obj, description);
 }
 
 // 0x49B010
-void sub_49B010(int64_t obj, int description)
+void proto_init_unique_npc(int64_t obj, int description)
 {
     tig_art_id_t art_id;
-    Script scr;
+    // FIX: the original never initialises this header, so the three scripted
+    // prototypes below store stack residue as their script flags and counters
+    // (the shipped `027331 - NPC.pro` carries counters 0x00468952, an address
+    // inside proto_init_properties). CE stores zeros, as proto_init_properties
+    // does for its own header.
+    Script scr = { 0 };
     int exp;
 
     obj_field_int32_set(obj, OBJ_F_CRITTER_CRIT_HIT_CHART, CRIT_BODY_TYPE_BIPED);
 
     switch (description) {
     case BP_BASIC_FEMALE_NPC:
-        sub_49AFF0(obj, 17081);
+        proto_init_npc(obj, 17081);
         obj_field_int32_set(obj, OBJ_F_CRITTER_DESCRIPTION_UNKNOWN, 27309);
         tig_art_unique_npc_id_create(11, 0, 0, 4, 0, 0, 0, &art_id);
         obj_field_int32_set(obj, OBJ_F_AID, art_id);
         obj_field_int32_set(obj, OBJ_F_CURRENT_AID, art_id);
         break;
     case BP_BASIC_MALE_NPC:
-        sub_49AFF0(obj, 17082);
+        proto_init_npc(obj, 17082);
         obj_field_int32_set(obj, OBJ_F_CRITTER_DESCRIPTION_UNKNOWN, 27310);
         tig_art_unique_npc_id_create(2, 0, 0, 4, 0, 0, 0, &art_id);
         obj_field_int32_set(obj, OBJ_F_AID, art_id);
         obj_field_int32_set(obj, OBJ_F_CURRENT_AID, art_id);
         break;
     case BP_PAPERBOY:
-        sub_49AFF0(obj, 17082);
+        proto_init_npc(obj, 17082);
         obj_field_int32_set(obj, OBJ_F_CRITTER_DESCRIPTION_UNKNOWN, 27311);
         scr.num = 1498;
         obj_arrayfield_script_set(obj, OBJ_F_SCRIPTS_IDX, SAP_DIALOG, &scr);
@@ -16019,21 +16158,21 @@ void sub_49B010(int64_t obj, int description)
         obj_arrayfield_script_set(obj, OBJ_F_SCRIPTS_IDX, SAP_FIRST_HEARTBEAT, &scr);
         break;
     case BP_SOUL_SLAVE:
-        sub_49AFF0(obj, 17082);
+        proto_init_npc(obj, 17082);
         scr.num = 30117;
         obj_arrayfield_script_set(obj, OBJ_F_SCRIPTS_IDX, SAP_HEARTBEAT, &scr);
         scr.num = 30118;
         obj_arrayfield_script_set(obj, OBJ_F_SCRIPTS_IDX, SAP_DYING, &scr);
         break;
     case BP_PALADIN_SLAVE:
-        sub_49AFF0(obj, 17082);
+        proto_init_npc(obj, 17082);
         scr.num = 30119;
         obj_arrayfield_script_set(obj, OBJ_F_SCRIPTS_IDX, SAP_HEARTBEAT, &scr);
         scr.num = 30120;
         obj_arrayfield_script_set(obj, OBJ_F_SCRIPTS_IDX, SAP_DYING, &scr);
         break;
     default:
-        sub_49B220(obj, description);
+        proto_init_monster(obj, description);
         break;
     }
 
@@ -16044,13 +16183,13 @@ void sub_49B010(int64_t obj, int description)
 }
 
 // 0x49B220
-void sub_49B220(int64_t obj, int description)
+void proto_init_monster(int64_t obj, int description)
 {
-    sub_49B340(obj, description);
+    proto_load_critter_stats(obj, description);
 }
 
 // 0x49B240
-void sub_49B240(int64_t obj, int f, int percent)
+void proto_adjust_field_percent(int64_t obj, int f, int percent)
 {
     int value;
 
@@ -16058,8 +16197,14 @@ void sub_49B240(int64_t obj, int f, int percent)
     obj_field_int32_set(obj, f, value + value * percent / 100);
 }
 
-// 0x49B290
-int sub_49B290(int64_t obj)
+/**
+ * Returns the description (`BP_*`) of the prototype `obj` was created from.
+ *
+ * Inverse of `proto_description_to_oid`.
+ *
+ * 0x49B290
+ */
+int proto_get_description(int64_t obj)
 {
     int64_t prototype_handle;
     ObjectID oid;
@@ -16071,7 +16216,7 @@ int sub_49B290(int64_t obj)
 }
 
 // 0x49B2E0
-void sub_49B2E0(int64_t obj)
+void proto_adjust_worth_by_complexity(int64_t obj)
 {
     int complexity;
     int worth;
@@ -16083,8 +16228,14 @@ void sub_49B2E0(int64_t obj)
     }
 }
 
-// 0x49B340
-void sub_49B340(int64_t obj, int description)
+/**
+ * Loads a critter prototype's stats from the rules text files - npc.txt,
+ * unique.txt or monster.txt according to `description`'s range - by scanning
+ * for the matching stat block and applying it.
+ *
+ * 0x49B340
+ */
+void proto_load_critter_stats(int64_t obj, int description)
 {
     TigFile* stream;
     int type;
@@ -16098,7 +16249,18 @@ void sub_49B340(int64_t obj, int description)
     if (description >= BP_MONSTER_BEGIN && description < BP_MONSTER_END) {
         stream = tig_file_fopen("rules\\monster.txt", "rt");
         type = 2;
-    } else if (description >= BP_UNIQUE_NPC_BEGIN && description < BP_UNIQUE_NPC_END) {
+        // UAP (0x49B381): the same bound `proto_description_end_get` widens for
+        // OBJ_TYPE_MONSTER, hardcoded a second time here. Without it the three
+        // prototypes UAP adds at 27394-27396 would pass `proto_description_valid`
+        // but never have their stats read out of `rules\unique.txt`.
+        //
+        // NOTE: the two tables label this range differently - `descriptions.h`
+        // calls 27309-27394 the UNIQUE_NPC range, `proto_description_begin`/
+        // `_end` file it under `OBJ_TYPE_MONSTER`. The binary settles which is
+        // which: 0x49B381 compares against 0x6B02 = 27394, the value held by
+        // both `BP_UNIQUE_NPC_END` and `proto_description_end[OBJ_TYPE_MONSTER]`.
+    } else if (description >= BP_UNIQUE_NPC_BEGIN
+        && description < (uap_fixes_enabled() ? 27397 : BP_UNIQUE_NPC_END)) {
         stream = tig_file_fopen("rules\\unique.txt", "rt");
         type = 1;
     } else if (description >= BP_NPC_BEGIN && description < BP_NPC_END) {
@@ -16112,15 +16274,15 @@ void sub_49B340(int64_t obj, int description)
         return;
     }
 
-    v1 = sub_49B5A0(stream, 0, type);
+    v1 = proto_parse_critter_stats(stream, 0, type);
     while (v1 != description && v1 != -1) {
-        v1 = sub_49B5A0(stream, 0, type);
+        v1 = proto_parse_critter_stats(stream, 0, type);
     }
 
     if (v1 != -1) {
         obj_field_int32_set(obj, OBJ_F_DESCRIPTION, description);
         obj_field_int32_set(obj, OBJ_F_CRITTER_DESCRIPTION_UNKNOWN, description);
-        sub_49B5A0(stream, obj, type);
+        proto_parse_critter_stats(stream, obj, type);
 
         exp = critter_xp_worth(obj);
         obj_field_int32_set(obj, OBJ_F_NPC_EXPERIENCE_WORTH, exp);
@@ -16156,7 +16318,7 @@ void sub_49B340(int64_t obj, int description)
 }
 
 // 0x49B5A0
-int sub_49B5A0(TigFile* stream, int64_t obj, int type)
+int proto_parse_critter_stats(TigFile* stream, int64_t obj, int type)
 {
     tig_art_id_t art_id;
     char str[1000];
@@ -16177,7 +16339,7 @@ int sub_49B5A0(TigFile* stream, int64_t obj, int type)
     }
 
     while (tig_file_fgets(str, sizeof(str), stream) != NULL) {
-        if (sub_49BB70(str, &fld, &v2, &v3, &v4)) {
+        if (proto_parse_field(str, &fld, &v2, &v3, &v4)) {
             if (fld == PROTO_F_DESCRIPTION) {
                 return v2;
             }
@@ -16244,7 +16406,7 @@ int sub_49B5A0(TigFile* stream, int64_t obj, int type)
                     obj_field_int32_set(obj, OBJ_F_MATERIAL, v2);
                     break;
                 case PROTO_F_HIT_POINTS:
-                    sub_49BB40(obj, v2);
+                    proto_set_max_hp(obj, v2);
                     break;
                 case PROTO_F_SCRIPT:
                     scr.num = v3;
@@ -16318,14 +16480,26 @@ int sub_49B5A0(TigFile* stream, int64_t obj, int type)
     return -1;
 }
 
-// 0x49BB40
-void sub_49BB40(int64_t obj, int a2)
+/**
+ * Sets the object's maximum hit points to `hp` by moving the adjustment
+ * field: hp_adj += hp - current max.
+ *
+ * 0x49BB40
+ */
+void proto_set_max_hp(int64_t obj, int hp)
 {
-    object_hp_adj_set(obj, object_hp_adj_get(obj) + a2 - object_hp_max(obj));
+    object_hp_adj_set(obj, object_hp_adj_get(obj) + hp - object_hp_max(obj));
 }
 
-// 0x49BB70
-bool sub_49BB70(const char* str, int* fld_ptr, int* a3, int* a4, int* a5)
+/**
+ * Parses one "Name: value..." line of a rules stat block (npc.txt /
+ * unique.txt / monster.txt) into the PROTO_F_* field it names (via
+ * `proto_field_names`) and up to three numeric or symbolic values - stats,
+ * spells, degrees and portraits are accepted by name.
+ *
+ * 0x49BB70
+ */
+bool proto_parse_field(const char* str, int* fld_ptr, int* a3, int* a4, int* a5)
 {
     int fld;
     size_t pos;
@@ -16338,8 +16512,8 @@ bool sub_49BB70(const char* str, int* fld_ptr, int* a3, int* a4, int* a5)
     int v4;
 
     for (fld = 0; fld < PROTO_F_COUNT; fld++) {
-        pos = strlen(off_5B38C8[fld]) + 1;
-        if (SDL_strncasecmp(str, off_5B38C8[fld], pos - 1) == 0) {
+        pos = strlen(proto_field_names[fld]) + 1;
+        if (tig_strncasecmp(str, proto_field_names[fld], pos - 1) == 0) {
             break;
         }
     }
@@ -16370,22 +16544,29 @@ bool sub_49BB70(const char* str, int* fld_ptr, int* a3, int* a4, int* a5)
         sscanf(str, "%d %d", a3, a4);
         return true;
     case PROTO_F_CRITTER_FLAG:
-        *a3 = sub_49BF10(str, obj_flags_ocf, OCF_COUNT);
+        *a3 = proto_parse_flag(str, obj_flags_ocf, OCF_COUNT);
         return true;
     case PROTO_F_CRITTER2_FLAG:
-        *a3 = sub_49BF10(str, obj_flags_ocf2, OCF2_COUNT);
+        *a3 = proto_parse_flag(str, obj_flags_ocf2, OCF2_COUNT);
         return true;
     case PROTO_F_NPC_FLAG:
-        *a3 = sub_49BF10(str, obj_flags_onf, ONF_COUNT);
+        *a3 = proto_parse_flag(str, obj_flags_onf, ONF_COUNT);
         return true;
     case PROTO_F_BLIT_FLAG:
-        *a3 = sub_49BF10(str, off_5B395C, sizeof(off_5B395C) / sizeof(off_5B395C[0]));
+        *a3 = proto_parse_flag(str, proto_blit_flag_names, sizeof(proto_blit_flag_names) / sizeof(proto_blit_flag_names[0]));
+        return true;
+    case PROTO_F_SPELL_FLAG:
+        // FIX (porting bug #283): spell flags are parsed by name (case 10,
+        // 0x49bb70's switch: proto_parse_flag over the OSF names, 0x20); CE
+        // read them with atoi, so `Spell Flag: OSF_BODY_OF_AIR` and the
+        // other 18 such lines in monster.txt set nothing.
+        *a3 = proto_parse_flag(str, obj_flags_ofs, OSF_COUNT);
         return true;
     case PROTO_F_BASIC_STAT:
         for (stat = STAT_STRENGTH; stat <= STAT_CHARISMA; stat++) {
             name = stat_name(stat);
             pos = strlen(name);
-            if (SDL_strncasecmp(str, name, pos) == 0) {
+            if (tig_strncasecmp(str, name, pos) == 0) {
                 *a3 = stat;
                 *a4 = atoi(str + pos);
                 return true;
@@ -16394,7 +16575,7 @@ bool sub_49BB70(const char* str, int* fld_ptr, int* a3, int* a4, int* a5)
         for (stat = STAT_MAGICK_POINTS; stat <= STAT_RACE; stat++) {
             name = stat_name(stat);
             pos = strlen(name);
-            if (SDL_strncasecmp(str, name, pos) == 0) {
+            if (tig_strncasecmp(str, name, pos) == 0) {
                 *a3 = stat;
                 *a4 = atoi(str + pos);
                 return true;
@@ -16406,7 +16587,7 @@ bool sub_49BB70(const char* str, int* fld_ptr, int* a3, int* a4, int* a5)
         for (spl = 0; spl < SPELL_COUNT; spl++) {
             name = spell_name(spl);
             pos = strlen(name);
-            if (SDL_strncasecmp(str, name, pos) == 0) {
+            if (tig_strncasecmp(str, name, pos) == 0) {
                 *a3 = spl;
                 *a4 = atoi(str + pos);
                 return true;
@@ -16416,10 +16597,14 @@ bool sub_49BB70(const char* str, int* fld_ptr, int* a3, int* a4, int* a5)
         return true;
     case PROTO_F_SCRIPT:
         sscanf(str, "%d %d %d %d %d %d", a3, a4, &v1, &v2, &v3, &v4);
-        *a5 = v1 | (v2 << 8) | (v3 << 16) | (v4 << 24);
+        // FIX (porting bug #284): each counter is one byte (the `& 0xff` on
+        // the low three in 0x49bb70's case 0x12); CE let a value over 255
+        // or below 0 spill into the next counter. Latent: every shipped
+        // Script line's counters are 0.
+        *a5 = (v1 & 0xFF) | ((v2 & 0xFF) << 8) | ((v3 & 0xFF) << 16) | (v4 << 24);
         return true;
     case PROTO_F_OBJECT_FLAG:
-        *a3 = sub_49BF10(str, obj_flags_of, OF_COUNT);
+        *a3 = proto_parse_flag(str, obj_flags_of, OF_COUNT);
         return true;
     default:
         *a3 = atoi(str);
@@ -16428,12 +16613,12 @@ bool sub_49BB70(const char* str, int* fld_ptr, int* a3, int* a4, int* a5)
 }
 
 // 0x49BF10
-int sub_49BF10(const char* str, const char** identifiers, int size)
+int proto_parse_flag(const char* str, const char** identifiers, int size)
 {
     int index;
 
     for (index = 0; index < size; index++) {
-        if (SDL_strncasecmp(str, identifiers[index], strlen(identifiers[index])) == 0) {
+        if (tig_strncasecmp(str, identifiers[index], strlen(identifiers[index])) == 0) {
             return 1 << index;
         }
     }
@@ -16442,8 +16627,14 @@ int sub_49BF10(const char* str, const char** identifiers, int size)
     return 0;
 }
 
-// 0x49C060
-void sub_49C060(int64_t obj, TigFile* stream, int type)
+/**
+ * Writes a critter's stat block in the rules text format that
+ * `proto_parse_critter_stats` reads back. Unused in CE (editor-side in the
+ * original); kept for the format documentation it embodies.
+ *
+ * 0x49C060
+ */
+void proto_write_critter_stats(int64_t obj, TigFile* stream, int type)
 {
     char description[2000];
     int value;
@@ -16459,42 +16650,42 @@ void sub_49C060(int64_t obj, TigFile* stream, int type)
 
     object_examine(obj, obj, description);
     tig_file_fprintf(stream, "%s: %d   // %s\n",
-        off_5B38C8[PROTO_F_DESCRIPTION],
+        proto_field_names[PROTO_F_DESCRIPTION],
         obj_field_int32_get(obj, OBJ_F_DESCRIPTION),
         description);
 
     value = obj_field_int32_get(obj, OBJ_F_NAME);
     if (value != 0) {
         tig_file_fprintf(stream, "%s: %d\n",
-            off_5B38C8[PROTO_F_INTERNAL_NAME],
+            proto_field_names[PROTO_F_INTERNAL_NAME],
             value);
     }
 
     tig_file_fprintf(stream, "%s: %d\n",
-        off_5B38C8[PROTO_F_LEVEL],
+        proto_field_names[PROTO_F_LEVEL],
         stat_level_get(obj, STAT_LEVEL));
 
     art_id = obj_field_int32_get(obj, OBJ_F_CURRENT_AID);
     switch (type) {
     case 1:
         tig_file_fprintf(stream, "%s: %d %d\n",
-            off_5B38C8[PROTO_F_ART_NUMBER_AND_PALETTE],
+            proto_field_names[PROTO_F_ART_NUMBER_AND_PALETTE],
             tig_art_num_get(art_id),
             tig_art_id_palette_get(art_id));
         break;
     case 2:
         tig_file_fprintf(stream, "%s: %d %d\n",
-            off_5B38C8[PROTO_F_ART_NUMBER_AND_PALETTE],
+            proto_field_names[PROTO_F_ART_NUMBER_AND_PALETTE],
             tig_art_monster_id_specie_get(art_id),
             tig_art_id_palette_get(art_id));
         break;
     default:
         tig_file_fprintf(stream, "%s: %s %d\n",
-            off_5B38C8[PROTO_F_BASIC_STAT],
+            proto_field_names[PROTO_F_BASIC_STAT],
             stat_name(STAT_GENDER),
             stat_base_get(obj, STAT_GENDER));
         tig_file_fprintf(stream, "%s: %s %d\n",
-            off_5B38C8[PROTO_F_BASIC_STAT],
+            proto_field_names[PROTO_F_BASIC_STAT],
             stat_name(STAT_RACE),
             stat_base_get(obj, STAT_RACE));
         break;
@@ -16503,51 +16694,54 @@ void sub_49C060(int64_t obj, TigFile* stream, int type)
     value = obj_field_int32_get(obj, OBJ_F_BLIT_SCALE);
     if (value != 100) {
         tig_file_fprintf(stream, "%s: %d\n",
-            off_5B38C8[PROTO_F_SCALE],
+            proto_field_names[PROTO_F_SCALE],
             value);
     }
 
     value = stat_level_get(obj, STAT_ALIGNMENT);
     if (value != 0) {
         tig_file_fprintf(stream, "%s: %d\n",
-            off_5B38C8[PROTO_F_ALIGNMENT],
+            proto_field_names[PROTO_F_ALIGNMENT],
             value);
     }
 
-    sub_49C610(stream,
-        off_5B38C8[PROTO_F_CRITTER_FLAG],
+    proto_write_flags(stream,
+        proto_field_names[PROTO_F_CRITTER_FLAG],
         obj_field_int32_get(obj, OBJ_F_CRITTER_FLAGS),
         obj_flags_ocf,
         OCF_COUNT);
 
-    sub_49C610(stream,
-        off_5B38C8[PROTO_F_CRITTER2_FLAG],
+    proto_write_flags(stream,
+        proto_field_names[PROTO_F_CRITTER2_FLAG],
         obj_field_int32_get(obj, OBJ_F_CRITTER_FLAGS2),
         obj_flags_ocf2,
         OCF2_COUNT);
 
-    sub_49C610(stream,
-        off_5B38C8[PROTO_F_NPC_FLAG],
+    proto_write_flags(stream,
+        proto_field_names[PROTO_F_NPC_FLAG],
         obj_field_int32_get(obj, OBJ_F_NPC_FLAGS),
         obj_flags_onf,
         ONF_COUNT);
 
-    sub_49C610(stream,
-        off_5B38C8[PROTO_F_BLIT_FLAG],
+    proto_write_flags(stream,
+        proto_field_names[PROTO_F_BLIT_FLAG],
         obj_field_int32_get(obj, OBJ_F_BLIT_FLAGS),
-        off_5B395C,
-        sizeof(off_5B395C) / sizeof(off_5B395C[0]));
+        proto_blit_flag_names,
+        sizeof(proto_blit_flag_names) / sizeof(proto_blit_flag_names[0]));
 
-    sub_49C610(stream,
-        off_5B38C8[PROTO_F_SPELL_FLAG],
+    // FIX (porting bug #285): all 32 spell flags are written (0x49c289 push
+    // 0x20); CE passed OFS_COUNT, the 21-entry flag-field table's size, so
+    // the top eleven were dropped. Latent: nothing calls this writer.
+    proto_write_flags(stream,
+        proto_field_names[PROTO_F_SPELL_FLAG],
         obj_field_int32_get(obj, OBJ_F_SPELL_FLAGS),
         obj_flags_ofs,
-        OFS_COUNT);
+        OSF_COUNT);
 
     value = obj_field_int32_get(obj, OBJ_F_CRITTER_CRIT_HIT_CHART);
     if (value != CRIT_BODY_TYPE_BIPED) {
         tig_file_fprintf(stream, "%s: %d\n",
-            off_5B38C8[PROTO_F_HIT_CHART],
+            proto_field_names[PROTO_F_HIT_CHART],
             value);
     }
 
@@ -16555,45 +16749,44 @@ void sub_49C060(int64_t obj, TigFile* stream, int type)
         value = stat_base_get(obj, stat);
         if (value != 8) {
             tig_file_fprintf(stream, "%s: %s %d\n",
-                off_5B38C8[PROTO_F_BASIC_STAT],
+                proto_field_names[PROTO_F_BASIC_STAT],
                 stat_name(stat),
                 value);
         }
     }
 
-    // FIXME: Does not include STAT_MAGICK_POINTS - STAT_RACE range which is
-    // parsed.
+    // NOTE: Verified against 0x49C2C6-0x49C2FC - original writes only stats 0..7; asymmetry with the parser is real.
 
     for (college = 0; college < COLLEGE_COUNT; college++) {
         num_spl = spell_college_level_get(obj, college);
         for (spl = 0; spl < num_spl; spl++) {
             tig_file_fprintf(stream, "%s: %s\n",
-                off_5B38C8[PROTO_F_SPELL],
+                proto_field_names[PROTO_F_SPELL],
                 spell_name(college * 5 + spl));
         }
     }
 
     tig_file_fprintf(stream, "%s: %d\n",
-        off_5B38C8[PROTO_F_FACTION],
+        proto_field_names[PROTO_F_FACTION],
         obj_field_int32_get(obj, OBJ_F_NPC_FACTION));
 
     tig_file_fprintf(stream, "%s: %d\n",
-        off_5B38C8[PROTO_F_AI_PACKET],
+        proto_field_names[PROTO_F_AI_PACKET],
         obj_field_int32_get(obj, OBJ_F_NPC_AI_DATA));
 
     tig_file_fprintf(stream, "%s: %d\n",
-        off_5B38C8[PROTO_F_MATERIAL],
+        proto_field_names[PROTO_F_MATERIAL],
         obj_field_int32_get(obj, OBJ_F_MATERIAL));
 
     tig_file_fprintf(stream, "%s: %d\n",
-        off_5B38C8[PROTO_F_HIT_POINTS],
+        proto_field_names[PROTO_F_HIT_POINTS],
         object_hp_max(obj));
 
     for (index = 0; index < 36; index++) {
         obj_arrayfield_script_get(obj, OBJ_F_SCRIPTS_IDX, index, &scr);
         if (scr[2] != 0) {
             tig_file_fprintf(stream, "%s: %d %d %d %d %d %d\n",
-                off_5B38C8[PROTO_F_SCRIPT],
+                proto_field_names[PROTO_F_SCRIPT],
                 index,
                 scr[2],
                 scr[1] & 0xFF,
@@ -16607,7 +16800,7 @@ void sub_49C060(int64_t obj, TigFile* stream, int type)
         value = obj_arrayfield_int32_get(obj, OBJ_F_RESISTANCE_IDX, index);
         if (value != 0) {
             tig_file_fprintf(stream, "%s: %d\n",
-                off_5B38C8[index],
+                proto_field_names[index],
                 value);
         }
     }
@@ -16617,37 +16810,37 @@ void sub_49C060(int64_t obj, TigFile* stream, int type)
         max_damage = obj_arrayfield_uint32_get(obj, OBJ_F_NPC_DAMAGE_IDX, index * 2 + 1);
         if (min_damage != 0 || max_damage != 0) {
             tig_file_fprintf(stream, "%s: %d %d\n",
-                off_5B38C8[index],
+                proto_field_names[index],
                 min_damage,
                 max_damage);
         }
     }
 
     tig_file_fprintf(stream, "%s: %d\n",
-        off_5B38C8[PROTO_F_SOUND_BANK],
+        proto_field_names[PROTO_F_SOUND_BANK],
         obj_field_int32_get(obj, OBJ_F_SOUND_EFFECT));
 
     value = obj_field_int32_get(obj, OBJ_F_CRITTER_INVENTORY_SOURCE);
     if (value != 0) {
         tig_file_fprintf(stream, "%s: %d\n",
-            off_5B38C8[PROTO_F_INVENTORY_SOURCE],
+            proto_field_names[PROTO_F_INVENTORY_SOURCE],
             value);
     }
 
     tig_file_fprintf(stream, "%s: %d\n",
-        off_5B38C8[PROTO_F_PORTRAIT],
+        proto_field_names[PROTO_F_PORTRAIT],
         obj_field_int32_get(obj, OBJ_F_CRITTER_PORTRAIT));
 
     tig_file_fprintf(stream, "%s: %d\n",
-        off_5B38C8[PROTO_F_RETAIL_PRICE_MULTIPLIER],
+        proto_field_names[PROTO_F_RETAIL_PRICE_MULTIPLIER],
         obj_field_int32_get(obj, OBJ_F_NPC_RETAIL_PRICE_MULTIPLIER));
 
     tig_file_fprintf(stream, "%s: %d\n",
-        off_5B38C8[PROTO_F_SOCIAL_CLASS],
+        proto_field_names[PROTO_F_SOCIAL_CLASS],
         critter_social_class_get(obj));
 
-    sub_49C610(stream,
-        off_5B38C8[PROTO_F_OBJECT_FLAG],
+    proto_write_flags(stream,
+        proto_field_names[PROTO_F_OBJECT_FLAG],
         obj_field_int32_get(obj, OBJ_F_FLAGS),
         obj_flags_of,
         OF_COUNT);
@@ -16655,20 +16848,25 @@ void sub_49C060(int64_t obj, TigFile* stream, int type)
     value = obj_field_int32_get(obj, OBJ_F_CRITTER_AUTO_LEVEL_SCHEME);
     if (value != 0) {
         tig_file_fprintf(stream, "%s: %d\n",
-            off_5B38C8[PROTO_F_AUTO_LEVEL_SCHEME],
+            proto_field_names[PROTO_F_AUTO_LEVEL_SCHEME],
             value);
     }
 
     value = obj_field_int32_get(obj, OBJ_F_CATEGORY);
     if (value != 0) {
         tig_file_fprintf(stream, "%s: %d\n",
-            off_5B38C8[PROTO_F_CATEGORY],
+            proto_field_names[PROTO_F_CATEGORY],
             value);
     }
+
+    // FIX (porting bug #286): each record ends with a blank line (0x49c5f6
+    // pushes "\n"); CE ran the next record on. Latent: nothing calls this
+    // writer.
+    tig_file_fprintf(stream, "\n");
 }
 
 // 0x49C610
-void sub_49C610(TigFile* stream, const char* name, int value, const char** identifiers, int size)
+void proto_write_flags(TigFile* stream, const char* name, int value, const char** identifiers, int size)
 {
     int index;
 
@@ -16712,7 +16910,7 @@ void proto_id_list_create(int** proto_ids_ptr, int* cnt_ptr)
         }
 
         if (cnt != 0) {
-            qsort(proto_ids, cnt, sizeof(*proto_ids), proto_id_list_sort);
+            tig_qsort(proto_ids, cnt, sizeof(*proto_ids), proto_id_list_sort);
         }
     } else {
         proto_ids = NULL;

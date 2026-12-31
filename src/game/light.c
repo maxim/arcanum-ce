@@ -1,6 +1,7 @@
 #include "game/light.h"
 
 #include "game/critter.h"
+#include "game/feature.h"
 #include "game/gamelib.h"
 #include "game/object.h"
 #include "game/sector.h"
@@ -45,45 +46,46 @@ typedef struct LightSerializedData {
 // Serializeable.
 static_assert(sizeof(LightSerializedData) == 0x30, "wrong size");
 
-static bool sub_4D89E0(int64_t loc, int a2, int a3, int a4, tig_color_t* color_ptr);
-static void sub_4D9310(LightCreateInfo* create_info, Light** light_ptr);
-static void sub_4D93B0(Light* light);
-static void sub_4D9510(Light* light);
-static void sub_4DD320(Light* light, int64_t loc, int offset_x, int offset_y);
-static void sub_4DD500(Light* light, int offset_x, int offset_y);
+static bool light_sample_at(int64_t loc, int a2, int a3, int ambient, tig_color_t* color_ptr);
+static void light_create_and_add(LightCreateInfo* create_info, Light** light_ptr);
+static void light_destroy(Light* light);
+static void light_sector_list_remove(Light* light);
+static void light_move(Light* light, int64_t loc, int offset_x, int offset_y);
+static void light_offset_update_ex(Light* light, int offset_x, int offset_y);
 static void light_set_aid(Light* light, tig_art_id_t art_id);
 static tig_art_id_t light_get_aid(Light* light);
 static void light_set_custom_color(Light* light, uint8_t r, uint8_t g, uint8_t b);
-static bool sub_4DDD90(Sector* sector);
+static bool light_sector_day_night_update(Sector* sector);
 static void shadows_changed(void);
 static bool light_buffers_init(void);
 static void light_buffers_exit(void);
-static bool sub_4DE0B0(tig_art_id_t art_id, TigPaletteModifyInfo* modify_info);
+static bool light_ambient_tint_get(tig_art_id_t art_id, TigPaletteModifyInfo* modify_info);
 static void light_ambient_palettes_init(void);
 static void light_ambient_palettes_exit(void);
 static void light_get_rect_internal(Light* light, TigRect* rect);
-static void sub_4DE390(Light* light);
-static void sub_4DE4D0(Light* light);
-static void sub_4DE4F0(Light* light, int offset_x, int offset_y);
+static void light_palette_update(Light* light);
+static void light_palette_destroy(Light* light);
+static void light_offset_update(Light* light, int offset_x, int offset_y);
 static bool shadow_init(void);
 static void shadow_exit(void);
 static Shadow* shadow_node_allocate(void);
 static void shadow_node_deallocate(Shadow* node);
 static void shadow_node_reserve(void);
 static void shadow_node_clear(void);
-static bool sub_4DE820(TimeEvent* timeevent);
-static void sub_4DE870(LightCreateInfo* create_info, Light** light_ptr);
+static bool light_timeevent_matches(TimeEvent* timeevent);
+static void light_create(LightCreateInfo* create_info, Light** light_ptr);
+static void light_carried_sync(int64_t obj);
 static void light_render_internal(GameDrawInfo* draw_info);
-static void sub_4DF1D0(TigRect* rect);
+static void light_rect_expand_to_tiles(TigRect* rect);
 
 // 0x5B9044
-static int dword_5B9044[] = {
+static int light_sample_offsets_x[] = {
     0,
     40,
 };
 
 // 0x5B904C
-static int dword_5B904C[] = {
+static int light_sample_offsets_y[] = {
     0,
     20,
 };
@@ -97,14 +99,30 @@ static ViewOptions light_view_options;
 // 0x602E40
 static TigPalette* light_indoor_palette;
 
+// Geometry of the off-screen light buffer, all six derived together in
+// `light_buffers_init` and only meaningful as a set:
+//
+//   light_buffer_width/height    pixels - the iso content rect plus a margin
+//                                of 320 x 160, i.e. eight tiles either way, so
+//                                lights just off screen still cast onto it
+//   light_buffer_tiles_x/y       the same in tiles, /40 and /20 (+1), which is
+//                                the isometric tile size and the reason for
+//                                the two different divisors
+//   light_buffer_origin_x/y      where the buffer's top-left sits, so
+//                                `(x - origin_x) / 40` is the tile column
+//
+// Changing one without the others silently mis-indexes the buffer: the bounds
+// checks use the tile counts while the addressing uses the origin and the
+// divisors.
+//
 // 0x602E44
-static int dword_602E44;
+static int light_buffer_width;
 
 // 0x602E48
 static TigRect light_iso_content_rect;
 
 // 0x602E58
-static TigPalette** dword_602E58;
+static TigPalette** light_shadow_palettes;
 
 // 0x602E5C
 static TigVideoBuffer* darker_vb;
@@ -131,7 +149,7 @@ static TigVideoBuffer* lighter_vb;
 static uint32_t* darker_colors;
 
 // 0x602EA4
-static int dword_602EA4;
+static int light_buffer_height;
 
 // 0x602EA8
 static tig_color_t light_outdoor_color;
@@ -140,7 +158,7 @@ static tig_color_t light_outdoor_color;
 static uint32_t* lighter_colors;
 
 // 0x602EB8
-static bool dword_602EB8;
+static bool light_module_initialized;
 
 // 0x602EBC
 static int darker_pitch;
@@ -158,19 +176,19 @@ static int lighter_pitch;
 static bool light_enabled;
 
 // 0x602ED0
-static int dword_602ED0;
+static int light_buffer_origin_x;
 
 // 0x602ED4
-static int dword_602ED4;
+static int light_buffer_origin_y;
 
 // 0x602ED8
-static TigRect stru_602ED8;
+static TigRect light_shadowmap_rect;
 
 // 0x602EE8
 static TigBmp light_shadowmap_bmp;
 
 // 0x603400
-static Light* dword_603400;
+static Light* light_timeevent_match_light;
 
 // 0x603404
 static int light_buffers_lock_cnt;
@@ -182,27 +200,27 @@ static tig_color_t light_indoor_color;
 static bool light_hardware_accelerated;
 
 // 0x603418
-static int dword_603418;
+static int light_buffer_tiles_x;
 
 // 0x60341C
-static int dword_60341C;
+static int light_buffer_tiles_y;
 
 // 0x4D7F30
 bool light_init(GameInitInfo* init_info)
 {
     TigWindowData window_data;
 
-    dword_602E58 = (TigPalette**)CALLOC(7, sizeof(*dword_602E58));
-    sub_4F8330();
+    light_shadow_palettes = (TigPalette**)CALLOC(7, sizeof(*light_shadow_palettes));
+    sector_block_list_node_pool_init();
     light_iso_window_handle = init_info->iso_window_handle;
     light_iso_window_invalidate_rect = init_info->invalidate_rect_func;
     light_editor = init_info->editor;
     light_view_options.type = VIEW_TYPE_ISOMETRIC;
     light_enabled = true;
-    dword_602EB8 = true;
+    light_module_initialized = true;
 
     if (tig_window_data(init_info->iso_window_handle, &window_data) != TIG_OK) {
-        FREE(dword_602E58);
+        FREE(light_shadow_palettes);
         return false;
     }
 
@@ -217,12 +235,12 @@ bool light_init(GameInitInfo* init_info)
     light_shadows_enabled = settings_get_value(&settings, SHADOWS_KEY);
 
     if (!light_buffers_init()) {
-        FREE(dword_602E58);
+        FREE(light_shadow_palettes);
         return false;
     }
 
     if (!shadow_init()) {
-        FREE(dword_602E58);
+        FREE(light_shadow_palettes);
         return false;
     }
 
@@ -230,8 +248,8 @@ bool light_init(GameInitInfo* init_info)
     light_indoor_color = tig_color_make(255, 255, 255);
 
     light_ambient_palettes_init();
-    sub_5022B0(sub_4DE0B0);
-    sub_5022D0();
+    tig_art_blit_palette_adjust_callback_set(light_ambient_tint_get);
+    tig_art_cache_palettes_rebuild();
 
     return true;
 }
@@ -244,8 +262,8 @@ void light_exit(void)
     light_buffers_exit();
     light_iso_window_handle = TIG_WINDOW_HANDLE_INVALID;
     light_iso_window_invalidate_rect = NULL;
-    sub_4F8340();
-    FREE(dword_602E58);
+    sector_block_list_node_pool_exit();
+    FREE(light_shadow_palettes);
 }
 
 // 0x4D8160
@@ -272,10 +290,10 @@ void light_toggle(void)
     light_enabled = !light_enabled;
 
     if (!light_hardware_accelerated) {
-        sub_5022D0();
+        tig_art_cache_palettes_rebuild();
     }
 
-    sector_enumerate(sub_4DDD90);
+    sector_enumerate(light_sector_day_night_update);
     light_invalidate_rect(NULL, false);
 }
 
@@ -314,7 +332,7 @@ void light_draw(GameDrawInfo* draw_info)
     int64_t cx;
     int64_t cy;
 
-    if (!dword_602EB8) {
+    if (!light_module_initialized) {
         return;
     }
 
@@ -327,8 +345,8 @@ void light_draw(GameDrawInfo* draw_info)
     cx += 40;
     cy += 20;
 
-    dword_602ED0 = (int)cx - dword_602E44 / 2;
-    dword_602ED4 = (int)cy - dword_602EA4 / 2;
+    light_buffer_origin_x = (int)cx - light_buffer_width / 2;
+    light_buffer_origin_y = (int)cy - light_buffer_height / 2;
     light_render_internal(draw_info);
 }
 
@@ -367,10 +385,10 @@ void light_set_colors(tig_color_t indoor_color, tig_color_t outdoor_color)
 
     if (light_enabled) {
         if (!light_hardware_accelerated) {
-            sub_5022D0();
+            tig_art_cache_palettes_rebuild();
         }
 
-        sector_enumerate(sub_4DDD90);
+        sector_enumerate(light_sector_day_night_update);
         light_invalidate_rect(NULL, false);
     }
 }
@@ -391,7 +409,7 @@ void light_start_animating(Light* light)
             timeevent.params[0].pointer_value = light;
             timeevent.params[1].integer_value = 1000 / art_anim_data.fps;
 
-            sub_45A950(&datetime, 1000 / art_anim_data.fps);
+            datetime_from_milliseconds(&datetime, 1000 / art_anim_data.fps);
             if (timeevent_add_delay(&timeevent, &datetime)) {
                 light_set_flags_internal(light, LF_ANIMATING);
             }
@@ -403,8 +421,8 @@ void light_start_animating(Light* light)
 void light_stop_animating(Light* light)
 {
     if ((light_get_flags(light) & LF_ANIMATING) != 0) {
-        dword_603400 = light;
-        timeevent_clear_all_ex(TIMEEVENT_TYPE_LIGHT, sub_4DE820);
+        light_timeevent_match_light = light;
+        timeevent_clear_all_ex(TIMEEVENT_TYPE_LIGHT, light_timeevent_matches);
         light_unset_flags_internal(light, LF_ANIMATING);
     }
 }
@@ -418,14 +436,14 @@ bool light_timeevent_process(TimeEvent* timeevent)
     light_inc_frame((Light*)timeevent->params[0].pointer_value);
 
     next_timeevent = *timeevent;
-    sub_45A950(&datetime, next_timeevent.params[1].integer_value);
+    datetime_from_milliseconds(&datetime, next_timeevent.params[1].integer_value);
     timeevent_add_delay(&next_timeevent, &datetime);
 
     return true;
 }
 
 // 0x4D89E0
-bool sub_4D89E0(int64_t loc, int offset_x, int offset_y, int a4, tig_color_t* color_ptr)
+bool light_sample_at(int64_t loc, int offset_x, int offset_y, int ambient, tig_color_t* color_ptr)
 {
     int lx;
     int ly;
@@ -472,7 +490,7 @@ bool sub_4D89E0(int64_t loc, int offset_x, int offset_y, int a4, tig_color_t* co
     indoor_color = light_get_indoor_color();
     outdoor_color = light_get_outdoor_color();
 
-    if (a4) {
+    if (ambient) {
         if (tig_art_tile_id_type_get(tile_art_id_at(loc))) {
             *color_ptr = outdoor_color;
         } else {
@@ -495,14 +513,18 @@ bool sub_4D89E0(int64_t loc, int offset_x, int offset_y, int a4, tig_color_t* co
                         && ly >= tmp_rect.y
                         && lx < tmp_rect.x + tmp_rect.width
                         && ly < tmp_rect.y + tmp_rect.height
-                        && sub_502E50(light->art_id, lx - tmp_rect.x, ly - tmp_rect.y, &color) == TIG_OK
+                        && tig_art_pixel_color_get(light->art_id, lx - tmp_rect.x, ly - tmp_rect.y, &color) == TIG_OK
                         && tig_art_anim_data(light->art_id, &art_anim_data) == TIG_OK
                         && color != art_anim_data.color_key) {
-                        if (((light->flags & LF_INDOOR) != 0
-                                && light->tint_color != indoor_color)
-                            || ((light->flags & LF_OUTDOOR) != 0
-                                && light->tint_color != outdoor_color)) {
-                            sub_4DE390(light);
+                        // FIX (porting bug #185): an indoor light is judged by the indoor
+                        // colour alone; only one that is not indoor consults the outdoor flag
+                        // (the original nests the tests). CE's `||` let a light carrying both
+                        // flags take either tint.
+                        if ((light->flags & LF_INDOOR) != 0
+                                ? light->tint_color != indoor_color
+                                : ((light->flags & LF_OUTDOOR) != 0
+                                      && light->tint_color != outdoor_color)) {
+                            light_palette_update(light);
                             light_invalidate_rect(&tmp_rect, true);
                         }
 
@@ -530,29 +552,32 @@ bool sub_4D89E0(int64_t loc, int offset_x, int offset_y, int a4, tig_color_t* co
 }
 
 // 0x4D9240
-tig_color_t sub_4D9240(int64_t loc, int offset_x, int offset_y)
+uint8_t light_level_at(int64_t loc, int offset_x, int offset_y)
 {
     tig_color_t color;
 
-    if (!sub_4D89E0(loc, offset_x, offset_y, true, &color)) {
+    if (!light_sample_at(loc, offset_x, offset_y, true, &color)) {
         color = tig_color_make(255, 255, 255);
     }
 
-    // TODO: Probably wrong, might return uint8_t, check.
-    return tig_color_rgb_to_grayscale(color);
+    // NOTE: The original computes the gray value inline from TIG's color
+    // tables and returns it as a byte in AL (0x4D9240, no call). CE is fixed
+    // to XRGB8888, where the packed grayscale's low byte is the gray value,
+    // so truncating tig_color_rgb_to_grayscale reproduces that byte exactly.
+    return (uint8_t)tig_color_rgb_to_grayscale(color);
 }
 
 // 0x4D9310
-void sub_4D9310(LightCreateInfo* create_info, Light** light_ptr)
+void light_create_and_add(LightCreateInfo* create_info, Light** light_ptr)
 {
     int64_t sector_id;
     Sector* sector;
     TigRect rect;
 
-    sub_4DE870(create_info, light_ptr);
+    light_create(create_info, light_ptr);
     if (*light_ptr != NULL) {
         sector_id = sector_id_from_loc(create_info->loc);
-        if (sub_4DD110(*light_ptr) || sector_loaded(sector_id)) {
+        if (light_is_unattached(*light_ptr) || sector_loaded(sector_id)) {
             sector_lock(sector_id, &sector);
             sector_light_list_add(&(sector->lights), *light_ptr);
             sector_unlock(sector_id);
@@ -564,7 +589,7 @@ void sub_4D9310(LightCreateInfo* create_info, Light** light_ptr)
 }
 
 // 0x4D93B0
-void sub_4D93B0(Light* light)
+void light_destroy(Light* light)
 {
     TigRect rect;
     int index;
@@ -577,22 +602,22 @@ void sub_4D93B0(Light* light)
     if (light->obj != OBJ_HANDLE_NULL) {
         if ((Light*)obj_field_ptr_get(light->obj, OBJ_F_LIGHT_HANDLE) == light) {
             obj_field_ptr_set(light->obj, OBJ_F_LIGHT_HANDLE, 0);
-            sub_4D9510(light);
-            sub_4D9570(light);
+            light_sector_list_remove(light);
+            light_deallocate(light);
         } else {
             for (index = 0; index < 4; index++) {
                 if ((Light*)obj_arrayfield_ptr_get(light->obj, OBJ_F_OVERLAY_LIGHT_HANDLES, index) == light) {
                     obj_arrayfield_ptr_set(light->obj, OBJ_F_OVERLAY_LIGHT_HANDLES, index, NULL);
-                    sub_4D9510(light);
-                    sub_4D9570(light);
+                    light_sector_list_remove(light);
+                    light_deallocate(light);
                     break;
                 }
             }
         }
     } else {
         if (light_editor) {
-            sub_4D9510(light);
-            sub_4D9570(light);
+            light_sector_list_remove(light);
+            light_deallocate(light);
         } else {
             light_set_flags_internal(light, 0x100);
         }
@@ -624,13 +649,13 @@ bool light_write_dif(TigFile* stream, Light* light)
 }
 
 // 0x4D9510
-void sub_4D9510(Light* light)
+void light_sector_list_remove(Light* light)
 {
     int64_t sector_id;
     Sector* sector;
 
     sector_id = sector_id_from_loc(light->loc);
-    if (sub_4DD110(light) || sector_loaded(sector_id)) {
+    if (light_is_unattached(light) || sector_loaded(sector_id)) {
         sector_lock(sector_id, &sector);
         sector_light_list_remove(&(sector->lights), light);
         sector_unlock(sector_id);
@@ -638,15 +663,15 @@ void sub_4D9510(Light* light)
 }
 
 // 0x4D9570
-void sub_4D9570(Light* light)
+void light_deallocate(Light* light)
 {
     light_stop_animating(light);
-    sub_4DE4D0(light);
+    light_palette_destroy(light);
     FREE(light);
 }
 
 // 0x4D9590
-void sub_4D9590(int64_t obj, bool a2)
+void light_create_for_obj(int64_t obj, bool a2)
 {
     unsigned int light_flags[4];
     unsigned int render_flags;
@@ -672,7 +697,9 @@ void sub_4D9590(int64_t obj, bool a2)
         return;
     }
 
-    create_func = a2 ? sub_4D9310 : sub_4DE870;
+    create_func = a2 ? light_create_and_add : light_create;
+
+    light_carried_sync(obj);
 
     art_id = obj_field_int32_get(obj, OBJ_F_LIGHT_AID);
     light = (Light*)obj_field_ptr_get(obj, OBJ_F_LIGHT_HANDLE);
@@ -702,7 +729,7 @@ void sub_4D9590(int64_t obj, bool a2)
         }
     } else {
         if (light != NULL) {
-            sub_4D93B0(light);
+            light_destroy(light);
         }
     }
 
@@ -735,7 +762,7 @@ void sub_4D9590(int64_t obj, bool a2)
             }
         } else {
             if (light != NULL) {
-                sub_4D93B0(light);
+                light_destroy(light);
             }
         }
     }
@@ -743,8 +770,41 @@ void sub_4D9590(int64_t obj, bool a2)
     obj_field_int32_set(obj, OBJ_F_RENDER_FLAGS, render_flags | ORF_80000000);
 }
 
+// CE (`carried lights`; zsogg, 2026-10-19): a critter's carried light - set
+// from the items it wears by `critter_light_get` - is saved with the art and
+// colour it had then (OBJ_F_LIGHT_AID, OBJ_F_LIGHT_COLOR). Before the light is
+// recreated, from a load or otherwise, bring it up to what the critter's light
+// flags make it now, so a save written with the Brighter Lanterns mod loaded
+// without it - whose art 29 is gone - shows the stock light rather than none,
+// and one written without it shows the brighter light. Measured: such a load
+// drew 85 lit pixels before this, against 2,353 for the stock lantern.
+// Off, and with a stock light saved, nothing is read beyond the flags: the
+// stock light is what `critter_light_get` makes, so there is nothing to sync.
+static void light_carried_sync(int64_t obj)
+{
+    tig_art_id_t art_id;
+    tig_color_t color;
+
+    if (!obj_type_is_critter(obj_field_int32_get(obj, OBJ_F_TYPE))
+        || (obj_field_int32_get(obj, OBJ_F_CRITTER_FLAGS) & OCF_LIGHT_ANY) == 0) {
+        return;
+    }
+
+    if (!feature_enabled(FEATURE_CARRIED_LIGHTS)
+        && tig_art_num_get(obj_field_int32_get(obj, OBJ_F_LIGHT_AID)) == 1) {
+        return;
+    }
+
+    art_id = critter_light_get(obj, &color);
+    if (art_id != (tig_art_id_t)obj_field_int32_get(obj, OBJ_F_LIGHT_AID)
+        || color != (tig_color_t)obj_field_int32_get(obj, OBJ_F_LIGHT_COLOR)) {
+        obj_field_int32_set(obj, OBJ_F_LIGHT_AID, art_id);
+        obj_field_int32_set(obj, OBJ_F_LIGHT_COLOR, color);
+    }
+}
+
 // 0x4D9990
-void sub_4D9990(int64_t obj)
+void light_obj_fields_sync(int64_t obj)
 {
     Light* light;
     unsigned int color;
@@ -774,7 +834,7 @@ void sub_4D9990(int64_t obj)
 }
 
 // 0x4D9A90
-void sub_4D9A90(int64_t obj)
+void light_destroy_for_obj(int64_t obj)
 {
     unsigned int render_flags;
     Light* light;
@@ -784,13 +844,13 @@ void sub_4D9A90(int64_t obj)
     if ((render_flags & ORF_80000000) != 0) {
         light = (Light*)obj_field_ptr_get(obj, OBJ_F_LIGHT_HANDLE);
         if (light != NULL) {
-            sub_4D93B0(light);
+            light_destroy(light);
         }
 
         for (index = 0; index < 4; index++) {
             light = (Light*)obj_arrayfield_ptr_get(obj, OBJ_F_OVERLAY_LIGHT_HANDLES, index);
             if (light != NULL) {
-                sub_4D93B0(light);
+                light_destroy(light);
             }
         }
 
@@ -845,8 +905,8 @@ bool shadow_apply(int64_t obj)
 
     if (light_shadows_enabled) {
         location_xy(loc, &loc_x, &loc_y);
-        loc_x += obj_field_int32_get(obj, OBJ_F_OFFSET_X) + 40 - stru_602ED8.width / 2;
-        loc_y += obj_field_int32_get(obj, OBJ_F_OFFSET_Y) + 20 - stru_602ED8.height / 2;
+        loc_x += obj_field_int32_get(obj, OBJ_F_OFFSET_X) + 40 - light_shadowmap_rect.width / 2;
+        loc_y += obj_field_int32_get(obj, OBJ_F_OFFSET_Y) + 20 - light_shadowmap_rect.height / 2;
 
         if (loc_x < INT_MIN
             || loc_x > INT_MAX
@@ -855,10 +915,10 @@ bool shadow_apply(int64_t obj)
             return false;
         }
 
-        stru_602ED8.x = (int)loc_x;
-        stru_602ED8.y = (int)loc_y;
+        light_shadowmap_rect.x = (int)loc_x;
+        light_shadowmap_rect.y = (int)loc_y;
 
-        if (!location_screen_rect_to_loc_rect(&stru_602ED8, &loc_rect)) {
+        if (!location_screen_rect_to_loc_rect(&light_shadowmap_rect, &loc_rect)) {
             return false;
         }
 
@@ -884,11 +944,11 @@ bool shadow_apply(int64_t obj)
                         lx = (int)loc_x + light->offset_x + 40;
                         ly = (int)loc_y + light->offset_y + 20;
 
-                        if (lx >= stru_602ED8.x
-                            && ly >= stru_602ED8.y
-                            && lx < stru_602ED8.x + stru_602ED8.width
-                            && ly < stru_602ED8.y + stru_602ED8.height) {
-                            color_index = ((uint8_t*)light_shadowmap_bmp.pixels)[light_shadowmap_bmp.pitch * (ly - stru_602ED8.y) + lx - stru_602ED8.x];
+                        if (lx >= light_shadowmap_rect.x
+                            && ly >= light_shadowmap_rect.y
+                            && lx < light_shadowmap_rect.x + light_shadowmap_rect.width
+                            && ly < light_shadowmap_rect.y + light_shadowmap_rect.height) {
+                            color_index = ((uint8_t*)light_shadowmap_bmp.pixels)[light_shadowmap_bmp.pitch * (ly - light_shadowmap_rect.y) + lx - light_shadowmap_rect.x];
                             if (color_index != 0) {
                                 uint8_t light_gray = tig_color_rgb_to_grayscale(light->tint_color);
                                 int delta = light_gray - gray;
@@ -896,12 +956,12 @@ bool shadow_apply(int64_t obj)
                                     int v1 = (int)((float)delta * 0.4f);
                                     int frame = color_index - 32;
 
-                                    shadows[cnt].art_id = sub_504730(art_id, (frame / 7 + 16) % 32);
+                                    shadows[cnt].art_id = tig_art_light_id_rotation_set(art_id, (frame / 7 + 16) % 32);
 
                                     frame %= 7;
                                     frames[cnt] = frame;
 
-                                    shadows[cnt].palette = dword_602E58[frame];
+                                    shadows[cnt].palette = light_shadow_palettes[frame];
                                     shadows[cnt].art_id = tig_art_id_frame_set(shadows[cnt].art_id, frame);
 
                                     int shadow_grey = v1 - frame * (v1 / 7);
@@ -921,16 +981,20 @@ bool shadow_apply(int64_t obj)
         sector_list_destroy(head);
 
         if (cnt != 0) {
+            // FIX (porting bug #184): the original's sort is an exchange sort -
+            // each i against every later j, swapped when frames[j] < frames[i]
+            // (0x4D9B20); CE's bubble sort orders equal frames differently, and
+            // the order is the render order written to OBJ_F_SHADOW_HANDLES.
             for (int i = 0; i < cnt - 1; i++) {
-                for (int j = 0; j < cnt - i - 1; j++) {
-                    if (frames[j] > frames[j + 1]) {
-                        int tmp_frame = frames[j];
-                        frames[j] = frames[j + 1];
-                        frames[j + 1] = tmp_frame;
+                for (int j = i + 1; j < cnt; j++) {
+                    if (frames[j] < frames[i]) {
+                        int tmp_frame = frames[i];
+                        frames[i] = frames[j];
+                        frames[j] = tmp_frame;
 
-                        Shadow tmp_shadow = shadows[j];
-                        shadows[j] = shadows[j + 1];
-                        shadows[j + 1] = tmp_shadow;
+                        Shadow tmp_shadow = shadows[i];
+                        shadows[i] = shadows[j];
+                        shadows[j] = tmp_shadow;
                     }
                 }
             }
@@ -950,8 +1014,8 @@ bool shadow_apply(int64_t obj)
             shadow = shadow_node_allocate();
         }
 
-        shadow->art_id = sub_504730(art_id, 2);
-        shadow->palette = dword_602E58[palette];
+        shadow->art_id = tig_art_light_id_rotation_set(art_id, 2);
+        shadow->palette = light_shadow_palettes[palette];
         shadow->color = tig_color_make((int)((float)gray * 0.4f), (int)((float)gray * 0.4f), (int)((float)gray * 0.4f));
         obj_arrayfield_ptr_set(obj, OBJ_F_SHADOW_HANDLES, idx, shadow);
         idx++;
@@ -1001,7 +1065,7 @@ void shadow_clear(int64_t obj)
 }
 
 // 0x4DA360
-bool sub_4DA360(int x, int y, tig_color_t color, tig_color_t* colors)
+bool light_buffer_grid_get(int x, int y, tig_color_t color, tig_color_t* colors)
 {
     int dx;
     int dy;
@@ -1009,13 +1073,13 @@ bool sub_4DA360(int x, int y, tig_color_t color, tig_color_t* colors)
 
     light_buffers_lock();
 
-    dx = (x - dword_602ED0) / 40;
-    dy = (y - dword_602ED4) / 20;
+    dx = (x - light_buffer_origin_x) / 40;
+    dy = (y - light_buffer_origin_y) / 20;
 
     if (dx < 0
-        || dx + 2 >= dword_603418
+        || dx + 2 >= light_buffer_tiles_x
         || dy < 0
-        || dy + 2 >= dword_60341C) {
+        || dy + 2 >= light_buffer_tiles_y) {
         light_buffers_unlock();
         return false;
     }
@@ -1059,7 +1123,7 @@ bool sub_4DA360(int x, int y, tig_color_t color, tig_color_t* colors)
 }
 
 // 0x4DC210
-void sub_4DC210(int64_t obj, int* colors, int* cnt_ptr)
+void light_colors_for_obj(int64_t obj, int* colors, int* cnt_ptr)
 {
     int64_t loc;
     int obj_type;
@@ -1116,7 +1180,8 @@ void sub_4DC210(int64_t obj, int* colors, int* cnt_ptr)
             assert(0);
         }
 
-        // FIXME: Useless.
+        // NOTE: Faithful to the original - 0x4DC3B4 makes the same call with
+        // its result discarded.
         tig_art_wall_id_p_piece_get(art_id);
 
         TigRect obj_rect;
@@ -1176,13 +1241,17 @@ void sub_4DC210(int64_t obj, int* colors, int* cnt_ptr)
                                             && tmp_y >= affected_rect.y
                                             && tmp_x < affected_rect.x + affected_rect.width
                                             && tmp_y < affected_rect.y + affected_rect.height
-                                            && sub_502E50(light->art_id, tmp_x - light_rect.x, tmp_y - light_rect.y, &color) == TIG_OK
+                                            && tig_art_pixel_color_get(light->art_id, tmp_x - light_rect.x, tmp_y - light_rect.y, &color) == TIG_OK
                                             && color != art_anim_data.color_key) {
-                                            if (((light->flags & LF_INDOOR) != 0
-                                                    && light->tint_color != indoor_color)
-                                                || ((light->flags & LF_OUTDOOR) != 0
-                                                    && light->tint_color != outdoor_color)) {
-                                                sub_4DE390(light);
+                                            // FIX (porting bug #185): an indoor light is judged by the indoor
+                                            // colour alone; only one that is not indoor consults the outdoor flag
+                                            // (the original nests the tests). CE's `||` let a light carrying both
+                                            // flags take either tint.
+                                            if ((light->flags & LF_INDOOR) != 0
+                                                    ? light->tint_color != indoor_color
+                                                    : ((light->flags & LF_OUTDOOR) != 0
+                                                          && light->tint_color != outdoor_color)) {
+                                                light_palette_update(light);
                                                 light_invalidate_rect(&obj_rect, 1);
                                             }
 
@@ -1272,7 +1341,7 @@ void sub_4DC210(int64_t obj, int* colors, int* cnt_ptr)
             offset_y = obj_field_int32_get(obj, OBJ_F_OFFSET_Y);
         }
 
-        if (sub_4D89E0(loc, offset_x, offset_y, true, &color)) {
+        if (light_sample_at(loc, offset_x, offset_y, true, &color)) {
             if (color != light_get_outdoor_color()) {
                 *cnt_ptr = 1;
             } else {
@@ -1286,17 +1355,20 @@ void sub_4DC210(int64_t obj, int* colors, int* cnt_ptr)
 }
 
 // 0x4DCE10
-uint8_t sub_4DCE10(int64_t obj)
+uint8_t light_obj_grayscale_get(int64_t obj)
 {
     tig_color_t color;
 
     if ((obj_field_int32_get(obj, OBJ_F_RENDER_FLAGS) & ORF_02000000) == 0) {
-        sub_442520(obj);
+        object_render_flags_update(obj);
     }
 
     color = obj_field_int32_get(obj, OBJ_F_COLOR);
 
-    // TODO: Check, probably inlining.
+    // NOTE: The original inlines the grayscale lookup-table math here and
+    // returns the byte in AL (0x4DCE10, no call). With CE fixed to XRGB8888
+    // the packed color's low byte is the gray value, so the uint8_t
+    // truncation reproduces it exactly.
     return tig_color_rgb_to_grayscale(color);
 }
 
@@ -1365,45 +1437,45 @@ void light_unset_flags(int64_t obj, unsigned int flags)
 }
 
 // 0x4DD020
-void sub_4DD020(int64_t obj, int64_t loc, int offset_x, int offset_y)
+void light_move_for_obj(int64_t obj, int64_t loc, int offset_x, int offset_y)
 {
     Light* light;
     int idx;
 
     light = (Light*)obj_field_ptr_get(obj, OBJ_F_LIGHT_HANDLE);
     if (light != NULL) {
-        sub_4DD320(light, loc, offset_x, offset_y);
+        light_move(light, loc, offset_x, offset_y);
     }
 
     for (idx = 0; idx < 4; idx++) {
         light = (Light*)obj_arrayfield_ptr_get(obj, OBJ_F_OVERLAY_LIGHT_HANDLES, idx);
         if (light != NULL) {
-            sub_4DD320(light, loc, offset_x, offset_y);
+            light_move(light, loc, offset_x, offset_y);
         }
     }
 }
 
 // 0x4DD0A0
-void sub_4DD0A0(int64_t obj, int offset_x, int offset_y)
+void light_offset_for_obj(int64_t obj, int offset_x, int offset_y)
 {
     Light* light;
     int idx;
 
     light = (Light*)obj_field_ptr_get(obj, OBJ_F_LIGHT_HANDLE);
     if (light != NULL) {
-        sub_4DD500(light, offset_x, offset_y);
+        light_offset_update_ex(light, offset_x, offset_y);
     }
 
     for (idx = 0; idx < 4; idx++) {
         light = (Light*)obj_arrayfield_ptr_get(obj, OBJ_F_OVERLAY_LIGHT_HANDLES, idx);
         if (light != NULL) {
-            sub_4DD500(light, offset_x, offset_y);
+            light_offset_update_ex(light, offset_x, offset_y);
         }
     }
 }
 
 // 0x4DD110
-bool sub_4DD110(Light* light)
+bool light_is_unattached(Light* light)
 {
     return light->obj == OBJ_HANDLE_NULL;
 }
@@ -1460,7 +1532,7 @@ void light_set_flags_internal(Light* light, unsigned int flags)
     }
 
     if (v1) {
-        sub_4DE390(light);
+        light_palette_update(light);
     }
 
     light_get_rect_internal(light, &rect);
@@ -1511,7 +1583,7 @@ void light_unset_flags_internal(Light* light, unsigned int flags)
     }
 
     if (v1) {
-        sub_4DE390(light);
+        light_palette_update(light);
     }
 
     light_get_rect_internal(light, &rect);
@@ -1525,7 +1597,7 @@ unsigned int light_get_flags(Light* light)
 }
 
 // 0x4DD320
-void sub_4DD320(Light* light, int64_t loc, int offset_x, int offset_y)
+void light_move(Light* light, int64_t loc, int offset_x, int offset_y)
 {
     TigRect dirty_rect;
     TigRect updated_rect;
@@ -1535,7 +1607,7 @@ void sub_4DD320(Light* light, int64_t loc, int offset_x, int offset_y)
     bool v1;
 
     if (light->loc == loc) {
-        sub_4DE4F0(light, offset_x, offset_y);
+        light_offset_update(light, offset_x, offset_y);
         return;
     }
 
@@ -1543,7 +1615,7 @@ void sub_4DD320(Light* light, int64_t loc, int offset_x, int offset_y)
 
     old_sector_id = sector_id_from_loc(light->loc);
     new_sector_id = sector_id_from_loc(loc);
-    v1 = sub_4DD110(light);
+    v1 = light_is_unattached(light);
 
     if (old_sector_id == new_sector_id) {
         if (v1 || sector_loaded(new_sector_id)) {
@@ -1579,9 +1651,12 @@ void sub_4DD320(Light* light, int64_t loc, int offset_x, int offset_y)
 }
 
 // 0x4DD500
-void sub_4DD500(Light* light, int offset_x, int offset_y)
+void light_offset_update_ex(Light* light, int offset_x, int offset_y)
 {
-    sub_4DE4F0(light, offset_x, offset_y);
+    // NOTE: The original exposes the offset update under two entry points;
+    // 0x4DD500 is a same-argument forwarder to 0x4DE4F0. Kept as its own
+    // function for address fidelity.
+    light_offset_update(light, offset_x, offset_y);
 }
 
 // 0x4DD720
@@ -1699,10 +1774,11 @@ void light_cycle_rotation(Light* light)
     if (light->art_id != art_id) {
         light->art_id = art_id;
         if (tig_art_frame_data(art_id, &art_frame_data) == TIG_OK) {
-            if (art_frame_data.offset_x != 0 || art_frame_data.offset_y != 0) {
-                light->offset_x += art_frame_data.offset_x;
-                light->offset_y += art_frame_data.offset_y;
-            }
+            // FIX (porting bug #183): the frame's offset REPLACES the light's
+            // (0x4DD940 stores both fields unconditionally); CE added it when
+            // non-zero, the form of light_inc_frame, so a rotating light drifted.
+            light->offset_x = art_frame_data.offset_x;
+            light->offset_y = art_frame_data.offset_y;
         }
 
         light->flags |= LF_MODIFIED;
@@ -1831,7 +1907,7 @@ void light_set_custom_color(Light* light, uint8_t r, uint8_t g, uint8_t b)
     light->r = r;
     light->g = g;
     light->b = b;
-    sub_4DE390(light);
+    light_palette_update(light);
 }
 
 // 0x4DDD20
@@ -1858,7 +1934,7 @@ bool light_read(TigFile* stream, Light** light_ptr)
     light->tint_color = serialized.tint_color;
     light->palette = NULL;
 
-    sub_4DE390(light);
+    light_palette_update(light);
 
     *light_ptr = light;
 
@@ -1886,7 +1962,7 @@ bool light_write(TigFile* stream, Light* light)
 }
 
 // 0x4DDD90
-bool sub_4DDD90(Sector* sector)
+bool light_sector_day_night_update(Sector* sector)
 {
     int hour;
     bool is_day;
@@ -1936,7 +2012,7 @@ bool sub_4DDD90(Sector* sector)
                     }
 
                     if (update) {
-                        sub_4D9590(node->obj, false);
+                        light_create_for_obj(node->obj, false);
                         light = (Light*)obj_field_ptr_get(node->obj, OBJ_F_LIGHT_HANDLE);
                         if (light != NULL) {
                             sector_light_list_add(&(sector->lights), light);
@@ -1974,16 +2050,16 @@ bool light_buffers_init(void)
 {
     light_buffers_exit();
 
-    dword_602E44 = light_iso_content_rect.width + 320;
-    dword_603418 = dword_602E44 / 40 + 1;
+    light_buffer_width = light_iso_content_rect.width + 320;
+    light_buffer_tiles_x = light_buffer_width / 40 + 1;
 
-    dword_602EA4 = light_iso_content_rect.height + 160;
-    dword_60341C = dword_602EA4 / 20 + 1;
+    light_buffer_height = light_iso_content_rect.height + 160;
+    light_buffer_tiles_y = light_buffer_height / 20 + 1;
 
     TigVideoBufferCreateInfo vb_create_info;
     vb_create_info.flags = TIG_VIDEO_BUFFER_CREATE_SYSTEM_MEMORY | TIG_VIDEO_BUFFER_CREATE_COLOR_KEY;
-    vb_create_info.width = dword_603418;
-    vb_create_info.height = dword_60341C;
+    vb_create_info.width = light_buffer_tiles_x;
+    vb_create_info.height = light_buffer_tiles_y;
     vb_create_info.color_key = tig_color_make(0, 255, 0);
     vb_create_info.background_color = vb_create_info.color_key;
 
@@ -2003,21 +2079,21 @@ void light_buffers_exit(void)
 {
     if (lighter_vb != NULL) {
         tig_video_buffer_destroy(lighter_vb);
-        dword_60341C = 0;
-        dword_603418 = 0;
+        light_buffer_tiles_y = 0;
+        light_buffer_tiles_x = 0;
         lighter_vb = NULL;
     }
 
     if (darker_vb != NULL) {
         tig_video_buffer_destroy(darker_vb);
-        dword_60341C = 0;
-        dword_603418 = 0;
+        light_buffer_tiles_y = 0;
+        light_buffer_tiles_x = 0;
         darker_vb = NULL;
     }
 }
 
 // 0x4DE0B0
-bool sub_4DE0B0(tig_art_id_t art_id, TigPaletteModifyInfo* modify_info)
+bool light_ambient_tint_get(tig_art_id_t art_id, TigPaletteModifyInfo* modify_info)
 {
     if (!light_enabled) {
         return false;
@@ -2135,7 +2211,7 @@ void light_get_rect_internal(Light* light, TigRect* rect)
 }
 
 // 0x4DE390
-void sub_4DE390(Light* light)
+void light_palette_update(Light* light)
 {
     tig_color_t color;
     bool have_color;
@@ -2160,7 +2236,7 @@ void sub_4DE390(Light* light)
 
     light->tint_color = tig_color_make(light->r, light->g, light->b);
     if (light->tint_color == tig_color_make(255, 255, 255)) {
-        sub_4DE4D0(light);
+        light_palette_destroy(light);
     } else {
         if (light->palette == NULL) {
             light->palette = tig_palette_create();
@@ -2176,7 +2252,7 @@ void sub_4DE390(Light* light)
 }
 
 // 0x4DE4D0
-void sub_4DE4D0(Light* light)
+void light_palette_destroy(Light* light)
 {
     if (light->palette != NULL) {
         tig_palette_destroy(light->palette);
@@ -2185,7 +2261,7 @@ void sub_4DE4D0(Light* light)
 }
 
 // 0x4DE4F0
-void sub_4DE4F0(Light* light, int offset_x, int offset_y)
+void light_offset_update(Light* light, int offset_x, int offset_y)
 {
     TigRect dirty_rect;
     TigRect updated_rect;
@@ -2195,7 +2271,7 @@ void sub_4DE4F0(Light* light, int offset_x, int offset_y)
     if (light->offset_x != offset_x || light->offset_y != offset_y) {
         light_get_rect_internal(light, &dirty_rect);
         sector_id = sector_id_from_loc(light->loc);
-        if (sub_4DD110(light) || sector_loaded(sector_id)) {
+        if (light_is_unattached(light) || sector_loaded(sector_id)) {
             sector_lock(sector_id, &sector);
             sector_light_list_update(&(sector->lights), light, light->loc, offset_x, offset_y);
             sector_unlock(sector_id);
@@ -2243,15 +2319,15 @@ bool shadow_init(void)
         return false;
     }
 
-    stru_602ED8.width = light_shadowmap_bmp.width;
-    stru_602ED8.height = light_shadowmap_bmp.height;
+    light_shadowmap_rect.width = light_shadowmap_bmp.width;
+    light_shadowmap_rect.height = light_shadowmap_bmp.height;
 
     palette_modify_info.flags = TIG_PALETTE_MODIFY_TINT;
     palette_modify_info.src_palette = art_anim_data.palette2;
 
     for (index = 0; index < 7; index++) {
-        dword_602E58[index] = tig_palette_create();
-        palette_modify_info.dst_palette = dword_602E58[index];
+        light_shadow_palettes[index] = tig_palette_create();
+        palette_modify_info.dst_palette = light_shadow_palettes[index];
         palette_modify_info.tint_color = tig_color_make(225 - 13 * index, 225 - 13 * index, 225 - 13 * index);
         tig_palette_modify(&palette_modify_info);
     }
@@ -2267,7 +2343,7 @@ void shadow_exit(void)
     shadow_node_clear();
 
     for (index = 0; index < 7; index++) {
-        tig_palette_destroy(dword_602E58[index]);
+        tig_palette_destroy(light_shadow_palettes[index]);
     }
 
     tig_bmp_destroy(&light_shadowmap_bmp);
@@ -2326,13 +2402,13 @@ void shadow_node_clear(void)
 }
 
 // 0x4DE820
-bool sub_4DE820(TimeEvent* timeevent)
+bool light_timeevent_matches(TimeEvent* timeevent)
 {
-    return (Light*)timeevent->params[0].pointer_value == dword_603400;
+    return (Light*)timeevent->params[0].pointer_value == light_timeevent_match_light;
 }
 
 // 0x4DE870
-void sub_4DE870(LightCreateInfo* create_info, Light** light_ptr)
+void light_create(LightCreateInfo* create_info, Light** light_ptr)
 {
     Light* light;
 
@@ -2348,7 +2424,7 @@ void sub_4DE870(LightCreateInfo* create_info, Light** light_ptr)
         light->g = create_info->g;
         light->b = create_info->b;
         light->palette = NULL;
-        sub_4DE390(light);
+        light_palette_update(light);
         *light_ptr = light;
     } else {
         *light_ptr = NULL;
@@ -2384,9 +2460,9 @@ void light_render_internal(GameDrawInfo* draw_info)
     rect_node = *draw_info->rects;
     while (rect_node != NULL) {
         tmp_rect = rect_node->rect;
-        sub_4DF1D0(&tmp_rect);
+        light_rect_expand_to_tiles(&tmp_rect);
         if (head != NULL) {
-            sub_52D480(&head, &tmp_rect);
+            tig_rect_list_add_disjoint(&head, &tmp_rect);
         } else {
             head = tig_rect_node_create();
             head->rect = tmp_rect;
@@ -2426,8 +2502,8 @@ void light_render_internal(GameDrawInfo* draw_info)
                                 for (int x = (int)loc_x; x <= max_x; x += 80) {
                                     for (int i = 0; i < 2; i++) {
                                         for (int j = 0; j < 2; j++) {
-                                            int lx = x + dword_5B9044[j];
-                                            int ly = y + dword_5B904C[i];
+                                            int lx = x + light_sample_offsets_x[j];
+                                            int ly = y + light_sample_offsets_y[i];
                                             unsigned int color;
 
                                             if (lx >= rect_node->rect.x
@@ -2438,19 +2514,23 @@ void light_render_internal(GameDrawInfo* draw_info)
                                                 && ly >= tmp_rect.y
                                                 && lx < tmp_rect.x + tmp_rect.width
                                                 && ly < tmp_rect.y + tmp_rect.height
-                                                && sub_502E50(light->art_id, lx - tmp_rect.x, ly - tmp_rect.y, &color) == TIG_OK
+                                                && tig_art_pixel_color_get(light->art_id, lx - tmp_rect.x, ly - tmp_rect.y, &color) == TIG_OK
                                                 && color != art_anim_data.color_key) {
-                                                int cx = (lx - dword_602ED0) / 40;
-                                                int cy = (ly - dword_602ED4) / 20;
+                                                int cx = (lx - light_buffer_origin_x) / 40;
+                                                int cy = (ly - light_buffer_origin_y) / 20;
                                                 if (cx >= 0
-                                                    && cx < dword_603418
+                                                    && cx < light_buffer_tiles_x
                                                     && cy >= 0
-                                                    && cy < dword_60341C) {
-                                                    if (((light->flags & LF_INDOOR) != 0
-                                                            && light->tint_color != indoor_color)
-                                                        || ((light->flags & LF_OUTDOOR) != 0
-                                                            && light->tint_color != outdoor_color)) {
-                                                        sub_4DE390(light);
+                                                    && cy < light_buffer_tiles_y) {
+                                                    // FIX (porting bug #185): an indoor light is judged by the indoor
+                                                    // colour alone; only one that is not indoor consults the outdoor flag
+                                                    // (the original nests the tests). CE's `||` let a light carrying both
+                                                    // flags take either tint.
+                                                    if ((light->flags & LF_INDOOR) != 0
+                                                            ? light->tint_color != indoor_color
+                                                            : ((light->flags & LF_OUTDOOR) != 0
+                                                                  && light->tint_color != outdoor_color)) {
+                                                        light_palette_update(light);
                                                         light_invalidate_rect(&tmp_rect, true);
                                                     }
 
@@ -2497,7 +2577,7 @@ void light_render_internal(GameDrawInfo* draw_info)
 }
 
 // 0x4DF1D0
-void sub_4DF1D0(TigRect* rect)
+void light_rect_expand_to_tiles(TigRect* rect)
 {
     int64_t x1;
     int64_t y1;

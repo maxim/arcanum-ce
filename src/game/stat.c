@@ -6,6 +6,7 @@
 #include "game/combat.h"
 #include "game/critter.h"
 #include "game/effect.h"
+#include "game/feature.h"
 #include "game/item.h"
 #include "game/level.h"
 #include "game/light.h"
@@ -13,14 +14,17 @@
 #include "game/magictech.h"
 #include "game/mes.h"
 #include "game/obj.h"
+#include "game/obj_pool.h"
 #include "game/object.h"
 #include "game/player.h"
+#include "game/rt_budget.h"
 #include "game/sector.h"
 #include "game/skill.h"
 #include "game/spell.h"
 #include "game/tech.h"
 #include "game/tile.h"
 #include "game/timeevent.h"
+#include "game/uap.h"
 #include "game/ui.h"
 
 #define STAT_IS_VALID(stat) ((stat) >= 0 && (stat) < STAT_COUNT)
@@ -226,8 +230,8 @@ const char* stat_lookup_keys_tbl[STAT_COUNT] = {
     /*    STAT_EXPERIENCE_POINTS */ "stat_experience_points",
     /*            STAT_ALIGNMENT */ "stat_alignment",
     /*          STAT_FATE_POINTS */ "stat_fate_points",
-    /*       STAT_UNSPENT_POINTS */ "stat_poison_level", // FIXME: Does not match stat.
-    /*        STAT_MAGICK_POINTS */ "stat_age", // FIXME: Does not match stat.
+    /*       STAT_UNSPENT_POINTS */ "stat_poison_level", // NOTE: Verified - slot 21 (0x5B53D8) -> 0x5B5404 = "stat_poison_level" in the original; CE matches.
+    /*        STAT_MAGICK_POINTS */ "stat_age", // NOTE: Verified - slot 22 (0x5B53DC) -> 0x5B53F8 = "stat_age" in the original; CE matches.
     /*          STAT_TECH_POINTS */ NULL,
     /*         STAT_POISON_LEVEL */ NULL,
     /*                  STAT_AGE */ NULL,
@@ -439,7 +443,7 @@ int stat_level_get(int64_t obj, int stat)
             // - Strength +2
             //
             // NOTE: Perception bonus is applied via effects.
-            if (sub_4DCE10(obj) < 128) {
+            if (light_obj_grayscale_get(obj) < 128) {
                 if (stat == STAT_STRENGTH) {
                     value += 2;
                 } else {
@@ -765,7 +769,14 @@ int stat_base_set(int64_t obj, int stat, int value)
         }
 
         // Update UI.
-        sub_4601C0();
+        ui_refresh_interface();
+        break;
+    case STAT_FATE_POINTS:
+        // FIX (porting bug #88): fate points refresh the interface too. The
+        // original's second switch sends stat 20 to the alignment case's
+        // `ui_refresh_interface` call (byte table 0x4B0EBC[20] = 5, jump
+        // table 0x4B0E90[5] = 0x4B0E3B); CE had no case for it.
+        ui_refresh_interface();
         break;
     case STAT_MAGICK_POINTS:
     case STAT_TECH_POINTS:
@@ -892,6 +903,22 @@ int stat_level_min(int64_t obj, int stat)
 {
     (void)obj;
 
+    if (uap_fixes_enabled()) {
+        switch (stat) {
+        case STAT_HEAL_RATE:
+            // UAP (0x5B51C4): "CN1 doesn't result in heal rate of 0 anymore."
+            return 1;
+        case STAT_AGE:
+            // UAP (0x5B51F8): the floor of 20 goes away. This is the companion
+            // to the aging change in `obj_arrayfield_int32_get` - with elapsed
+            // years added on every read, a base age is no longer the character's
+            // apparent age and has no reason to be held at adulthood.
+            return 0;
+        default:
+            break;
+        }
+    }
+
     return stat_min_values[stat];
 }
 
@@ -926,7 +953,11 @@ int stat_level_max(int64_t obj, int stat)
         }
         break;
     case RACE_HALF_ELF:
-        if (stat == STAT_DEXTERITY) {
+        // UAP (0x4B107C): half-elves inherit the elven beauty cap as well as
+        // the dexterity one. The patch retargets this arm's jump-table entry
+        // at the elven arm's second test rather than adding code.
+        if (stat == STAT_DEXTERITY
+            || (uap_fixes_enabled() && stat == STAT_BEAUTY)) {
             return 21;
         }
         break;
@@ -955,6 +986,18 @@ int stat_level_max(int64_t obj, int stat)
             return 22;
         }
         break;
+    }
+
+    // CE (`uap level cap 100`, R1): UAP's LevelCap100 add-on raises the level
+    // row of the table (0x5B5248) from 51 to 101 (`level.c`).
+    if (stat == STAT_LEVEL && feature_enabled(FEATURE_UAP_LEVEL_CAP_100)) {
+        return 101;
+    }
+
+    // UAP (0x5B5258): "Unspent character points no longer cap at 56, you can
+    // now store as many as you want." 10000 in place of 56.
+    if (uap_fixes_enabled() && stat == STAT_UNSPENT_POINTS) {
+        return 10000;
     }
 
     return stat_max_values[stat];
@@ -999,6 +1042,246 @@ bool stat_level_set(int64_t obj, int stat, int value)
     return value <= stat_level_get(obj, stat);
 }
 
+// ---------------------------------------------------------------------------
+// CE (poison per turn; zsogg, 2026-09-24)
+// ---------------------------------------------------------------------------
+
+#define STAT_POISON_PACE_MAX 64
+
+static struct {
+    int64_t obj;
+    int turns;
+    unsigned int ms;
+} stat_poison_pace[STAT_POISON_PACE_MAX];
+
+bool stat_poison_turn_counts(int* turns, int per_tick)
+{
+    (*turns)++;
+    if (*turns < per_tick) {
+        return false;
+    }
+
+    *turns = 0;
+    return true;
+}
+
+int stat_poison_tick_damage(int level, bool scaled)
+{
+    if (level <= 0) {
+        return 0;
+    }
+    if (scaled) {
+        return 1 + level / 100;
+    }
+    return level >= 550 ? 3 : (level >= 200 ? 2 : 1);
+}
+
+int stat_poison_dose_capped(int level, int dose, int multiple)
+{
+    int capped = level + dose;
+
+    if (dose <= 0) {
+        return level;
+    }
+    if (capped > multiple * dose) {
+        capped = multiple * dose;
+    }
+    return capped > level ? capped : level;
+}
+
+// Whether poison is paced by combat turns at all: `poison every turn` paces
+// it too, so it is never a switch that does nothing alone.
+static bool stat_poison_per_turn(void)
+{
+    return feature_enabled(FEATURE_POISON_PER_TURN) || feature_enabled(FEATURE_POISON_EVERY_TURN);
+}
+
+int stat_poison_time_counts(unsigned int* ms, int delta_ms, int period_ms)
+{
+    int ticks = 0;
+
+    if (delta_ms <= 0 || period_ms <= 0) {
+        return 0;
+    }
+
+    *ms += (unsigned int)delta_ms;
+    while (*ms >= (unsigned int)period_ms) {
+        *ms -= (unsigned int)period_ms;
+        ticks++;
+    }
+
+    return ticks;
+}
+
+// In a real-time fight: the player in combat mode, an NPC in combat mode or
+// with its AI fighting.
+static bool stat_poison_in_real_time_combat(int64_t obj)
+{
+    if (combat_critter_is_combat_mode_active(obj)) {
+        return true;
+    }
+
+    return obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_NPC
+        && (obj_field_int32_get(obj, OBJ_F_NPC_FLAGS) & ONF_FIGHTING) != 0;
+}
+
+// Whether `obj` is in a fight: held by the turn-based encounter, or in a
+// real-time one.
+static bool stat_poison_in_combat(int64_t obj)
+{
+    if (!obj_type_is_critter(obj_field_int32_get(obj, OBJ_F_TYPE))) {
+        return false;
+    }
+
+    if (combat_turn_based_is_active()) {
+        return combat_turn_based_holds(obj);
+    }
+
+    return stat_poison_in_real_time_combat(obj);
+}
+
+// Whether `obj`'s poison is paced by combat now rather than by game time.
+static bool stat_poison_paced(int64_t obj)
+{
+    return stat_poison_per_turn() && stat_poison_in_combat(obj);
+}
+
+static bool stat_poison_pace_live(int64_t obj);
+
+static int stat_poison_pace_find(int64_t obj, bool add)
+{
+    int slot;
+    int free_slot = -1;
+
+    for (slot = 0; slot < STAT_POISON_PACE_MAX; slot++) {
+        if (stat_poison_pace[slot].obj == obj) {
+            return slot;
+        }
+        // FIX: an entry whose critter is dead, gone or cured is free; only
+        // the real-time tick released entries, so a long turn-based fight
+        // could fill the table for good (review 2026-10-22, finding 6).
+        if (free_slot == -1 && !stat_poison_pace_live(stat_poison_pace[slot].obj)) {
+            free_slot = slot;
+        }
+    }
+
+    if (!add || free_slot == -1) {
+        return -1;
+    }
+
+    stat_poison_pace[free_slot].obj = obj;
+    stat_poison_pace[free_slot].turns = 0;
+    stat_poison_pace[free_slot].ms = 0;
+    return free_slot;
+}
+
+// The stock poison event's period in real milliseconds: 15 game seconds, at
+// the 8 game milliseconds a real one advances outside turn-based.
+#define STAT_POISON_STOCK_PERIOD_REAL_MS (15000 / 8)
+
+// Whether `obj` is paced, taking a slot if it has none. False when the table
+// is full: the caller then lets the stock event deal the damage instead of
+// pacing nothing (finding 6: a full table silently stopped the poison).
+static bool stat_poison_pace_track(int64_t obj)
+{
+    int slot;
+
+    if (stat_poison_pace_find(obj, false) != -1) {
+        return true;
+    }
+
+    // Found by the stock event, which has just come due: credit the period
+    // since the one before, so ticks stay two turn lengths apart from the
+    // fight's start rather than from the event that noticed it.
+    slot = stat_poison_pace_find(obj, true);
+    if (slot == -1) {
+        return false;
+    }
+    stat_poison_pace[slot].ms = STAT_POISON_STOCK_PERIOD_REAL_MS;
+    return true;
+}
+
+// One tick of poison damage, as the stock event deals it.
+static void stat_poison_pace_damage(int64_t obj)
+{
+    int poison = stat_base_get(obj, STAT_POISON_LEVEL);
+    CombatContext combat;
+
+    if (poison <= 0 || (obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_OFF) != 0) {
+        return;
+    }
+
+    combat_context_init(OBJ_HANDLE_NULL, obj, &combat);
+    combat.dam[DAMAGE_TYPE_NORMAL] = stat_poison_tick_damage(poison, feature_enabled(FEATURE_POISON_EVERY_TURN));
+    combat.flags |= 0x80;
+    combat_dmg(&combat);
+
+    if ((combat.dam_flags & CDF_HAVE_DAMAGE) != 0) {
+        anim_play_blood_splotch_fx(combat.target_obj, BLOOD_SPLOTCH_TYPE_POISON, DAMAGE_TYPE_POISON, &combat);
+    }
+
+    if ((obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_OFF) == 0) {
+        ui_refresh_health_bar(obj);
+    }
+}
+
+static bool stat_poison_pace_live(int64_t obj)
+{
+    return obj != OBJ_HANDLE_NULL
+        && obj_handle_is_valid(obj)
+        && (obj_field_int32_get(obj, OBJ_F_FLAGS) & (OF_OFF | OF_DESTROYED)) == 0
+        && !critter_is_dead(obj)
+        && stat_base_get(obj, STAT_POISON_LEVEL) > 0;
+}
+
+void stat_poison_turn_reached(int64_t obj)
+{
+    int slot;
+
+    if (!stat_poison_per_turn()
+        || obj == OBJ_HANDLE_NULL
+        || !stat_poison_pace_live(obj)) {
+        return;
+    }
+
+    slot = stat_poison_pace_find(obj, true);
+    if (slot != -1
+        && stat_poison_turn_counts(&(stat_poison_pace[slot].turns),
+            feature_enabled(FEATURE_POISON_EVERY_TURN) ? 1 : STAT_POISON_TURNS_PER_TICK)) {
+        stat_poison_pace_damage(obj);
+    }
+}
+
+void stat_poison_tick(int delta_ms)
+{
+    int slot;
+    int ticks;
+    int64_t obj;
+
+    if (!stat_poison_per_turn() || combat_turn_based_is_active()) {
+        return;
+    }
+
+    for (slot = 0; slot < STAT_POISON_PACE_MAX; slot++) {
+        obj = stat_poison_pace[slot].obj;
+        if (obj == OBJ_HANDLE_NULL) {
+            continue;
+        }
+
+        // Out of the fight, or cured: the stock clock has it again.
+        if (!stat_poison_pace_live(obj) || !stat_poison_in_real_time_combat(obj)) {
+            stat_poison_pace[slot].obj = OBJ_HANDLE_NULL;
+            continue;
+        }
+
+        ticks = stat_poison_time_counts(&(stat_poison_pace[slot].ms), delta_ms,
+            (feature_enabled(FEATURE_POISON_EVERY_TURN) ? 1 : STAT_POISON_TURN_LENGTHS_PER_TICK) * rt_budget_pace_ms_now());
+        while (ticks-- > 0) {
+            stat_poison_pace_damage(obj);
+        }
+    }
+}
+
 /**
  * Called when a poison timeevent occurs.
  *
@@ -1020,9 +1303,17 @@ bool stat_poison_timeevent_process(TimeEvent* timeevent)
     poison = stat_base_get(obj, STAT_POISON_LEVEL);
     switch (type) {
     case POISON_EVENT_DAMAGE:
+        // CE (poison per turn): in combat the poisoned critter's turns pace
+        // the damage (`stat_poison_turn_reached`, `stat_poison_tick`); the
+        // game-time event keeps running, so the stock clock resumes the
+        // moment the fight is over.
+        if (poison > 0 && stat_poison_paced(obj) && stat_poison_pace_track(obj)) {
+            poison_timeevent_schedule(obj, poison, false);
+            break;
+        }
         if (poison > 0) {
             if ((obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_OFF) == 0) {
-                sub_4B2210(OBJ_HANDLE_NULL, obj, &combat);
+                combat_context_init(OBJ_HANDLE_NULL, obj, &combat);
 
                 // Determine damage based on poison severity.
                 if (poison >= 550) {
@@ -1036,6 +1327,17 @@ bool stat_poison_timeevent_process(TimeEvent* timeevent)
                 combat.dam[DAMAGE_TYPE_NORMAL] = damage;
                 combat.flags |= 0x80;
                 combat_dmg(&combat);
+
+                // CE (`poison short tail`; zsogg, 2026-10-28): out of combat
+                // each tick also wears the poison down by the recovery rate,
+                // in place of the 120-second step below.
+                if (feature_enabled(FEATURE_POISON_SHORT_TAIL) && !stat_poison_in_combat(obj)) {
+                    poison -= stat_level_get(obj, STAT_POISON_RECOVERY);
+                    if (poison < 0) {
+                        poison = 0;
+                    }
+                    stat_base_set(obj, STAT_POISON_LEVEL, poison);
+                }
             }
 
             // Add blood splotch effect if applicable.
@@ -1054,7 +1356,10 @@ bool stat_poison_timeevent_process(TimeEvent* timeevent)
         break;
     case POISON_EVENT_RECOVERY:
         if (poison > 0) {
-            if ((obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_OFF) == 0) {
+            // CE (`poison short tail`): out of combat the ticks wear it down
+            // instead; the step still reschedules, for a fight later.
+            if ((obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_OFF) == 0
+                && !(feature_enabled(FEATURE_POISON_SHORT_TAIL) && !stat_poison_in_combat(obj))) {
                 // Reduce poison level based on recovery stat.
                 poison -= stat_level_get(obj, STAT_POISON_RECOVERY);
                 if (poison < 0) {
@@ -1068,8 +1373,8 @@ bool stat_poison_timeevent_process(TimeEvent* timeevent)
                 next_timeevent.type = TIMEEVENT_TYPE_POISON;
                 next_timeevent.params[0].integer_value = POISON_EVENT_RECOVERY;
                 next_timeevent.params[1].object_value = obj;
-                next_timeevent.params[2].integer_value = sub_45A7F0();
-                sub_45A950(&datetime, 120000);
+                next_timeevent.params[2].integer_value = timeevent_game_seconds_get();
+                datetime_from_milliseconds(&datetime, 120000);
                 if (!timeevent_add_delay(&next_timeevent, &datetime)) {
                     return false;
                 }
@@ -1100,14 +1405,14 @@ bool poison_timeevent_schedule(int64_t obj, int poison, bool recovery)
     timeevent.type = TIMEEVENT_TYPE_POISON;
     timeevent.params[0].integer_value = POISON_EVENT_DAMAGE;
     timeevent.params[1].object_value = obj;
-    timeevent.params[2].integer_value = sub_45A7F0();
+    timeevent.params[2].integer_value = timeevent_game_seconds_get();
 
     // Check if poison damage event is not already scheduled.
     poison_test_obj = obj;
     poison_test_event = POISON_EVENT_DAMAGE;
     if (!timeevent_any(TIMEEVENT_TYPE_POISON, poison_timeevent_check)) {
         // Schedule damage event in 15 seconds.
-        sub_45A950(&datetime, 15000);
+        datetime_from_milliseconds(&datetime, 15000);
         if (!timeevent_add_delay(&timeevent, &datetime)) {
             return false;
         }
@@ -1122,7 +1427,7 @@ bool poison_timeevent_schedule(int64_t obj, int poison, bool recovery)
             timeevent.params[0].integer_value = POISON_EVENT_RECOVERY;
 
             // Schedule recovery event in 120 seconds.
-            sub_45A950(&datetime, 120000);
+            datetime_from_milliseconds(&datetime, 120000);
             if (!timeevent_add_delay(&timeevent, &datetime)) {
                 return false;
             }

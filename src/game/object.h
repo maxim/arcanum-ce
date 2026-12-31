@@ -58,24 +58,35 @@
 #define OBJ_TRAVERSAL_SOUND 0x20u
 
 // TODO: Better name.
-typedef struct Ryan {
+// Durable identity of an object, good across handle invalidation, sector
+// unloads and save/load - unlike a bare object handle, which is only valid
+// while the object stays in memory.
+//
+// `location` and `map` are only set for static objects; they let
+// `object_locator_resolve` bring the containing sector back in before looking
+// the object up. Destroyed objects are recorded as a null id.
+typedef struct ObjectLocator {
     /* 0000 */ ObjectID objid;
     /* 0018 */ int64_t location;
     /* 0020 */ int map;
     /* 0024 */ int padding_24;
-} Ryan;
+} ObjectLocator;
 
 // Serializeable.
-static_assert(sizeof(Ryan) == 0x28, "wrong size");
+static_assert(sizeof(ObjectLocator) == 0x28, "wrong size");
 
-// TODO: Better name.
-typedef struct FollowerInfo {
+// An object handle paired with the locator needed to recover it.
+//
+// Used wherever a reference has to outlive the handle: spell source/parent/
+// target, skill invocations, hotkeys, the follower list. Call
+// `object_ref_validate` before trusting `obj`.
+typedef struct ObjectRef {
     /* 0000 */ int64_t obj;
-    /* 0008 */ Ryan field_8;
-} FollowerInfo;
+    /* 0008 */ ObjectLocator locator;
+} ObjectRef;
 
 // Serializeable.
-static_assert(sizeof(FollowerInfo) == 0x30, "wrong size");
+static_assert(sizeof(ObjectRef) == 0x30, "wrong size");
 
 typedef struct ObjectList {
     /* 0000 */ int num_sectors;
@@ -83,13 +94,13 @@ typedef struct ObjectList {
     /* 0050 */ ObjectNode* head;
 } ObjectList;
 
-extern int dword_5E2E68;
-extern int dword_5E2E6C;
-extern bool dword_5E2E94;
+extern int object_hover_overlay_frame;
+extern int object_hover_underlay_frame;
+extern bool object_hover_animating;
 extern tig_art_id_t object_hover_underlay_art_id;
 extern tig_color_t object_hover_color;
 extern tig_art_id_t object_hover_overlay_art_id;
-extern Ryan stru_5E2F60;
+extern ObjectLocator object_hover_locator;
 extern int64_t object_hover_obj;
 
 bool object_init(GameInitInfo* init_info);
@@ -104,7 +115,7 @@ void object_type_toggle(int obj_type);
 void object_draw(GameDrawInfo* draw_info);
 void object_hover_obj_set(int64_t obj);
 int64_t object_hover_obj_get(void);
-void sub_43C690(GameDrawInfo* draw_info);
+void object_hover_overlay_draw(GameDrawInfo* draw_info);
 void object_invalidate_rect(TigRect* rect);
 void object_flush(void);
 bool object_create(int64_t proto_obj, int64_t loc, int64_t* obj_ptr);
@@ -112,7 +123,7 @@ bool object_create_ex(int64_t proto_obj, int64_t loc, ObjectID oid, int64_t* obj
 bool object_duplicate(int64_t proto_obj, int64_t loc, int64_t* obj_ptr);
 bool object_duplicate_ex(int64_t proto_obj, int64_t loc, ObjectID* oids, int64_t* obj_ptr);
 void object_destroy(int64_t obj);
-void sub_43CF70(int64_t obj);
+void object_remove_from_sector(int64_t obj);
 void object_delete(int64_t obj);
 void object_flags_set(int64_t obj, unsigned int flags);
 void object_flags_unset(int64_t obj, unsigned int flags);
@@ -126,11 +137,11 @@ int object_hp_max(int64_t obj);
 int object_hp_current(int64_t obj);
 int object_get_resistance(int64_t obj, int resistance_type, bool a2);
 int object_get_ac(int64_t obj, bool a2);
-bool sub_43D940(int64_t obj);
+bool object_is_static_type(int64_t obj);
 bool object_is_static(int64_t obj);
-bool sub_43D9F0(int x, int y, int64_t* obj_ptr, unsigned int flags);
+bool object_at_screen_pos(int x, int y, int64_t* obj_ptr, unsigned int flags);
 void object_get_rect(int64_t obj, unsigned int flags, TigRect* rect);
-void sub_43E770(int64_t obj, int64_t loc, int offset_x, int offset_y);
+void object_move_to(int64_t obj, int64_t loc, int offset_x, int offset_y);
 bool object_teleported_timeevent_process(TimeEvent* timeevent);
 void object_set_offset(int64_t obj, int offset_x, int offset_y);
 void object_set_current_aid(int64_t obj, tig_art_id_t aid);
@@ -141,11 +152,11 @@ void object_set_overlay_light(int64_t obj, int index, unsigned int flags, tig_ar
 void object_set_blit_scale(int64_t obj, int value);
 void object_add_flags(int64_t obj, unsigned int flags);
 void object_remove_flags(int64_t obj, unsigned int flags);
-void sub_43F030(int64_t obj);
+void object_art_changed(int64_t obj);
 void object_cycle_palette(int64_t obj);
 void object_bust(int64_t obj, int64_t triggerer_obj);
 bool object_is_busted(int64_t obj);
-void sub_43F710(int64_t obj);
+void object_scenery_animation_refresh(int64_t obj);
 void object_inc_current_aid(int64_t obj);
 void object_dec_current_aid(int64_t obj);
 void object_eye_candy_aid_inc(int64_t obj, int fld, int index);
@@ -177,27 +188,28 @@ void object_examine(int64_t obj, int64_t pc_obj, char* buffer);
 void object_set_gender_and_race(int64_t obj, int body_type, int gender, int race);
 bool object_is_lockable(int64_t obj);
 bool object_locked_get(int64_t obj);
-bool object_locked_set(int64_t obj, bool locked);
+bool object_locked_set(int64_t obj, int locked);
 bool object_lock_timeevent_process(TimeEvent* timeevent);
 bool object_jammed_set(int64_t obj, bool jammed);
-void sub_441FC0(int64_t obj, int a2);
+void object_npc_ai_start(int64_t obj, int first_heartbeat);
 void object_blit_flags_set(unsigned int flags);
+void object_transparency_update(void);
 int object_blit_flags_get(void);
-void sub_442050(uint8_t** data_ptr, int* size_ptr, int64_t obj);
-bool sub_4420D0(uint8_t* data, int64_t* obj_ptr, int64_t loc);
-void sub_442520(int64_t obj);
-void sub_443770(int64_t obj);
-bool sub_4437E0(TigRect* rect);
-bool object_save_obj_handle_safe(int64_t* obj_ptr, Ryan* a2, TigFile* stream);
-bool object_load_obj_handle_safe(int64_t* obj_ptr, Ryan* a2, TigFile* stream);
-void sub_443EB0(int64_t obj, Ryan* a2);
-bool sub_443F80(int64_t* obj_ptr, Ryan* a2);
-bool sub_444020(int64_t* obj_ptr, Ryan* a2);
-void sub_4440E0(int64_t obj, FollowerInfo* a2);
-bool sub_444110(FollowerInfo* a1);
-bool sub_444130(FollowerInfo* a1);
+void object_write_mem(uint8_t** data_ptr, int* size_ptr, int64_t obj);
+bool object_read_mem(uint8_t* data, int64_t* obj_ptr, int64_t loc);
+void object_render_flags_update(int64_t obj);
+void object_render_clear(int64_t obj);
+bool object_hover_get_rect(TigRect* rect);
+bool object_save_obj_handle_safe(int64_t* obj_ptr, ObjectLocator* a2, TigFile* stream);
+bool object_load_obj_handle_safe(int64_t* obj_ptr, ObjectLocator* a2, TigFile* stream);
+void object_locator_init(int64_t obj, ObjectLocator* a2);
+bool object_locator_resolve(int64_t* obj_ptr, ObjectLocator* a2);
+bool object_locator_validate(int64_t* obj_ptr, ObjectLocator* a2);
+void object_ref_init(int64_t obj, ObjectRef* a2);
+bool object_ref_resolve(ObjectRef* a1);
+bool object_ref_validate(ObjectRef* a1);
 int64_t get_fire_at_location(int64_t loc);
-void sub_4445A0(int64_t a1, int64_t a2);
+void object_pull_to_actor(int64_t actor_obj, int64_t obj);
 
 void object_highlight_mode_set(bool enabled);
 

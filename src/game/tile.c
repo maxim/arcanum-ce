@@ -19,35 +19,40 @@ typedef struct TileCacheEntry {
     unsigned int time;
 } TileCacheEntry;
 
-static void sub_4D7820(int64_t loc, tig_art_id_t art_id);
-static void sub_4D7980(void);
-static void sub_4D79C0(ViewOptions* view_options);
-static void sub_4D7A00(void);
-static void sub_4D7A40(int zoom);
-static void sub_4D7A90(void);
-static void sub_4D7AC0(int zoom);
-static void sub_4D7C70(void);
-static TigVideoBuffer* sub_4D7E90(unsigned int art_id);
+static void tile_art_id_set(int64_t loc, tig_art_id_t art_id);
+static void tile_caches_destroy(void);
+static void tile_cache_zoom_update(ViewOptions* view_options);
+static void tile_render_buffer_create(void);
+static void tile_cache_create(int zoom);
+static void tile_cache_destroy(void);
+static void tile_cache_lookup_tables_build(int zoom);
+static void tile_cache_lookup_tables_destroy(void);
+static TigVideoBuffer* tile_cache_get(unsigned int art_id);
 static void tile_draw_topdown(GameDrawInfo* draw_info);
 static void tile_draw_iso(GameDrawInfo* draw_info);
 
 // 0x602AE0
-static TileCacheEntry stru_602AE0[TILE_CACHE_CAPACITY];
+static TileCacheEntry tile_cache[TILE_CACHE_CAPACITY];
 
+// The 80x40 system-memory buffer one tile is composed into before it is
+// blitted. Named with `tile_render_buffer_created` below, which is written
+// in the same two places this is: `tig_video_buffer_create(..., &this)` is
+// immediately followed by setting that flag.
+//
 // 0x602DE0
-static TigVideoBuffer* dword_602DE0;
+static TigVideoBuffer* tile_render_video_buffer;
 
 // 0x602DE4
-static uint8_t* dword_602DE4;
+static uint8_t* tile_cache_lookup_y;
 
 // 0x602DE8
-static uint8_t* dword_602DE8;
+static uint8_t* tile_cache_lookup_x;
 
 // 0x602DEC
 static IsoInvalidateRectFunc* tile_invalidate_rect;
 
 // 0x602DF0
-static TigVideoBuffer* dword_602DF0;
+static TigVideoBuffer* tile_iso_window_video_buffer;
 
 // 0x602DF4
 static bool tile_visible;
@@ -61,13 +66,16 @@ static bool tile_hardware_accelerated;
 // 0x602E04
 static tig_window_handle_t tile_iso_window_handle;
 
+// Whether `tile_render_video_buffer` above has been created.
+// `tile_cache_zoom_update` creates it on demand when this is false.
+//
 // 0x602E08
-static bool dword_602E08;
+static bool tile_render_buffer_created;
 
 // 0x4D6840
 bool tile_init(GameInitInfo* init_info)
 {
-    if (tig_window_vbid_get(init_info->iso_window_handle, &dword_602DF0) != TIG_OK) {
+    if (tig_window_vbid_get(init_info->iso_window_handle, &tile_iso_window_video_buffer) != TIG_OK) {
         return false;
     }
 
@@ -83,7 +91,7 @@ bool tile_init(GameInitInfo* init_info)
 // 0x4D68A0
 void tile_exit(void)
 {
-    sub_4D7980();
+    tile_caches_destroy();
     tile_iso_window_handle = TIG_WINDOW_HANDLE_INVALID;
     tile_invalidate_rect = NULL;
 }
@@ -91,7 +99,7 @@ void tile_exit(void)
 // 0x4D68C0
 void tile_resize(GameResizeInfo* resize_info)
 {
-    if (tig_window_vbid_get(resize_info->window_handle, &dword_602DF0) != TIG_OK) {
+    if (tig_window_vbid_get(resize_info->window_handle, &tile_iso_window_video_buffer) != TIG_OK) {
         tig_debug_printf("tile_resize: ERROR: couldn't grab window vbid!");
         exit(EXIT_FAILURE);
     }
@@ -102,7 +110,7 @@ void tile_resize(GameResizeInfo* resize_info)
 // 0x4D6900
 void tile_update_view(ViewOptions* view_options)
 {
-    sub_4D79C0(view_options);
+    tile_cache_zoom_update(view_options);
     tile_view_options = *view_options;
 }
 
@@ -180,7 +188,7 @@ bool tile_is_blocking(int64_t loc, bool a2)
     v1 = a_name_tile_is_blocking(art_id);
     if (a2) {
         if (v1) {
-            // FIXME: Useless.
+            // NOTE: Verified against 0x4D7167-0x4D717B - original calls tile_is_sinkable and discards the result, then sets v1=false; transcription faithful.
             tile_is_sinkable(loc);
         }
         v1 = false;
@@ -207,29 +215,56 @@ bool tile_is_slippery(int64_t loc)
     return a_name_tile_is_slippery(tile_art_id_at(loc));
 }
 
+// NOTE: Not transcribed (upstream TODO). The original 0x4D71E0 is a
+// recursive transition-edge fixup: it picks a transition art for the given
+// location via 0x4D7480, writes it via 0x4D7820, and when the art is
+// flippable it walks to a neighbour location (0x4B8FF0 + 0x4D70B0) and
+// recurses (its only call sites in Arcanum.exe, 0x4D73EF and 0x4D7416, are
+// inside itself). Externally unreferenced in both binaries, so it stays a
+// stub until someone ports it deliberately.
+//
+// PROVED, not assumed (2026-08-31). The whole .text section was scanned for
+// E8/E9 rel32 branches resolving to 0x4D71E0 and the whole file for the
+// 4-byte little-endian address: **2 direct references, both the self-recursion
+// above, and 0 absolute references anywhere** - so it is not reached through a
+// table or a function pointer either. The function is dead in Troika's own
+// binary, which is what makes this empty body safe: nothing can call it.
+//
+// The name is recoverable if anyone wants it - the behaviour above was read
+// off the original - but naming an empty body would assert a behaviour this
+// port does not have. `sub_` is the honest marker for "not transcribed"; see
+// the `// TODO: Incomplete.` below.
+//
 // 0x4D71E0
-void sub_4D71E0(void)
+void sub_4D71E0(int64_t loc)
 {
+    (void)loc;
     // TODO: Incomplete.
 }
 
+// Sets the tile at loc to the first frame id after its current art that does
+// not exist - just past the end of the art's frame run (verified against
+// 0x4D7430; the advance-while-exists loop is identical). Unreferenced in CE
+// and in the original (no call sites to 0x4D7430 in Arcanum.exe); a dead
+// editor/debug export.
+//
 // 0x4D7430
-void sub_4D7430(int64_t loc)
+void tile_art_id_advance_end(int64_t loc)
 {
     tig_art_id_t art_id;
 
     art_id = tile_art_id_at(loc);
     do {
         if (art_id != TIG_ART_ID_INVALID) {
-            art_id = sub_503800(art_id, sub_5037B0(art_id) + 1);
+            art_id = tig_art_tile_id_variant_set(art_id, tig_art_tile_id_variant_get(art_id) + 1);
         }
     } while (tig_art_exists(art_id) != TIG_OK);
 
-    sub_4D7820(loc, art_id);
+    tile_art_id_set(loc, art_id);
 }
 
 // 0x4D7480
-tig_art_id_t sub_4D7480(tig_art_id_t art_id, int num2, bool flippable2, int a4)
+tig_art_id_t tile_variant_art_id_get(tig_art_id_t art_id, int num2, bool flippable2, int a4)
 {
     int num1;
     int type;
@@ -242,7 +277,12 @@ tig_art_id_t sub_4D7480(tig_art_id_t art_id, int num2, bool flippable2, int a4)
 
     num1 = tig_art_tile_id_num1_get(art_id);
     type = tig_art_tile_id_type_get(art_id);
-    flippable1 = tig_art_tile_id_type_get(art_id);
+    // FIX (porting bug #14): this read `type` where the original calls the
+    // flippable1 getter (0x503950, not 0x5038C0). With TIG_ART_TYPE_TILE == 0
+    // the `if (flippable1)` branch could never run, so flippable transition
+    // tiles lost their swap and their +8 random variant. Latent in CE because
+    // the only current caller (`terrain_fill`) passes non-flippable base tiles.
+    flippable1 = tig_art_tile_id_flippable1_get(art_id);
     palette = tig_art_id_palette_get(art_id);
 
     if (flippable1) {
@@ -286,7 +326,7 @@ tig_art_id_t sub_4D7480(tig_art_id_t art_id, int num2, bool flippable2, int a4)
         v1 = 0;
     }
 
-    cnt = sub_4EBEF0(num1, num2, v1, type, flippable1, flippable2);
+    cnt = a_name_tile_variant_get(num1, num2, v1, type, flippable1, flippable2);
     v2 = random_between(0, cnt - 1);
 
     if (flippable1
@@ -302,7 +342,7 @@ tig_art_id_t sub_4D7480(tig_art_id_t art_id, int num2, bool flippable2, int a4)
 }
 
 // 0x4D7590
-void sub_4D7590(tig_art_id_t art_id, TigVideoBuffer* video_buffer)
+void tile_cache_fill(tig_art_id_t art_id, TigVideoBuffer* video_buffer)
 {
     TigRect rect;
     TigArtBlitInfo art_blit_spec;
@@ -318,12 +358,12 @@ void sub_4D7590(tig_art_id_t art_id, TigVideoBuffer* video_buffer)
         art_blit_spec.flags = TIG_ART_BLT_PALETTE_ORIGINAL;
         art_blit_spec.art_id = art_id;
         art_blit_spec.src_rect = &rect;
-        art_blit_spec.dst_video_buffer = dword_602DE0;
+        art_blit_spec.dst_video_buffer = tile_render_video_buffer;
         art_blit_spec.dst_rect = &rect;
         tig_art_blit(&art_blit_spec);
 
-        tig_video_buffer_lock(dword_602DE0);
-        tig_video_buffer_data(dword_602DE0, &src_video_buffer_data);
+        tig_video_buffer_lock(tile_render_video_buffer);
+        tig_video_buffer_data(tile_render_video_buffer, &src_video_buffer_data);
 
         tig_video_buffer_lock(video_buffer);
         tig_video_buffer_data(video_buffer, &dst_video_buffer_data);
@@ -331,19 +371,19 @@ void sub_4D7590(tig_art_id_t art_id, TigVideoBuffer* video_buffer)
         for (int y = 0; y < tile_view_options.zoom; y++) {
             for (int x = 0; x < tile_view_options.zoom; x++) {
                 int index = y * tile_view_options.zoom + x;
-                int src_index = dword_602DE4[index] * src_video_buffer_data.pitch / 4 + dword_602DE8[index];
+                int src_index = tile_cache_lookup_y[index] * src_video_buffer_data.pitch / 4 + tile_cache_lookup_x[index];
                 int dst_index = y * dst_video_buffer_data.pitch / 4 + x;
                 ((uint32_t*)dst_video_buffer_data.pixels)[dst_index] = ((uint32_t*)src_video_buffer_data.pixels)[src_index];
             }
         }
 
         tig_video_buffer_unlock(video_buffer);
-        tig_video_buffer_unlock(dword_602DE0);
+        tig_video_buffer_unlock(tile_render_video_buffer);
     }
 }
 
 // 0x4D7820
-void sub_4D7820(int64_t loc, tig_art_id_t art_id)
+void tile_art_id_set(int64_t loc, tig_art_id_t art_id)
 {
     int64_t sector_id;
     Sector* sector;
@@ -378,36 +418,36 @@ void sub_4D7820(int64_t loc, tig_art_id_t art_id)
 }
 
 // 0x4D7980
-void sub_4D7980(void)
+void tile_caches_destroy(void)
 {
-    if (dword_602DE0 != NULL) {
-        tig_video_buffer_destroy(dword_602DE0);
-        dword_602DE0 = NULL;
+    if (tile_render_video_buffer != NULL) {
+        tig_video_buffer_destroy(tile_render_video_buffer);
+        tile_render_video_buffer = NULL;
     }
 
-    sub_4D7C70();
-    sub_4D7A90();
+    tile_cache_lookup_tables_destroy();
+    tile_cache_destroy();
 
-    dword_602E08 = false;
+    tile_render_buffer_created = false;
 }
 
 // 0x4D79C0
-void sub_4D79C0(ViewOptions* view_options)
+void tile_cache_zoom_update(ViewOptions* view_options)
 {
     if (view_options->type == VIEW_TYPE_TOP_DOWN) {
         if (view_options->zoom != tile_view_options.zoom) {
-            if (!dword_602E08) {
-                sub_4D7A00();
+            if (!tile_render_buffer_created) {
+                tile_render_buffer_create();
             }
 
-            sub_4D7A40(view_options->zoom);
-            sub_4D7AC0(view_options->zoom);
+            tile_cache_create(view_options->zoom);
+            tile_cache_lookup_tables_build(view_options->zoom);
         }
     }
 }
 
 // 0x4D7A00
-void sub_4D7A00(void)
+void tile_render_buffer_create(void)
 {
     TigVideoBufferCreateInfo vb_create_info;
 
@@ -415,18 +455,18 @@ void sub_4D7A00(void)
     vb_create_info.width = 80;
     vb_create_info.height = 40;
     vb_create_info.background_color = 0;
-    tig_video_buffer_create(&vb_create_info, &dword_602DE0);
+    tig_video_buffer_create(&vb_create_info, &tile_render_video_buffer);
 
-    dword_602E08 = true;
+    tile_render_buffer_created = true;
 }
 
 // 0x4D7A40
-void sub_4D7A40(int zoom)
+void tile_cache_create(int zoom)
 {
     TigVideoBufferCreateInfo vb_create_info;
     int index;
 
-    sub_4D7A90();
+    tile_cache_destroy();
 
     vb_create_info.flags = TIG_VIDEO_BUFFER_CREATE_SYSTEM_MEMORY;
     vb_create_info.width = zoom;
@@ -434,29 +474,30 @@ void sub_4D7A40(int zoom)
     vb_create_info.background_color = 0;
 
     for (index = 0; index < TILE_CACHE_CAPACITY; index++) {
-        stru_602AE0[index].art_id = TIG_ART_ID_INVALID;
-        tig_video_buffer_create(&vb_create_info, &(stru_602AE0[index].video_buffer));
+        tile_cache[index].art_id = TIG_ART_ID_INVALID;
+        tig_video_buffer_create(&vb_create_info, &(tile_cache[index].video_buffer));
     }
 }
 
 // 0x4D7A90
-void sub_4D7A90(void)
+void tile_cache_destroy(void)
 {
     int index;
 
     for (index = 0; index < TILE_CACHE_CAPACITY; index++) {
-        if (stru_602AE0[index].video_buffer != NULL) {
-            tig_video_buffer_destroy(stru_602AE0[index].video_buffer);
+        if (tile_cache[index].video_buffer != NULL) {
+            tig_video_buffer_destroy(tile_cache[index].video_buffer);
         }
 
-        stru_602AE0[index].video_buffer = NULL;
-        stru_602AE0[index].art_id = TIG_ART_ID_INVALID;
+        tile_cache[index].video_buffer = NULL;
+        tile_cache[index].art_id = TIG_ART_ID_INVALID;
     }
 }
 
 // 0x4D7AC0
-void sub_4D7AC0(int zoom)
+void tile_cache_lookup_tables_build(int zoom)
 {
+    double half;
     double v1;
     double v2;
     double v3;
@@ -469,12 +510,13 @@ void sub_4D7AC0(int zoom)
     int x;
     int y;
 
-    sub_4D7C70();
+    tile_cache_lookup_tables_destroy();
 
-    v1 = zoom * 0.5 - 1.0;
+    half = zoom * 0.5;
+    v1 = half - 1.0;
 
-    dword_602DE8 = (uint8_t*)MALLOC(sizeof(*dword_602DE8) * (zoom * zoom));
-    dword_602DE4 = (uint8_t*)MALLOC(sizeof(*dword_602DE4) * (zoom * zoom));
+    tile_cache_lookup_x = (uint8_t*)MALLOC(sizeof(*tile_cache_lookup_x) * (zoom * zoom));
+    tile_cache_lookup_y = (uint8_t*)MALLOC(sizeof(*tile_cache_lookup_y) * (zoom * zoom));
 
     v2 = ((zoom - 1) - v1) * M_SQRT1_2;
     v3 = 80.0 / (v2 * 4.0);
@@ -505,50 +547,53 @@ void sub_4D7AC0(int zoom)
     v5 = v3 * scale;
     v6 = v4 * scale;
 
+    // FIX (porting bug #394): each cell is offset by `i - zoom * 0.5 - 1.0`
+    // (0x4D7BEC `fsub st,st(2)`, 0x4D7BEE `fsub 1.0`), not by `i - v1`; CE
+    // shifted the top-down x table. Unreachable: nothing selects the view.
     for (y = 0; y < zoom; y++) {
-        v7 = (y - v1) * M_SQRT1_2;
+        v7 = (y - half - 1.0) * M_SQRT1_2;
         for (x = 0; x < zoom; x++) {
-            v8 = (x - v1) * M_SQRT1_2;
-            dword_602DE8[y * zoom + x] = (uint8_t)((v7 + v8) * v5 + 40.0);
-            dword_602DE4[y * zoom + x] = (uint8_t)((v7 - v8) * v6 + 20.0);
+            v8 = (x - half - 1.0) * M_SQRT1_2;
+            tile_cache_lookup_x[y * zoom + x] = (uint8_t)((v7 + v8) * v5 + 40.0);
+            tile_cache_lookup_y[y * zoom + x] = (uint8_t)((v7 - v8) * v6 + 20.0);
         }
     }
 }
 
 // 0x4D7C70
-void sub_4D7C70(void)
+void tile_cache_lookup_tables_destroy(void)
 {
-    if (dword_602DE8 != NULL) {
-        FREE(dword_602DE8);
-        dword_602DE8 = NULL;
+    if (tile_cache_lookup_x != NULL) {
+        FREE(tile_cache_lookup_x);
+        tile_cache_lookup_x = NULL;
     }
 
-    if (dword_602DE4 != NULL) {
-        FREE(dword_602DE4);
-        dword_602DE4 = NULL;
+    if (tile_cache_lookup_y != NULL) {
+        FREE(tile_cache_lookup_y);
+        tile_cache_lookup_y = NULL;
     }
 }
 
 // 0x4D7E90
-TigVideoBuffer* sub_4D7E90(unsigned int art_id)
+TigVideoBuffer* tile_cache_get(unsigned int art_id)
 {
     int candidate = -1;
     int found = -1;
     int index;
 
     for (index = 0; index < TILE_CACHE_CAPACITY; index++) {
-        if (stru_602AE0[index].art_id == -1) {
+        if (tile_cache[index].art_id == -1) {
             found = index;
         } else {
-            if (stru_602AE0[index].art_id == art_id) {
-                stru_602AE0[index].time = gamelib_ping_time;
-                return stru_602AE0[index].video_buffer;
+            if (tile_cache[index].art_id == art_id) {
+                tile_cache[index].time = gamelib_ping_time;
+                return tile_cache[index].video_buffer;
             }
 
             if (candidate == -1) {
                 candidate = index;
             } else {
-                if (stru_602AE0[index].time < stru_602AE0[candidate].time) {
+                if (tile_cache[index].time < tile_cache[candidate].time) {
                     candidate = index;
                 }
             }
@@ -559,11 +604,11 @@ TigVideoBuffer* sub_4D7E90(unsigned int art_id)
         found = candidate;
     }
 
-    sub_4D7590(art_id, stru_602AE0[found].video_buffer);
-    stru_602AE0[found].art_id = art_id;
-    stru_602AE0[found].time = gamelib_ping_time;
+    tile_cache_fill(art_id, tile_cache[found].video_buffer);
+    tile_cache[found].art_id = art_id;
+    tile_cache[found].time = gamelib_ping_time;
 
-    return stru_602AE0[found].video_buffer;
+    return tile_cache[found].video_buffer;
 }
 
 // 0x4D7CB0
@@ -605,7 +650,7 @@ void tile_draw_topdown(GameDrawInfo* draw_info)
                             src_rect.height = dst_rect.height;
                             tig_window_copy_from_vbuffer(tile_iso_window_handle,
                                 &dst_rect,
-                                sub_4D7E90(sector->tiles.art_ids[tile]),
+                                tile_cache_get(sector->tiles.art_ids[tile]),
                                 &src_rect);
                         }
                         rect_node = rect_node->next;
@@ -638,10 +683,10 @@ void tile_draw_iso(GameDrawInfo* draw_info)
     tig_color_t outdoor_color;
     int v2;
     int v4;
-    int indexes[3];
-    int widths[3];
-    bool sector_lock_results[3];
-    Sector* sectors[3];
+    int indexes[SECTOR_RECT_MAX];
+    int widths[SECTOR_RECT_MAX];
+    bool sector_lock_results[SECTOR_RECT_MAX];
+    Sector* sectors[SECTOR_RECT_MAX];
     int64_t loc_x;
     int64_t loc_y;
     TigRectListNode* rect_node;
@@ -711,12 +756,12 @@ void tile_draw_iso(GameDrawInfo* draw_info)
                                     if (!blit_info_initialized) {
                                         blit_info_initialized = true;
 
-                                        art_blit_info.dst_video_buffer = dword_602DF0;
+                                        art_blit_info.dst_video_buffer = tile_iso_window_video_buffer;
                                         art_blit_info.field_14 = v36;
 
                                         color = !tile_type ? indoor_color : outdoor_color;
 
-                                        if (sub_4DA360(center_x, center_y, color, v51)) {
+                                        if (light_buffer_grid_get(center_x, center_y, color, v51)) {
                                             art_blit_info.flags = TIG_ART_BLT_BLEND_COLOR_LERP;
                                             if (!tile_hardware_accelerated) {
                                                 art_blit_info.flags |= TIG_ART_BLT_PALETTE_ORIGINAL;
@@ -733,7 +778,7 @@ void tile_draw_iso(GameDrawInfo* draw_info)
                                     }
 
                                     if ((art_blit_info.flags & TIG_ART_BLT_BLEND_COLOR_LERP) != 0) {
-                                        art_blit_info.field_18 = &tile_subrect;
+                                        art_blit_info.lerp_rect = &tile_subrect;
 
                                         tile_subrect.x = tile_rect.x;
                                         tile_subrect.y = tile_rect.y;

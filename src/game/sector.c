@@ -3,6 +3,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 
+#include "game/feature.h"
 #include "game/gamelib.h"
 #include "game/li.h"
 #include "game/map.h"
@@ -25,6 +26,15 @@ typedef uint32_t DifferenceFileFlags;
 #define DIF_HAVE_APTITUDE_ADJ 0x0080u
 #define DIF_HAVE_LIGHT_SCHEME 0x0100u
 #define DIF_HAVE_SOUND_LIST 0x0200u
+
+// CE (`large sector cache`, card HW1): the most sector-history entries a save
+// carries, twice the original's 16-sector cache, which is the most its loader
+// takes.
+#define SECTOR_HISTORY_SAVED_MAX 32u
+
+// The boundaries `sector_list_create` has room for (`calloc(0x97, 8)` at
+// 0x4CF083-0x4CF08D, in `sector_init`).
+#define SECTOR_BOUNDARIES_MAX 151
 #define DIF_HAVE_BLOCK_LIST 0x0400u
 
 typedef bool (*SectorSaveFunc)(Sector* sector);
@@ -49,7 +59,7 @@ static_assert(sizeof(SectorHistoryEntry) == 0x10, "wrong size");
 static bool sector_cache_init(unsigned int capacity);
 static void sector_block_clear(void);
 static void sector_history_clear(void);
-static int sector_compute_boundaries(int64_t start, int64_t end, int size, int64_t* boundaries);
+static int sector_compute_boundaries(int64_t start, int64_t end, int size, int64_t* boundaries, int capacity);
 static SectorListNode* sector_list_node_create(void);
 static void sector_list_node_reserve(void);
 static void sector_cache_evict(Sector* sector);
@@ -75,7 +85,7 @@ static bool sector_block_save_internal(void);
 static bool sector_block_load_internal(const char* base_map_name, const char* current_map_name);
 
 // 0x5B7CD0
-static DateTime qword_5B7CD0 = { .days = -1, .milliseconds = -1 };
+static DateTime sector_datetime_invalid = { .days = -1, .milliseconds = -1 };
 
 // 0x5B7CD8
 static int sector_art_cache_state = 1;
@@ -111,7 +121,7 @@ static int64_t sector_limit_x;
 static bool sector_editor;
 
 // 0x6017AC
-static tig_color_t dword_6017AC;
+static tig_color_t sector_default_color;
 
 // 0x6017B0
 static SectorCacheEntry* sector_cache_entries;
@@ -123,7 +133,13 @@ static SectorLoadFunc sector_load_func;
 static IsoInvalidateRectFunc* sector_iso_window_invalidate_rect;
 
 // 0x6017BC
-static int dword_6017BC;
+// A logical clock, not a time: it ticks once per `sector_lock` and the value
+// is stamped into `cache_entry->timestamp`. When the cache is full,
+// `sector_lock` evicts the unreferenced entry with the smallest timestamp, so
+// the LRU order is in units of accesses and nothing here reads a real
+// datetime. (`sector_cache_find_unused` is a different thing - it returns the
+// first entry that is not in use at all, and never looks at the timestamp.)
+static int sector_cache_clock;
 
 // 0x6017C0
 static bool in_sector_enumerate;
@@ -144,10 +160,10 @@ static int sector_art_cache_size;
 static int64_t sector_demo_limits_max_x;
 
 // 0x6017E8
-static int64_t* dword_6017E8;
+static int64_t* sector_boundaries_x;
 
 // 0x6017EC
-static int64_t* dword_6017EC;
+static int64_t* sector_boundaries_y;
 
 // 0x6017F0
 static tig_art_id_t* sector_art_cache;
@@ -183,10 +199,10 @@ static SectorLockFunc sector_write_lock_func;
 static bool sector_demo_limits_set;
 
 // 0x601828
-static tig_color_t dword_601828;
+static tig_color_t sector_dirty_rect_color;
 
 // 0x60182C
-static int dword_60182C;
+static int sector_cache_current_index;
 
 // 0x601830
 static bool sector_grid_enabled;
@@ -205,8 +221,8 @@ bool sector_init(GameInitInfo* init_info)
     sector_iso_window_invalidate_rect = init_info->invalidate_rect_func;
     sector_view_options.type = VIEW_TYPE_ISOMETRIC;
     sector_grid_enabled = false;
-    dword_6017AC = tig_color_make(255, 255, 0);
-    dword_601828 = tig_color_make(255, 255, 0);
+    sector_default_color = tig_color_make(255, 255, 0);
+    sector_dirty_rect_color = tig_color_make(255, 255, 0);
     sector_editor = init_info->editor;
 
     if (sector_editor) {
@@ -220,12 +236,14 @@ bool sector_init(GameInitInfo* init_info)
     sector_base_path = (char*)CALLOC(TIG_MAX_PATH, sizeof(*sector_base_path));
     sector_save_path = (char*)CALLOC(TIG_MAX_PATH, sizeof(*sector_save_path));
 
-    dword_6017E8 = (int64_t*)CALLOC(151, sizeof(*dword_6017E8));
-    dword_6017EC = (int64_t*)CALLOC(151, sizeof(*dword_6017EC));
+    sector_boundaries_x = (int64_t*)CALLOC(SECTOR_BOUNDARIES_MAX, sizeof(*sector_boundaries_x));
+    sector_boundaries_y = (int64_t*)CALLOC(SECTOR_BOUNDARIES_MAX, sizeof(*sector_boundaries_y));
 
     sector_limits_set(0x4000000, 0x4000000);
 
-    if (!sector_cache_init(16)) {
+    // CE (`large sector cache`, card HW1): 128 sectors, the top of the
+    // original's own clamp in `sector_cache_init`, for a 2026 machine.
+    if (!sector_cache_init(feature_enabled(FEATURE_LARGE_SECTOR_CACHE) ? 128 : 16)) {
         return false;
     }
 
@@ -294,8 +312,8 @@ void sector_exit(void)
     FREE(sector_cache_entries);
     FREE(sector_base_path);
     FREE(sector_save_path);
-    FREE(dword_6017E8);
-    FREE(dword_6017EC);
+    FREE(sector_boundaries_x);
+    FREE(sector_boundaries_y);
     sector_art_cache_clear();
 }
 
@@ -373,10 +391,13 @@ void sector_draw(GameDrawInfo* draw_info)
                 color = tig_color_make(red, 0, 255 - red);
             }
         } else {
-            color = dword_6017AC;
+            color = sector_default_color;
         }
 
-        location = location_make(sector_x + 63, sector_y);
+        // FIX (porting bug #191): the grid is drawn at the sector's tile
+        // origin (0x4CF4BF multiplies the index by 64, 0x4CF4C4 adds 63,
+        // 0x4CF4CC shifts y by 6); CE drew it at the index itself.
+        location = location_make(sector_x * 64 + 63, sector_y * 64);
         location_xy(location, &location_x, &location_y);
 
         x = location_x & 0xFFFFFFFF;
@@ -443,7 +464,7 @@ void sector_draw(GameDrawInfo* draw_info)
         rect_node = *draw_info->rects;
         while (rect_node != NULL) {
             if (tig_rect_intersection(&rect, &(rect_node->rect), &dirty_rect) == TIG_OK) {
-                tig_window_box(sector_iso_window_handle, &dirty_rect, dword_601828);
+                tig_window_box(sector_iso_window_handle, &dirty_rect, sector_dirty_rect_color);
             }
             rect_node = rect_node->next;
         }
@@ -456,7 +477,7 @@ void sector_draw(GameDrawInfo* draw_info)
         rect_node = *draw_info->rects;
         while (rect_node != NULL) {
             if (tig_rect_intersection(&rect, &(rect_node->rect), &dirty_rect) == TIG_OK) {
-                tig_window_box(sector_iso_window_handle, &dirty_rect, dword_601828);
+                tig_window_box(sector_iso_window_handle, &dirty_rect, sector_dirty_rect_color);
             }
             rect_node = rect_node->next;
         }
@@ -490,6 +511,12 @@ bool sector_cache_init(unsigned int capacity)
 {
     unsigned int index;
     Sector* sector;
+    // NOTE: The original fills each new sector's tile list with
+    // TIG_ART_ID_INVALID via sector_tile_list_init (0x4CF8xx, local_4 =
+    // 0xFFFFFFFF); an earlier transcription omitted the tile-list init
+    // entirely and left the memset zeroes (art id 0) in place. Restored
+    // below, including the re-init failure paths and the shrink-path exit.
+    tig_art_id_t art_id = TIG_ART_ID_INVALID;
 
     if (sector_refcount > 0) {
         return false;
@@ -513,6 +540,7 @@ bool sector_cache_init(unsigned int capacity)
             sector_script_list_exit(&(sector->sector_scripts));
             tile_script_list_exit(&(sector->tile_scripts));
             sector_roof_list_exit(&(sector->roofs));
+            sector_tile_list_exit(&(sector->tiles));
             sector_light_list_exit(&(sector->lights));
         }
 
@@ -527,52 +555,66 @@ bool sector_cache_init(unsigned int capacity)
             sector_cache_indexes[index] = 0;
 
             sector = &(sector_cache_entries[index].sector);
+            // NOTE: Verified against 0x4CFB45-0x4CFC29: on each teardown
+            // step the original re-INITS the earlier lists instead of
+            // exiting them (an original bug, transcribed faithfully).
             if (!sector_light_list_init(&(sector->lights))) {
                 return false;
             }
 
+            if (!sector_tile_list_init(&(sector->tiles), &art_id)) {
+                sector_light_list_init(&(sector->lights));
+                return false;
+            }
+
             if (!sector_roof_list_init(&(sector->roofs))) {
-                sector_light_list_init(&(sector->lights)); // FIXME: Should be sector_light_list_exit.
+                sector_tile_list_init(&(sector->tiles), &art_id);
+                sector_light_list_init(&(sector->lights));
                 return false;
             }
 
             if (!tile_script_list_init(&(sector->tile_scripts))) {
-                sector_roof_list_init(&(sector->roofs)); // FIXME: Should be sector_roof_list_exit.
-                sector_light_list_init(&(sector->lights)); // FIXME: Should be sector_light_list_exit.
+                sector_roof_list_init(&(sector->roofs));
+                sector_tile_list_init(&(sector->tiles), &art_id);
+                sector_light_list_init(&(sector->lights));
                 return false;
             }
 
             if (!sector_script_list_init(&(sector->sector_scripts))) {
-                tile_script_list_init(&(sector->tile_scripts)); // FIXME: Should be tile_script_list_exit.
-                sector_roof_list_init(&(sector->roofs)); // FIXME: Should be sector_roof_list_exit.
-                sector_light_list_init(&(sector->lights)); // FIXME: Should be sector_light_list_exit.
+                tile_script_list_init(&(sector->tile_scripts));
+                sector_roof_list_init(&(sector->roofs));
+                sector_tile_list_init(&(sector->tiles), &art_id);
+                sector_light_list_init(&(sector->lights));
                 return false;
             }
 
             if (!sector_sound_list_init(&(sector->sounds))) {
-                sector_script_list_init(&(sector->sector_scripts)); // FIXME: Should be sector_script_list_exit.
-                tile_script_list_init(&(sector->tile_scripts)); // FIXME: Should be tile_script_list_exit.
-                sector_roof_list_init(&(sector->roofs)); // FIXME: Should be sector_roof_list_exit.
-                sector_light_list_init(&(sector->lights)); // FIXME: Should be sector_light_list_exit.
+                sector_script_list_init(&(sector->sector_scripts));
+                tile_script_list_init(&(sector->tile_scripts));
+                sector_roof_list_init(&(sector->roofs));
+                sector_tile_list_init(&(sector->tiles), &art_id);
+                sector_light_list_init(&(sector->lights));
                 return false;
             }
 
             if (!sector_block_list_init(&(sector->blocks))) {
                 sector_sound_list_exit(&(sector->sounds));
-                sector_script_list_init(&(sector->sector_scripts)); // FIXME: Should be sector_script_list_exit.
-                tile_script_list_init(&(sector->tile_scripts)); // FIXME: Should be tile_script_list_exit.
-                sector_roof_list_init(&(sector->roofs)); // FIXME: Should be sector_roof_list_exit.
-                sector_light_list_init(&(sector->lights)); // FIXME: Should be sector_light_list_exit.
+                sector_script_list_init(&(sector->sector_scripts));
+                tile_script_list_init(&(sector->tile_scripts));
+                sector_roof_list_init(&(sector->roofs));
+                sector_tile_list_init(&(sector->tiles), &art_id);
+                sector_light_list_init(&(sector->lights));
                 return false;
             }
 
             if (!sector_object_list_init(&(sector->objects))) {
                 sector_block_list_exit(&(sector->blocks));
                 sector_sound_list_exit(&(sector->sounds));
-                sector_script_list_init(&(sector->sector_scripts)); // FIXME: Should be sector_script_list_exit.
-                tile_script_list_init(&(sector->tile_scripts)); // FIXME: Should be tile_script_list_exit.
-                sector_roof_list_init(&(sector->roofs)); // FIXME: Should be sector_roof_list_exit.
-                sector_light_list_init(&(sector->lights)); // FIXME: Should be sector_light_list_exit.
+                sector_script_list_init(&(sector->sector_scripts));
+                tile_script_list_init(&(sector->tile_scripts));
+                sector_roof_list_init(&(sector->roofs));
+                sector_tile_list_init(&(sector->tiles), &art_id);
+                sector_light_list_init(&(sector->lights));
                 return false;
             }
 
@@ -737,16 +779,16 @@ bool sector_rect_from_loc_rect(LocRect* loc_rect, SectorRect* sector_rect)
     int y;
     int width;
     int height;
-    int64_t horizontal[4];
-    int64_t vertical[4];
+    int64_t horizontal[SECTOR_RECT_MAX + 1];
+    int64_t vertical[SECTOR_RECT_MAX + 1];
 
-    width = sector_compute_boundaries(loc_rect->x1, loc_rect->x2 + 1, 64, horizontal) - 1;
-    if (width == 0) {
+    width = sector_compute_boundaries(loc_rect->x1, loc_rect->x2 + 1, 64, horizontal, SECTOR_RECT_MAX + 1) - 1;
+    if (width <= 0) {
         return false;
     }
 
-    height = sector_compute_boundaries(loc_rect->y1, loc_rect->y2 + 1, 64, vertical) - 1;
-    if (height == 0) {
+    height = sector_compute_boundaries(loc_rect->y1, loc_rect->y2 + 1, 64, vertical, SECTOR_RECT_MAX + 1) - 1;
+    if (height <= 0) {
         return false;
     }
 
@@ -779,13 +821,13 @@ SectorListNode* sector_list_create(LocRect* loc_rect)
     SectorListNode* prev;
     SectorListNode* node;
 
-    width = sector_compute_boundaries(loc_rect->x1, loc_rect->x2 + 1, 64, dword_6017E8) - 1;
-    if (width == 0) {
+    width = sector_compute_boundaries(loc_rect->x1, loc_rect->x2 + 1, 64, sector_boundaries_x, SECTOR_BOUNDARIES_MAX) - 1;
+    if (width <= 0) {
         return NULL;
     }
 
-    height = sector_compute_boundaries(loc_rect->y1, loc_rect->y2 + 1, 64, dword_6017EC) - 1;
-    if (height == 0) {
+    height = sector_compute_boundaries(loc_rect->y1, loc_rect->y2 + 1, 64, sector_boundaries_y, SECTOR_BOUNDARIES_MAX) - 1;
+    if (height <= 0) {
         return NULL;
     }
 
@@ -796,10 +838,10 @@ SectorListNode* sector_list_create(LocRect* loc_rect)
         for (x = 0; x < width; x++) {
             node = sector_list_node_create();
             node->next = prev;
-            node->loc = LOCATION_MAKE(dword_6017E8[x], dword_6017EC[y]);
+            node->loc = LOCATION_MAKE(sector_boundaries_x[x], sector_boundaries_y[y]);
             node->sec = sector_id_from_loc(node->loc);
-            node->width = (dword_6017E8[x + 1] & 0xFFFFFFFF) - (dword_6017E8[x] & 0xFFFFFFFF);
-            node->height = (dword_6017EC[y + 1] & 0xFFFFFFFF) - (dword_6017EC[y] & 0xFFFFFFFF);
+            node->width = (sector_boundaries_x[x + 1] & 0xFFFFFFFF) - (sector_boundaries_x[x] & 0xFFFFFFFF);
+            node->height = (sector_boundaries_y[y + 1] & 0xFFFFFFFF) - (sector_boundaries_y[y] & 0xFFFFFFFF);
             prev = node;
         }
     }
@@ -874,7 +916,21 @@ bool sector_lock(int64_t id, Sector** sector_ptr)
     }
 
     if (!map_is_valid()) {
+        // FIX (porting bug #43): the original returns false here; this printed
+        // the error and fell through. At 0x4D0573 the original calls
+        // `map_is_valid`, and on the false branch pushes the string at
+        // 0x5B7FD4, calls the debug printf, then `xor eax, eax` and returns
+        // (0x4D0589). CE kept the message and dropped the return, so a caller
+        // that locks a sector with no valid map proceeds into the cache and
+        // ends up in `terrain_sector_path` with an uninitialised tile id
+        // (`tid: 65535`), which segfaults.
+        //
+        // Reached by card A2's editor probe: `-editor` starts the engine
+        // without opening a map, and the first sector lock crashes. Nothing in
+        // normal play reaches it, because a map is always valid by then --
+        // which is why this survived.
         tig_debug_printf("ERROR: Attempt to lock a sector when the map is not valid!!!\n");
+        return false;
     }
 
     if (SECTOR_X(id) < 0
@@ -885,16 +941,16 @@ bool sector_lock(int64_t id, Sector** sector_ptr)
     }
 
     in_sector_lock = true;
-    dword_6017BC++;
+    sector_cache_clock++;
 
-    cache_entry = &(sector_cache_entries[sector_cache_indexes[dword_60182C]]);
+    cache_entry = &(sector_cache_entries[sector_cache_indexes[sector_cache_current_index]]);
     if (cache_entry->used && cache_entry->sector.id == id) {
         cache_entry->refcount++;
-        cache_entry->timestamp = dword_6017BC;
-    } else if (sector_cache_find_by_id(id, &dword_60182C)) {
-        cache_entry = &(sector_cache_entries[sector_cache_indexes[dword_60182C]]);
+        cache_entry->timestamp = sector_cache_clock;
+    } else if (sector_cache_find_by_id(id, &sector_cache_current_index)) {
+        cache_entry = &(sector_cache_entries[sector_cache_indexes[sector_cache_current_index]]);
         cache_entry->refcount++;
-        cache_entry->timestamp = dword_6017BC;
+        cache_entry->timestamp = sector_cache_clock;
     } else {
         if (sector_cache_size >= sector_cache_capacity) {
             for (index = 0; index < sector_cache_capacity; index++) {
@@ -912,8 +968,8 @@ bool sector_lock(int64_t id, Sector** sector_ptr)
                 return false;
             }
 
-            tig_debug_printf("Sector cache full, removing oldest (%I64u)...\n",
-                sector_cache_entries[sector_cache_indexes[oldest]].sector.id);
+            tig_debug_printf("Sector cache full, removing oldest (%llu)...\n",
+                (unsigned long long)sector_cache_entries[sector_cache_indexes[oldest]].sector.id);
 
             sector_save_func(&(sector_cache_entries[sector_cache_indexes[oldest]].sector));
             sector_cache_evict(&(sector_cache_entries[sector_cache_indexes[oldest]].sector));
@@ -924,7 +980,7 @@ bool sector_lock(int64_t id, Sector** sector_ptr)
                 sizeof(*sector_cache_indexes) * (sector_cache_size - oldest - 1));
             sector_cache_size--;
 
-            sector_cache_find_by_id(id, &dword_60182C);
+            sector_cache_find_by_id(id, &sector_cache_current_index);
         }
 
         if (!sector_cache_find_unused(&index)) {
@@ -933,10 +989,10 @@ bool sector_lock(int64_t id, Sector** sector_ptr)
             return false;
         }
 
-        datetime = qword_5B7CD0;
+        datetime = sector_datetime_invalid;
         for (unsigned int j = 0; j < sector_history_size; j++) {
             if (sector_history_entries[j].id == id) {
-                datetime = sub_45A7D0(&(sector_history_entries[j].datetime));
+                datetime = timeevent_game_time_elapsed(&(sector_history_entries[j].datetime));
                 memmove(&(sector_history_entries[j]),
                     &(sector_history_entries[j + 1]),
                     sizeof(*sector_history_entries) * (sector_history_size - j - 1));
@@ -949,20 +1005,20 @@ bool sector_lock(int64_t id, Sector** sector_ptr)
         cache_entry->sector.datetime = datetime;
 
         if (!sector_load_func(id, &(cache_entry->sector))) {
-            tig_debug_printf("Error: attempt to lock sector %I64u in cache failed due to error in load.  This is bad.  Help.\n", id);
+            tig_debug_printf("Error: attempt to lock sector %llu in cache failed due to error in load.  This is bad.  Help.\n", (unsigned long long)id);
             in_sector_lock = false;
             return false;
         }
 
-        memmove(&(sector_cache_indexes[dword_60182C + 1]),
-            &(sector_cache_indexes[dword_60182C]),
-            sizeof(*sector_cache_indexes) * (sector_cache_size - dword_60182C));
-        sector_cache_indexes[dword_60182C] = index;
+        memmove(&(sector_cache_indexes[sector_cache_current_index + 1]),
+            &(sector_cache_indexes[sector_cache_current_index]),
+            sizeof(*sector_cache_indexes) * (sector_cache_size - sector_cache_current_index));
+        sector_cache_indexes[sector_cache_current_index] = index;
         sector_cache_size++;
 
         cache_entry->used = true;
         cache_entry->refcount = 1;
-        cache_entry->timestamp = dword_6017BC;
+        cache_entry->timestamp = sector_cache_clock;
         cache_entry->sector.id = id;
     }
 
@@ -1003,21 +1059,34 @@ void sector_cache_reset(void)
 }
 
 // 0x4D0BC0
-void sector_flush(unsigned int flags)
+//
+// FIX: returns whether every sector was written. The original is `void` and
+// drops `sector_save_func`'s result, so a `.dif` that failed to write left
+// `map_save`, and the player, told the save had worked while the slot held
+// the previous `.dif` (review 2026-10-22, finding 1). Every sector is still
+// attempted and evicted as before; only the verdict is new.
+bool sector_flush(unsigned int flags)
 {
     unsigned int index;
     SectorCacheEntry* cache_entry;
+    bool ok = true;
 
     for (index = 0; index < sector_cache_size; index++) {
         cache_entry = &(sector_cache_entries[sector_cache_indexes[index]]);
         if (cache_entry->refcount == 0) {
-            sector_save_func(&(cache_entry->sector));
+            if (!sector_save_func(&(cache_entry->sector))) {
+                ok = false;
+            }
             if ((flags & 0x1) == 0) {
                 sector_cache_evict(&(cache_entry->sector));
                 cache_entry->used = false;
+                // FIX (porting bug #190): the tail moved is the live entries
+                // after this one (0x4D0C79 `(size - index - 1) * 4`); CE moved
+                // `size - 1` whatever the index, reading and writing past the
+                // live tail and, late in a full cache, past the allocation.
                 memmove(&(sector_cache_indexes[index]),
                     &(sector_cache_indexes[index + 1]),
-                    sizeof(*sector_cache_indexes) * (sector_cache_size - 1));
+                    sizeof(*sector_cache_indexes) * (sector_cache_size - index - 1));
                 index--;
                 sector_cache_size--;
             }
@@ -1025,6 +1094,7 @@ void sector_flush(unsigned int flags)
     }
 
     sector_block_save_internal();
+    return ok;
 }
 
 // 0x4D0DE0
@@ -1129,6 +1199,10 @@ void sector_enumerate(SectorEnumerateFunc func)
 
     for (index = 0; index < sector_cache_size; index++) {
         if (!func(&(sector_cache_entries[sector_cache_indexes[index]].sector))) {
+            // FIX: a callback that stops the walk returns straight out of the
+            // original (0x4D10A6 `je` past the flag's clear at 0x4D10B2), so
+            // in_sector_enumerate stays set and every later sector_lock fails;
+            // CE breaks and clears it.
             break;
         }
     }
@@ -1172,6 +1246,8 @@ bool sector_history_save(TigFile* stream)
 {
     unsigned int index;
     unsigned int k;
+    unsigned int first;
+    unsigned int count;
     SectorCacheEntry* cache_entry;
 
     for (index = 0; index < sector_cache_capacity; index++) {
@@ -1192,17 +1268,24 @@ bool sector_history_save(TigFile* stream)
                 }
 
                 sector_history_entries[sector_history_size].id = cache_entry->sector.id;
-                sector_history_entries[sector_history_size].datetime = sub_45A7C0();
+                sector_history_entries[sector_history_size].datetime = timeevent_current_datetime();
                 sector_history_size++;
             }
         }
     }
 
-    if (tig_file_fwrite(&sector_history_size, sizeof(sector_history_size), 1, stream) != 1) {
+    // CE (`large sector cache`, card HW1): at most the newest 32 entries, the
+    // most a 16-sector build accepts (`sector_history_load`), so a save made
+    // with 128 sectors loads in the original, older CE builds and this one
+    // with the switch off. With 16 sectors the history never holds more.
+    first = sector_history_size > SECTOR_HISTORY_SAVED_MAX ? sector_history_size - SECTOR_HISTORY_SAVED_MAX : 0;
+    count = sector_history_size - first;
+
+    if (tig_file_fwrite(&count, sizeof(count), 1, stream) != 1) {
         return false;
     }
 
-    if (tig_file_fwrite(sector_history_entries, sizeof(*sector_history_entries), sector_history_size, stream) != sector_history_size) {
+    if (tig_file_fwrite(&(sector_history_entries[first]), sizeof(*sector_history_entries), count, stream) != count) {
         return false;
     }
 
@@ -1228,7 +1311,12 @@ bool sector_history_load(GameLoadInfo* load_info)
 }
 
 // 0x4D1310
-int sector_compute_boundaries(int64_t start, int64_t end, int size, int64_t* boundaries)
+//
+// FIX: `capacity` bounds the writes, and a range that needs more boundaries
+// answers 0. The original's callers push a capacity (0x4D00A6 `push 4`,
+// 0x4D02EB `push 0x97`) that this function never reads, so a view crossing
+// more sectors than the caller's array wrote past it (card HW1).
+int sector_compute_boundaries(int64_t start, int64_t end, int size, int64_t* boundaries, int capacity)
 {
     int64_t cur;
     int cnt = 0;
@@ -1237,6 +1325,9 @@ int sector_compute_boundaries(int64_t start, int64_t end, int size, int64_t* bou
 
     cur = (start / size + 1) * size;
     while (cur < end) {
+        if (cnt + 1 >= capacity) {
+            return 0;
+        }
         boundaries[cnt++] = cur;
         cur += size;
     }
@@ -1288,7 +1379,7 @@ void sector_cache_evict(Sector* sector)
         }
 
         sector_history_entries[sector_history_size].id = sector->id;
-        sector_history_entries[sector_history_size].datetime = sub_45A7C0();
+        sector_history_entries[sector_history_size].datetime = timeevent_current_datetime();
         sector_history_size++;
     }
 
@@ -1312,24 +1403,26 @@ void sector_cache_evict(Sector* sector)
 bool sector_load_editor(int64_t id, Sector* sector)
 {
     bool generated = false;
+    // FIX (porting bug #192): the loaders rebase by the id only when the
+    // sector came from the terrain path (0x4D1548 starts the pair at -1,
+    // 0x4D1738 sets it there), as sector_load_game has it; CE passed the
+    // id on every path, rebasing and clearing difs for a saved sector.
+    int64_t loader_id = -1;
     char path[TIG_MAX_PATH];
     TigFile* stream;
     int placeholder;
 
     if (sector_check_demo_limits(id)) {
-        strcpy(path, sector_save_path);
-        strcat(path, "\\");
-        SDL_ulltoa(id, &path[strlen(path)], 10);
-        strcat(path, ".sec");
+        // FIX: one bounded write per path; the chains of copies after a long
+        // module path overran the buffer (review 2026-10-22, finding 5).
+        snprintf(path, sizeof(path), "%s\\%" PRIu64 ".sec", sector_save_path, (uint64_t)id);
 
         if (!tig_file_exists(path, NULL)) {
-            strcpy(path, sector_base_path);
-            strcat(path, "\\");
-            SDL_ulltoa(id, &path[strlen(path)], 10);
-            strcat(path, ".sec");
+            snprintf(path, sizeof(path), "%s\\%" PRIu64 ".sec", sector_base_path, (uint64_t)id);
 
             if (!tig_file_exists(path, NULL)) {
                 terrain_sector_path(id, path);
+                loader_id = id;
                 if (!tig_file_exists(path, NULL)) {
                     terrain_fill(sector);
                     generated = true;
@@ -1338,6 +1431,7 @@ bool sector_load_editor(int64_t id, Sector* sector)
         }
     } else {
         terrain_sector_path(id, path);
+        loader_id = id;
         if (!tig_file_exists(path, NULL)) {
             terrain_fill(sector);
             generated = true;
@@ -1353,7 +1447,7 @@ bool sector_load_editor(int64_t id, Sector* sector)
             return false;
         }
 
-        if (!sector_light_list_load(&(sector->lights), stream, id)) {
+        if (!sector_light_list_load(&(sector->lights), stream, loader_id)) {
             tig_debug_printf("Error loading lights from sector file %s\n", path);
             tig_file_fclose(stream);
             return false;
@@ -1430,7 +1524,7 @@ bool sector_load_editor(int64_t id, Sector* sector)
             }
         }
 
-        if (!objlist_load(&(sector->objects), stream, id)) {
+        if (!objlist_load(&(sector->objects), stream, loader_id)) {
             tig_debug_printf("Error loading objects from sector file %s\n", path);
             tig_file_fclose(stream);
             return false;
@@ -1440,14 +1534,15 @@ bool sector_load_editor(int64_t id, Sector* sector)
     }
 
     sector_validate_editor("sector post-load (pre-fold)");
-    objlist_fold(&(sector->objects), id, sub_45A9B0(&(sector->datetime), 3000));
+    objlist_fold(&(sector->objects), id, datetime_is_at_least_milliseconds(&(sector->datetime), 3000));
     sector_light_list_fold(&(sector->lights), id, &(sector->tiles));
     sector_validate_editor("sector post-fold");
 
     return true;
 }
 
-// FIXME: There are many cleanup errors (mosty leaking `dif_stream`).
+// NOTE: Verified against 0x4D221F-0x4D222A - on the error paths the
+// original closes only sec_stream and leaks dif_stream.
 //
 // 0x4D1A30
 bool sector_load_game(int64_t id, Sector* sector)
@@ -1462,25 +1557,23 @@ bool sector_load_game(int64_t id, Sector* sector)
     int placeholder;
 
     if (sector_check_demo_limits(id)) {
-        strcpy(sec_path, sector_base_path);
-        strcat(sec_path, "\\");
-        SDL_ulltoa(id, &sec_path[strlen(sec_path)], 10);
-        strcat(sec_path, ".sec");
+        // FIX: bounded, as above (review 2026-10-22, finding 5).
+        snprintf(sec_path, sizeof(sec_path), "%s\\%" PRIu64 ".sec", sector_base_path, (uint64_t)id);
 
         if (!tig_file_exists(sec_path, NULL)) {
             terrain_sector_path(id, sec_path);
             v2 = id;
 
             if (!tig_file_exists(sec_path, NULL)) {
-                tig_debug_printf("Sector: ERROR loading %s terrain sector while attempting to load sector %I64d\n",
+                tig_debug_printf("Sector: ERROR loading %s terrain sector while attempting to load sector %lld\n",
                     sec_path,
-                    id);
+                    (long long)id);
                 terrain_fill(sector);
                 generated = true;
             }
         }
     } else {
-        tig_debug_printf("Sector %I64u is beyond the demo limits\n", id);
+        tig_debug_printf("Sector %llu is beyond the demo limits\n", (unsigned long long)id);
         terrain_sector_path(id, sec_path);
         v2 = id;
 
@@ -1496,12 +1589,13 @@ bool sector_load_game(int64_t id, Sector* sector)
         sec_stream = tig_file_fopen(sec_path, "rb");
         if (sec_stream == NULL) {
             tig_debug_printf("Error opening sector file %s\n", sec_path);
+            // FIX: the load fails, as `sector_load_editor` does. The original
+            // logs and goes on (0x4D1A30), and the light list's first read
+            // dereferences the NULL stream (card HW1).
+            return false;
         }
 
-        strcpy(dif_path, sector_save_path);
-        strcat(dif_path, "\\");
-        SDL_ulltoa(id, &dif_path[strlen(dif_path)], 10);
-        strcat(dif_path, ".dif");
+        snprintf(dif_path, sizeof(dif_path), "%s\\%" PRIu64 ".dif", sector_save_path, (uint64_t)id);
 
         if (tig_file_exists(dif_path, NULL)) {
             dif_stream = tig_file_fopen(dif_path, "rb");
@@ -1621,7 +1715,9 @@ bool sector_load_game(int64_t id, Sector* sector)
                 }
                 if ((dif_flags & DIF_HAVE_TOWNMAP) != 0) {
                     if (tig_file_fread(&(sector->townmap_info), sizeof(sector->townmap_info), 1, dif_stream) != 1) {
-                        // FIXME: Wrong message.
+                        // NOTE: Verified against 0x4D2026/0x5B83F4 - the
+                        // original prints the "sound list" message for the
+                        // townmap dif-read failure too.
                         tig_debug_printf("Error loading sound list from differences file %s\n", dif_path);
                         tig_file_fclose(sec_stream);
                         return false;
@@ -1714,7 +1810,7 @@ bool sector_load_game(int64_t id, Sector* sector)
 
     sector_validate_game("sector post-load (pre-fold)");
     li_update();
-    objlist_fold(&(sector->objects), id, sub_45A9B0(&(sector->datetime), 3000));
+    objlist_fold(&(sector->objects), id, datetime_is_at_least_milliseconds(&(sector->datetime), 3000));
     li_update();
     sector_light_list_fold(&(sector->lights), id, &(sector->tiles));
     sector_validate_game("sector post-fold");
@@ -1780,9 +1876,8 @@ bool sector_save_editor(Sector* sector)
         return true;
     }
 
-    strcpy(path, sector_save_path);
-    strcat(path, "\\");
-    SDL_ulltoa(sector->id, &(path[strlen(path)]), 10);
+    // FIX: bounded (review 2026-10-22, finding 5).
+    snprintf(path, sizeof(path), "%s\\%" PRIu64, sector_save_path, (uint64_t)sector->id);
 
     return sector_save_editor_internal(sector, path);
 }
@@ -1813,7 +1908,9 @@ bool sector_save_editor_internal(Sector* sector, const char* base_path)
     stream = tig_file_fopen(path, "wb");
     if (stream == NULL) {
         tig_debug_printf("Error creating sector data file %s\n", path);
-        tig_file_fclose(stream); // FIXME: Crash! (dereferencing NULL).
+        // FIX: no close of a stream that never opened. The original calls
+        // `tig_file_fclose(NULL)` here (0x4D2523/0x4D2524), which reads through
+        // NULL (card HW1).
         return false;
     }
 
@@ -1970,18 +2067,23 @@ bool sector_save_game(Sector* sector)
     }
 
     if (dif_flags == 0) {
+        // FIX (porting bug #193): the post-save validation runs whether or
+        // not anything was written (0x4D2750 calls it outside the flags
+        // block); CE returned before it.
+        sector_validate_game("sector post-save");
         return true;
     }
 
-    strcpy(path, sector_save_path);
-    strcat(path, "\\");
-    SDL_ulltoa(sector->id, &(path[strlen(path)]), 10);
-    strcat(path, ".dif");
+    // FIX: bounded (review 2026-10-22, finding 5).
+    snprintf(path, sizeof(path), "%s\\%" PRIu64 ".dif", sector_save_path, (uint64_t)sector->id);
 
     stream = tig_file_fopen(path, "wb");
     if (stream == NULL) {
         tig_debug_printf("Error creating differences file %s\n", path);
-        tig_file_fclose(stream); // FIXME: Crash!
+        // FIX: no close of a stream that never opened. The original calls
+        // `tig_file_fclose(NULL)` here (0x4D2968/0x4D2969), which reads through
+        // NULL: the access violation of zsogg's crash report of 2026-11-09, when
+        // Windows refused the `.dif` for a moment (BR2, card HW1).
         return false;
     }
 
@@ -2082,7 +2184,13 @@ bool sector_save_game(Sector* sector)
         return false;
     }
 
-    tig_file_fclose(stream);
+    // FIX: the buffered flush at close is part of the write; a full disk
+    // fails here, not at fwrite (review 2026-10-22, finding 1).
+    if (tig_file_fclose(stream) != 0) {
+        tig_debug_printf("Error closing differences file %s\n", path);
+        tig_file_remove(path);
+        return false;
+    }
     sector_validate_game("sector post-save");
 
     return true;
@@ -2241,7 +2349,7 @@ void sector_art_cache_reset(void)
 // 0x4D2F90
 void sector_art_cache_sort(void)
 {
-    qsort(sector_art_cache, sector_art_cache_size, sizeof(*sector_art_cache), sector_art_cache_compare);
+    tig_qsort(sector_art_cache, sector_art_cache_size, sizeof(*sector_art_cache), sector_art_cache_compare);
 }
 
 // 0x4D2FB0
@@ -2350,6 +2458,15 @@ bool sector_block_load_internal(const char* base_map_name, const char* current_m
     }
 
     if (tig_file_fread(&sector_blocked_sectors_cnt, sizeof(sector_blocked_sectors_cnt), 1, stream) != 1) {
+        tig_file_fclose(stream);
+        return false;
+    }
+
+    // FIX: the count sizes the allocation and came out of the file unchecked;
+    // it is bounded by the ids the file actually holds (review 2026-10-22,
+    // finding 4).
+    if (sector_blocked_sectors_cnt < 0
+        || sector_blocked_sectors_cnt > (tig_file_filelength(stream) - (int)sizeof(sector_blocked_sectors_cnt)) / (int)sizeof(*sector_blocked_sectors)) {
         tig_file_fclose(stream);
         return false;
     }

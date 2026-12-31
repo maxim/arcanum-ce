@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "tig/debug.h"
+#include "tig/strcase.h"
 
 #define DEFAULT_LIST_SEPARATOR ','
 
@@ -207,7 +208,12 @@ void tig_str_parse_complex_value3(char** str, int delim, int* value1, int* value
         if (pch != NULL) {
             *value3 = atoi(pch + 1);
         } else {
-            *value3 = *value2;
+            // FIX (porting bug #339): with two components the third repeats
+            // the first (0x531d2b-0x531d35 store `*value1`); CE repeated the
+            // second. Its one caller is the eye-candy "Light Color:", so a
+            // two-component colour had blue = green; every shipped one has
+            // three.
+            *value3 = *value1;
         }
     } else {
         *value2 = *value1;
@@ -256,7 +262,7 @@ void tig_str_parse_complex_str_value(char** str, int delim, const char** list, i
         // NOTE: This approach is slightly wrong. When the entry is malformed
         // (identifier without value, i.e. "(foo)"), this approach consider
         // closing paren to be part of the identifier.
-        if (SDL_strcasecmp(list[index], *str) == 0) {
+        if (tig_strcasecmp(list[index], *str) == 0) {
             *value1 = index;
             break;
         }
@@ -300,7 +306,7 @@ void tig_str_match_str_to_list(char** str, const char** list, int list_length, i
 
     int index;
     for (index = 0; index < list_length; index++) {
-        if (SDL_strcasecmp(list[index], *str) == 0) {
+        if (tig_strcasecmp(list[index], *str) == 0) {
             *value = index;
             break;
         }
@@ -352,7 +358,7 @@ void tig_str_parse_flag_list(char** str, const char** keys, const unsigned int* 
 
         int index;
         for (index = 0; index < length; index++) {
-            if (SDL_strcasecmp(keys[index], *str) == 0) {
+            if (tig_strcasecmp(keys[index], *str) == 0) {
                 *value |= values[index];
                 break;
             }
@@ -374,12 +380,16 @@ void tig_str_parse_flag_list(char** str, const char** keys, const unsigned int* 
             *str = NULL;
         }
 
+        // FIX: a separator ending the field leaves `*str` NULL, and the
+        // original's space skip then reads through it (0x5320d4-0x532101 in
+        // tig_str_parse_flag_list, the same in its two siblings): "Flags: A |"
+        // crashed the game. CE stops at the NULL.
         if (*str != NULL) {
             if (*(*str) == '\0') {
                 *str = NULL;
             }
 
-            while (isspace(*(*str))) {
+            while (*str != NULL && isspace(*(*str))) {
                 (*str)++;
             }
         }
@@ -393,7 +403,17 @@ void tig_str_parse_flag_list(char** str, const char** keys, const unsigned int* 
     }
 }
 
-// 0x531FB0
+/**
+ * FIX: This was annotated 0x531FB0, which is the 32-bit
+ * `tig_str_parse_flag_list` above - the address was copy-pasted. The real
+ * address is 0x532160: that function has the same prologue but zeroes *both*
+ * halves of the out-param (`mov [eax],0` at 0x53216C and `mov [eax+4],0` at
+ * 0x532173), and it is the one that references
+ * "Tig StrParse: tig_str_parse_flag_list_64: ERROR: ..." at 0x5322E5. Troika's
+ * own debug string settles the ownership, as usual.
+ *
+ * 0x532160
+ */
 void tig_str_parse_flag_list_64(char** str, const char** keys, const uint64_t* values, int length, uint64_t* value)
 {
     *value = 0;
@@ -426,7 +446,7 @@ void tig_str_parse_flag_list_64(char** str, const char** keys, const uint64_t* v
 
         int index;
         for (index = 0; index < length; index++) {
-            if (SDL_strcasecmp(keys[index], *str) == 0) {
+            if (tig_strcasecmp(keys[index], *str) == 0) {
                 *value |= values[index];
                 break;
             }
@@ -448,12 +468,16 @@ void tig_str_parse_flag_list_64(char** str, const char** keys, const uint64_t* v
             *str = NULL;
         }
 
+        // FIX: a separator ending the field leaves `*str` NULL, and the
+        // original's space skip then reads through it (0x5320d4-0x532101 in
+        // tig_str_parse_flag_list, the same in its two siblings): "Flags: A |"
+        // crashed the game. CE stops at the NULL.
         if (*str != NULL) {
             if (*(*str) == '\0') {
                 *str = NULL;
             }
 
-            while (isspace(*(*str))) {
+            while (*str != NULL && isspace(*(*str))) {
                 (*str)++;
             }
         }
@@ -782,7 +806,7 @@ void tig_str_parse_flag_list_direct(char** str, const char** keys, int length, u
 
         int index;
         for (index = 0; index < length; index++) {
-            if (SDL_strcasecmp(keys[index], *str) == 0) {
+            if (tig_strcasecmp(keys[index], *str) == 0) {
                 *value |= 1 << index;
                 break;
             }
@@ -804,12 +828,16 @@ void tig_str_parse_flag_list_direct(char** str, const char** keys, int length, u
             *str = NULL;
         }
 
+        // FIX: a separator ending the field leaves `*str` NULL, and the
+        // original's space skip then reads through it (0x5320d4-0x532101 in
+        // tig_str_parse_flag_list, the same in its two siblings): "Flags: A |"
+        // crashed the game. CE stops at the NULL.
         if (*str != NULL) {
             if (*(*str) == '\0') {
                 *str = NULL;
             }
 
-            while (isspace(*(*str))) {
+            while (*str != NULL && isspace(*(*str))) {
                 (*str)++;
             }
         }

@@ -123,6 +123,16 @@ bool mes_load(const char* path, mes_file_handle_t* mes_file_handle_ptr)
     mes_load_internal(&mes_file);
 
     // Check if any entries were loaded.
+    //
+    // NOTE: A file that opened but parsed to zero entries leaks the data buffer
+    // `mes_load_internal` allocated for it - nothing frees `mes_file.data` on
+    // this path. Faithful: 0x4D4317..0x4D4333 sets the handle to -1 and returns
+    // 0 with no free call either. Left alone, and cheap in practice, since a
+    // .mes that is simply absent fails earlier, before the allocation.
+    //
+    // Note also that this makes an entry-less file indistinguishable from a
+    // missing one, and every accessor below indexes `mes_files[handle]` without
+    // validating - so a caller that ignores this `false` reads `mes_files[-1]`.
     if (mes_file.num_entries == 0) {
         if (mes_file_handle_ptr != NULL) {
             *mes_file_handle_ptr = MES_FILE_HANDLE_INVALID;
@@ -204,8 +214,31 @@ bool mes_find_next(mes_file_handle_t mes_file_handle, MesFileEntry* mes_file_ent
 
     index = (int)(found - mes_files[mes_file_handle].entries);
     if (exists) {
-        // Move to the next entry if the current one exists.
-        index++;
+        // Move past the current entry.
+        //
+        // CE (card H6): past **every** entry carrying this number, not just
+        // one. The iteration state is the entry's value, so with a duplicated
+        // number the position is ambiguous: `tig_bsearch` returns the same
+        // index each call, `index + 1` lands on another copy of the same
+        // number, and the caller's `do { } while (mes_find_next(...))` never
+        // advances. Measured 2026-09-07 - **101 entries with one number
+        // duplicated once loops forever**, and file size is irrelevant.
+        //
+        // The original does the same (0x4D4460, the same `tig_bsearch` call
+        // with comparator 0x4D4D10), so this is a departure from a faithful
+        // transcription in a subsystem FIDELITY-CONTRACT.md marks Faithful.
+        // It is taken because the contract's absolute bar for every regime is
+        // *must not crash, hang or corrupt*, and because a duplicate-free
+        // file is unaffected: exactly one entry matches, so this advances by
+        // one exactly as `index++` did. There is no correct behaviour being
+        // preserved here - the alternative is a freeze.
+        //
+        // It matters because `area.c` walks `gamearea.mes` this way, which is
+        // the file a location mod edits. See MODDING-NOTES.md quirk 41.
+        while (index < mes_files[mes_file_handle].num_entries
+            && mes_files[mes_file_handle].entries[index].num == mes_file_entry->num) {
+            index++;
+        }
     }
 
     // Check range.
@@ -372,7 +405,9 @@ void mes_merge(mes_file_handle_t dst, mes_file_handle_t src)
         src_mes_file->entries,
         sizeof(MesFileEntry) * src_mes_file->num_entries);
 
-    // Fix string pointers in the destination entries.
+    // FIX: the destination's own strings are rebased after the realloc; the
+    // original fixes only the copied entries (0x4d47c1-0x4d47ea), so a moved
+    // block left them pointing into freed memory.
     for (index = 0; index < dst_mes_file->num_entries; index++) {
         dst_mes_file->entries[index].str += dst_mes_file->data - data;
     }
@@ -390,7 +425,7 @@ void mes_merge(mes_file_handle_t dst, mes_file_handle_t src)
 
     // Sort the combined entries (since all lookups use binary search).
     if (dst_mes_file->num_entries != 0) {
-        qsort(dst_mes_file->entries,
+        tig_qsort(dst_mes_file->entries,
             dst_mes_file->num_entries,
             sizeof(MesFileEntry),
             compare_mes_file_entry);
@@ -416,7 +451,7 @@ bool find_mes_file(const char* path, int* index_ptr)
     // first free slot.
     for (index = 0; index < mes_files_capacity; index++) {
         if (mes_files[index].refcount != 0) {
-            if (SDL_strcasecmp(path, mes_files[index].path) == 0) {
+            if (tig_strcasecmp(path, mes_files[index].path) == 0) {
                 *index_ptr = index;
                 return true;
             }
@@ -498,7 +533,7 @@ void mes_load_internal(MesFile* mes_file)
 
     // Sort entries by number (since all lookups use binary search).
     if (mes_file->num_entries != 0) {
-        qsort(mes_file->entries,
+        tig_qsort(mes_file->entries,
             mes_file->num_entries,
             sizeof(MesFileEntry),
             compare_mes_file_entry);
@@ -596,7 +631,16 @@ bool parse_field(TigFile* stream, char* buffer)
         }
 
         // Store character in buffer if there's space.
-        if (pos < MAX_STRING) {
+        //
+        // FIX (porting bug #11): The bound was `pos < MAX_STRING`, which let
+        // `pos` reach MAX_STRING and made the `buffer[pos] = '\0'` below
+        // write one byte
+        // past the end of the caller's `char buffer[MAX_STRING]` - and then
+        // `parse_entry` `strcpy`'d MAX_STRING + 1 bytes into another array of
+        // the same size. The original reserves the terminator's slot:
+        // 0x4D4BF2 is `cmp esi, 0x7cf` (1999), so it stops one short. Reachable
+        // from data alone - any .mes message of MAX_STRING characters or more.
+        if (pos < MAX_STRING - 1) {
             buffer[pos++] = (char)ch;
         } else {
             too_long = true;
@@ -661,7 +705,11 @@ int consume_next_char(TigFile* stream)
         }
     }
 
-    return mes_file_parse_buffer[mes_file_parse_pos++];
+    // FIX (porting bug #293): the byte comes back zero-extended (0x4d4cfc
+    // xor edx,edx; mov dl), so 0xFF is a character; CE returned the signed
+    // char, so 0xFF read as EOF and cut the file short. Latent: no shipped
+    // .mes holds 0xFF, but cp1251 text does ('ya').
+    return (unsigned char)mes_file_parse_buffer[mes_file_parse_pos++];
 }
 
 /**
@@ -703,20 +751,37 @@ void copy_mes_file_entry(MesFileEntry* dst, MesFileEntry* src, char* str)
  */
 void check_duplicates(MesFile* mes_file)
 {
-    int index1;
-    int index2;
+    int index;
 
     // NOTE: It seems the Troika developers were in a hurry when writing this
-    // check. This is a quick-and-dirty O(n^2) algorithm, which may be slow for
-    // large files. Since the entries are guaranteed to be sorted, duplicates
-    // should be adjacent, which is O(n).
-    for (index1 = 0; index1 < mes_file->num_entries; index1++) {
-        for (index2 = 0; index2 < index1; index2++) {
-            if (mes_file->entries[index1].num == mes_file->entries[index2].num) {
-                tig_debug_printf("%s: two lines numbered %d\n",
-                    mes_file->path,
-                    mes_file->entries[index1].num);
-            }
+    // check. The original is a quick-and-dirty O(n^2) algorithm comparing
+    // every entry against every earlier one (0x4D4D70).
+    //
+    // CE (card H6): linear instead, by comparing each entry with the one
+    // before it. **The entries are sorted when this runs** - `qsort` on
+    // `compare_mes_file_entries` immediately precedes both calls, at the two
+    // sites above - so equal numbers are adjacent and a neighbour comparison
+    // finds every duplicate the double loop finds.
+    //
+    // Measured before the change, one process per file under the ASan build:
+    // 1,000 entries 0.07s, 4,000 0.17s, 8,000 0.48s, 16,000 1.71s, 32,000
+    // 6.67s - four times the work for twice the entries. A `.mes` is the
+    // format mods edit most and `modkit`'s `add:` appends to it, so a
+    // generated file can cross into seconds with nothing looking wrong
+    // (MODDING-NOTES.md quirk 36).
+    //
+    // **The observable difference, stated exactly.** For a number appearing
+    // k times the original prints k*(k-1)/2 warnings and this prints k-1.
+    // They agree at k=2 and diverge from k=3. Across the 731 shipped `.mes`
+    // files the greatest number of copies of any one key is **2**, in two
+    // files, so no shipped data can tell the two apart - verified by running
+    // every one of them through the reader before and after and diffing the
+    // entry counts and warnings.
+    for (index = 1; index < mes_file->num_entries; index++) {
+        if (mes_file->entries[index].num == mes_file->entries[index - 1].num) {
+            tig_debug_printf("%s: two lines numbered %d\n",
+                mes_file->path,
+                mes_file->entries[index].num);
         }
     }
 }

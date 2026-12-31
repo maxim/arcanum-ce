@@ -12,10 +12,12 @@
 #include "game/portrait.h"
 #include "game/stat.h"
 #include "game/target.h"
+#include "game/uap.h"
 #include "ui/charedit_ui.h"
 #include "ui/dialog_ui.h"
 #include "ui/intgame.h"
 #include "ui/inven_ui.h"
+#include "ui/schematic_ui.h"
 #include "ui/tb_ui.h"
 
 /**
@@ -34,6 +36,20 @@ typedef enum FollowerUiCommand {
     FOLLOWER_UI_COMMAND_INVENTORY,
     FOLLOWER_UI_COMMAND_CHARACTER_SHEET,
     FOLLOWER_UI_COMMAND_COUNT,
+
+    /**
+     * UAP (0x56AFC4): "a 'schematics' option has been added to the party
+     * member context menu so that even the followers without this dialog
+     * option will still be able to craft items if they have invested into
+     * technology."
+     *
+     * The patch appends a ninth entry to the jump table at 0x56AFA4 and widens
+     * the switch bound at 0x56AAC5 from 7 to 8. Only reachable with the `uap
+     * fixes` switch on - use `follower_ui_command_count` rather than
+     * `FOLLOWER_UI_COMMAND_COUNT` for anything that must respect it.
+     */
+    FOLLOWER_UI_COMMAND_SCHEMATICS = FOLLOWER_UI_COMMAND_COUNT,
+    FOLLOWER_UI_UAP_COMMAND_COUNT,
 } FollowerUiCommand;
 
 /**
@@ -88,10 +104,10 @@ typedef enum FollowerUiButton {
 #define FOLLOWER_UI_LOW_HP_THRESHOLD 20
 
 /**
- * Poison level at or above which the poisoned health bar art is used instead
- * of the normal one.
+ * Poison level above which the poisoned health bar art is used instead of the
+ * normal one.
  */
-#define FOLLOWER_UI_POISON_LEVEL_THRESHOLD 20
+#define FOLLOWER_UI_POISON_LEVEL_THRESHOLD 0
 
 /**
  * "flare12font.art"
@@ -153,6 +169,13 @@ typedef enum FollowerUiButton {
  */
 #define FOLLOWER_UI_DROP_DOWN_MENU_ART 826
 
+/**
+ * UAP (0x56A4DB): the taller menu background that fits nine entries, used in
+ * place of `FOLLOWER_UI_DROP_DOWN_MENU_ART` once "Schematics" is present. The
+ * art itself ships in UAP's archives.
+ */
+#define FOLLOWER_UI_UAP_DROP_DOWN_MENU_ART 850
+
 static void follower_ui_create(int index);
 static bool follower_ui_message_filter(TigMessage* msg);
 static void follower_ui_drop_down_menu_create(int index);
@@ -163,6 +186,42 @@ static void follower_ui_toggle(void);
 static void update_toggle_button_visibility(void);
 static void update_scroll_buttons_visibility(void);
 static void follower_ui_drop_down_menu_refresh(int highlighted_cmd);
+
+/**
+ * The number of commands the drop-down context menu offers.
+ *
+ * UAP (0x56AAC5, 0x56B0D8, 0x56BA7E) raises every bound that walks the command
+ * list from eight to nine.
+ *
+ * NOTE: UAP does not raise all of them. The three scan loops inside
+ * `follower_ui_message_filter` (0x56AA2F, 0x56AA4B, 0x56AAAD) keep comparing
+ * the walking pointer against 0x67BC50, the end of the array's *old* home,
+ * even though their start pointers were repointed to the relocated array at
+ * 0x59ED26. Any button that is not a menu entry therefore sends the patched
+ * build scanning ~226,000 dwords of .data before giving up, and a stale dword
+ * that happens to equal the button handle reports a bogus command index. Not
+ * reproduced here - the over-scan has no meaning against a real C array, and
+ * the intended bound is unambiguous from the menu-building loop at 0x56B0D8,
+ * which UAP did update to 0x59ED4A (nine entries).
+ */
+static int follower_ui_command_count(void)
+{
+    return uap_fixes_enabled()
+        ? FOLLOWER_UI_UAP_COMMAND_COUNT
+        : FOLLOWER_UI_COMMAND_COUNT;
+}
+
+/**
+ * The background art for the drop-down context menu.
+ *
+ * UAP (0x56A4DB, 0x56B982) swaps in a taller frame to fit the ninth entry.
+ */
+static int follower_ui_drop_down_menu_art(void)
+{
+    return uap_fixes_enabled()
+        ? FOLLOWER_UI_UAP_DROP_DOWN_MENU_ART
+        : FOLLOWER_UI_DROP_DOWN_MENU_ART;
+}
 
 /**
  * Defines content frames for buttons managed by follower UI.
@@ -255,7 +314,7 @@ static TigRect follower_ui_drop_down_menu_rects[8];
  *
  * 0x67BC08
  */
-static FollowerInfo* follower_ui_followers;
+static ObjectRef* follower_ui_followers;
 
 /**
  * Index into `follower_ui_followers` of the first follower shown in the
@@ -309,9 +368,16 @@ static mes_file_handle_t follower_ui_mes_file;
  * Button handles for the invisible hit-test buttons within the drop-down
  * context menu, one per `FollowerUiCommand` entry.
  *
+ * Sized for UAP's ninth command so the switch can be flipped at runtime; only
+ * `follower_ui_command_count` entries are ever populated. The original array
+ * is exactly eight handles wide, which is why UAP cannot grow it in place -
+ * `follower_ui_subordinate_obj` sits immediately after it at 0x67BC50 - and
+ * instead relocates the whole array to 0x59ED26, spare bytes in the middle of
+ * an obj.c debug string.
+ *
  * 0x67BC30
  */
-static tig_button_handle_t follower_ui_drop_menu_item_buttons[FOLLOWER_UI_COMMAND_COUNT];
+static tig_button_handle_t follower_ui_drop_menu_item_buttons[FOLLOWER_UI_UAP_COMMAND_COUNT];
 
 /**
  * Object handle of the follower targeted by the most recent right-click or
@@ -394,7 +460,9 @@ bool follower_ui_init(GameInitInfo* init_info)
     }
 
     // Determine the drop-down menu dimensions from the background art.
-    tig_art_interface_id_create(FOLLOWER_UI_DROP_DOWN_MENU_ART, 0, 0, 0, &art_id);
+    // UAP (0x56A4DB): art 826 becomes 850 when the ninth "Schematics" command
+    // is enabled; `follower_ui_drop_down_menu_art()` implements that switch.
+    tig_art_interface_id_create(follower_ui_drop_down_menu_art(), 0, 0, 0, &art_id);
     tig_art_frame_data(art_id, &art_frame_data);
 
     // Each slot's drop-down opens immediately to the right of that slot.
@@ -408,7 +476,7 @@ bool follower_ui_init(GameInitInfo* init_info)
     follower_ui_followers_capacity = FOLLOWER_UI_FOLLOWERS_INITIAL_CAPACITY;
     follower_ui_followers_count = 0;
     follower_ui_top_index = 0;
-    follower_ui_followers = (FollowerInfo*)MALLOC(sizeof(*follower_ui_followers) * follower_ui_followers_capacity);
+    follower_ui_followers = (ObjectRef*)MALLOC(sizeof(*follower_ui_followers) * follower_ui_followers_capacity);
 
     // Create white font for normal menu items.
     font_desc.flags = 0;
@@ -529,6 +597,17 @@ void follower_ui_exit(void)
     }
 
     FREE(follower_ui_followers);
+    // FIX: the original frees the list and keeps the pointer and the count
+    // (0x56A851 frees 0x67BC08; nothing clears it or 0x67BC58), so anything
+    // that refreshes the follower bar after the UI has gone walks freed
+    // memory and writes into it through `object_ref_validate`. The game's
+    // own shutdown does exactly that: `gamelib_exit` runs after
+    // `gameuilib_exit`, and clearing the map interrupts a summoner's
+    // maintained spell, whose fatigue charge refreshes the bar. Silent on the
+    // original's heap; on Linux glibc aborts at exit. Found 2026-10-04 by
+    // ASan, after a fight with a summoning caster on the Rebalance Range.
+    follower_ui_followers = NULL;
+    follower_ui_followers_count = 0;
 
     if (follower_ui_drop_down_menu_window != TIG_WINDOW_HANDLE_INVALID) {
         follower_ui_drop_down_menu_destroy();
@@ -660,7 +739,7 @@ bool follower_ui_message_filter(TigMessage* msg)
             switch (msg->data.button.state) {
             case TIG_BUTTON_STATE_MOUSE_INSIDE:
                 // Highlight the command entry the cursor is over.
-                for (index = 0; index < FOLLOWER_UI_COMMAND_COUNT; index++) {
+                for (index = 0; index < follower_ui_command_count(); index++) {
                     if (msg->data.button.button_handle == follower_ui_drop_menu_item_buttons[index]) {
                         follower_ui_drop_down_menu_refresh(index);
                         return true;
@@ -669,7 +748,7 @@ bool follower_ui_message_filter(TigMessage* msg)
                 return false;
             case TIG_BUTTON_STATE_MOUSE_OUTSIDE:
                 // Remove highlighting when cursor leaves a command entry.
-                for (index = 0; index < FOLLOWER_UI_COMMAND_COUNT; index++) {
+                for (index = 0; index < follower_ui_command_count(); index++) {
                     if (msg->data.button.button_handle == follower_ui_drop_menu_item_buttons[index]) {
                         follower_ui_drop_down_menu_refresh(-1);
                         return true;
@@ -678,7 +757,7 @@ bool follower_ui_message_filter(TigMessage* msg)
                 return false;
             case TIG_BUTTON_STATE_RELEASED:
                 // Execute the clicked command, then close the menu.
-                for (index = 0; index < FOLLOWER_UI_COMMAND_COUNT; index++) {
+                for (index = 0; index < follower_ui_command_count(); index++) {
                     if (msg->data.button.button_handle == follower_ui_drop_menu_item_buttons[index]) {
                         follower_ui_drop_down_menu_destroy();
                         switch (index) {
@@ -695,7 +774,21 @@ bool follower_ui_message_filter(TigMessage* msg)
                             }
                             break;
                         case FOLLOWER_UI_COMMAND_CHARACTER_SHEET:
-                            charedit_open(follower_ui_subordinate_obj, CHAREDIT_MODE_PASSIVE);
+                            // UAP (0x56AB73): "You can now disable your party
+                            // members auto-level scheme and distribute their
+                            // character points yourself if you so desire." The
+                            // patch opens the follower's sheet in the editable
+                            // mode instead of the read-only one.
+                            charedit_open(follower_ui_subordinate_obj,
+                                uap_fixes_enabled()
+                                    ? CHAREDIT_MODE_ACTIVE
+                                    : CHAREDIT_MODE_PASSIVE);
+                            break;
+                        case FOLLOWER_UI_COMMAND_SCHEMATICS:
+                            // UAP (0x56AAE5): the ninth command. Same
+                            // (subordinate, commander) argument order the
+                            // dialog option uses.
+                            schematic_ui_toggle(follower_ui_subordinate_obj, follower_ui_commander_obj);
                             break;
                         case FOLLOWER_UI_COMMAND_WAIT:
                             // Mind-controlled followers cannot be ordered to wait.
@@ -711,6 +804,9 @@ bool follower_ui_message_filter(TigMessage* msg)
                             if (mes_search(follower_ui_mes_file, &mes_file_entry)) {
                                 object_examine(follower_ui_subordinate_obj, follower_ui_commander_obj, str);
                                 snprintf(bcast.str, sizeof(bcast.str), "%s %s", str, mes_file_entry.str);
+                                // CE (card MI1, IN-3): the order goes out as a
+                                // broadcast, which no replay records.
+                                tig_debug_printf("Follower: ordered \"%s\"\n", bcast.str);
                                 broadcast_msg(follower_ui_commander_obj, &bcast);
                             }
                             break;
@@ -727,7 +823,10 @@ bool follower_ui_message_filter(TigMessage* msg)
             case TIG_MESSAGE_MOUSE_RIGHT_BUTTON_UP:
                 // Any click outside a command button closes the menu.
                 follower_ui_drop_down_menu_destroy();
-                break;
+                // FIX (porting bug #214): the click that closes the menu is
+                // consumed (0x56AC5D `mov eax,1` after the destroy); CE let it
+                // through to the window underneath.
+                return true;
             default:
                 break;
             }
@@ -749,10 +848,10 @@ bool follower_ui_message_filter(TigMessage* msg)
             for (index = 0; index < FOLLOWER_UI_SLOTS; index++) {
                 if (msg->data.button.button_handle == follower_ui_buttons[index]) {
                     follower_ui_commander_obj = player_get_local_pc_obj();
-                    sub_444130(&follower_ui_followers[follower_ui_top_index + index]);
+                    object_ref_validate(&follower_ui_followers[follower_ui_top_index + index]);
                     follower_ui_subordinate_obj = follower_ui_followers[follower_ui_top_index + index].obj;
                     if (follower_ui_subordinate_obj != OBJ_HANDLE_NULL) {
-                        sub_57CD60(follower_ui_commander_obj, follower_ui_subordinate_obj, str);
+                        tb_ui_build_examine_text(follower_ui_commander_obj, follower_ui_subordinate_obj, str);
                         intgame_examine_object(follower_ui_commander_obj, follower_ui_subordinate_obj, str);
                         object_hover_obj_set(follower_ui_subordinate_obj);
                     }
@@ -761,8 +860,11 @@ bool follower_ui_message_filter(TigMessage* msg)
             }
             return false;
         case TIG_BUTTON_STATE_MOUSE_OUTSIDE:
-            // Clear the message window when the cursor leaves any button.
-            for (index = 0; index < FOLLOWER_UI_BUTTON_COUNT; index++) {
+            // Clear the message window when the cursor leaves a portrait.
+            // FIX (porting bug #214): only the six portrait buttons
+            // (0x56ACBA `cmp eax,0x67BB50`), as the hover branch has it; CE
+            // cleared it for the toggle and scroll buttons too.
+            for (index = 0; index < FOLLOWER_UI_BUTTON_TOGGLE; index++) {
                 if (msg->data.button.button_handle == follower_ui_buttons[index]) {
                     intgame_message_window_clear();
                     object_hover_obj_set(OBJ_HANDLE_NULL);
@@ -797,9 +899,9 @@ bool follower_ui_message_filter(TigMessage* msg)
             // Left-click on a portrait slot.
             for (index = 0; index < FOLLOWER_UI_BUTTON_COUNT; index++) {
                 if (msg->data.button.button_handle == follower_ui_buttons[index]) {
-                    sub_444130(&follower_ui_followers[follower_ui_top_index + index]);
+                    object_ref_validate(&follower_ui_followers[follower_ui_top_index + index]);
                     target_descriptor_set_obj(&td, follower_ui_followers[follower_ui_top_index + index].obj);
-                    sub_54EA80(&td);
+                    intgame_apply_mode_to_target(&td);
                     return true;
                 }
             }
@@ -849,7 +951,7 @@ void follower_ui_drop_down_menu_create(int index)
 
     follower_ui_commander_obj = player_get_local_pc_obj();
 
-    sub_444130(&(follower_ui_followers[follower_ui_top_index + index]));
+    object_ref_validate(&(follower_ui_followers[follower_ui_top_index + index]));
     follower_ui_subordinate_obj = follower_ui_followers[follower_ui_top_index + index].obj;
 
     window_data.flags = 0;
@@ -875,7 +977,11 @@ void follower_ui_drop_down_menu_create(int index)
     button_data.height = follower_ui_drop_down_menu_entry_rect.height;
     button_data.window_handle = follower_ui_drop_down_menu_window;
 
-    for (cmd = 0; cmd < FOLLOWER_UI_COMMAND_COUNT; cmd++) {
+    // UAP (0x56B0BB, 0x56B0D8): the patched binary relocates the button
+    // array to 0x59ED26 and walks it as nine entries. CE's array is already
+    // sized for the ninth command and `follower_ui_command_count()` supplies
+    // the UAP-aware bound, so no address-level relocation is needed.
+    for (cmd = 0; cmd < follower_ui_command_count(); cmd++) {
         tig_button_create(&button_data, &(follower_ui_drop_menu_item_buttons[cmd]));
         button_data.y += FOLLOWER_UI_DROP_DOWN_MENU_ENTRY_HEIGHT;
     }
@@ -1013,7 +1119,7 @@ void follower_ui_update(void)
             break;
         }
 
-        sub_444130(&(follower_ui_followers[follower_ui_top_index + index]));
+        object_ref_validate(&(follower_ui_followers[follower_ui_top_index + index]));
 
         follower_obj = follower_ui_followers[follower_ui_top_index + index].obj;
         if (follower_obj == OBJ_HANDLE_NULL) {
@@ -1040,6 +1146,9 @@ void follower_ui_update(void)
 
         // Draw health bar.
         hp_percent = 100 * object_hp_current(follower_obj) / object_hp_max(follower_obj);
+        // FIX (porting bug #208): any poison shows the poisoned bar
+        // (0x56B40C `test eax,eax; jle` to the normal art), as the player's
+        // bar has it; CE switched only above 20.
         if (stat_level_get(follower_obj, STAT_POISON_LEVEL) > FOLLOWER_UI_POISON_LEVEL_THRESHOLD) {
             follower_ui_draw(follower_ui_windows[index], FOLLOWER_UI_POISON_BAR_ART, 3, 39, hp_percent, 100);
         } else {
@@ -1195,14 +1304,14 @@ void follower_ui_refresh(void)
     // Grow the followers array if needed.
     if (follower_ui_followers_count > follower_ui_followers_capacity) {
         follower_ui_followers_capacity = follower_ui_followers_count + FOLLOWER_UI_FOLLOWERS_CAPACITY_INCREMENT;
-        follower_ui_followers = (FollowerInfo*)REALLOC(follower_ui_followers, sizeof(*follower_ui_followers) * follower_ui_followers_capacity);
+        follower_ui_followers = (ObjectRef*)REALLOC(follower_ui_followers, sizeof(*follower_ui_followers) * follower_ui_followers_capacity);
     }
 
     // Retrieve followers' safe object handles.
     index = 0;
     node = followers.head;
     while (node != NULL) {
-        sub_4440E0(node->obj, &(follower_ui_followers[index++]));
+        object_ref_init(node->obj, &(follower_ui_followers[index++]));
         node = node->next;
     }
     follower_ui_followers_count = index;
@@ -1301,10 +1410,13 @@ void follower_ui_drop_down_menu_refresh(int highlighted_cmd)
     MesFileEntry mes_file_entry;
     bool enabled;
 
-    follower_ui_draw(follower_ui_drop_down_menu_window, FOLLOWER_UI_DROP_DOWN_MENU_ART, 0, 0, 100, 100);
+    // UAP (0x56B982, 0x56BA7E): art 826 becomes 850 and the command loop
+    // bound widens from eight to nine when "Schematics" is enabled. The two
+    // helpers used here implement both sides of that switch.
+    follower_ui_draw(follower_ui_drop_down_menu_window, follower_ui_drop_down_menu_art(), 0, 0, 100, 100);
 
     rect = follower_ui_drop_down_menu_entry_rect;
-    for (cmd = 0; cmd < FOLLOWER_UI_COMMAND_COUNT; cmd++) {
+    for (cmd = 0; cmd < follower_ui_command_count(); cmd++) {
         mes_file_entry.num = cmd;
         if (mes_search(follower_ui_mes_file, &mes_file_entry)) {
             // Determine whether this command is currently available.

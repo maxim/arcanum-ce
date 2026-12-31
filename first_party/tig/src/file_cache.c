@@ -32,9 +32,9 @@
 static void tig_file_cache_entry_remove(TigFileCache* cache, TigFileCacheItem* entry);
 static bool tig_file_cache_read_contents_into(const char* path, void** data, int* size);
 static bool tig_file_cache_prepare_item(TigFileCache* cache, TigFileCacheItem* item, const char* path);
-static TigFileCacheItem* sub_538D80(TigFileCache* cache);
-static TigFileCacheItem* sub_538D90(TigFileCache* cache);
-static TigFileCacheItem* sub_538E00(TigFileCache* cache);
+static TigFileCacheItem* tig_file_cache_entry_acquire(TigFileCache* cache);
+static TigFileCacheItem* tig_file_cache_entry_acquire_random(TigFileCache* cache);
+static TigFileCacheItem* tig_file_cache_entry_acquire_scan(TigFileCache* cache);
 static void tig_file_cache_shrink(TigFileCache* cache, int size);
 static TigFileCacheEntry* tig_file_cache_acquire_internal(TigFileCache* cache, TigFileCacheItem* item);
 static void tig_file_cache_release_internal(TigFileCache* cache, TigFileCacheItem* entry);
@@ -122,6 +122,26 @@ void tig_file_cache_destroy(TigFileCache* cache)
     FREE(cache);
 }
 
+// NOTE: neither `tig_file_filelength`'s result nor `tig_file_fread`'s is
+// checked, and both are FAITHFUL. Disassembled 2026-08-25 (roadmap P5.3);
+// the original at 0x538BC0 is this and nothing else:
+//
+//   call 0x52fb40      ; tig_file_filelength
+//   mov  [edi], eax    ; *size = it, unchecked
+//   push eax
+//   call 0x58a716      ; malloc, result unchecked
+//   mov  [ecx], eax    ; *data = it
+//   ... push stream, 1, *size, *data
+//   call 0x530640      ; tig_file_fread, result discarded
+//   call 0x530330      ; fclose
+//   mov  eax, 1        ; always true past the fopen
+//
+// The only failure the original reports is `fopen` returning NULL. So a
+// zero-length or unreadable entry yields `MALLOC(0)` or `MALLOC(-1)` and a
+// `true` return in both engines. Recorded rather than guarded: a caller that
+// currently gets garbage would start getting `false`, which is a behaviour
+// change, not a repair.
+//
 // 0x538BC0
 bool tig_file_cache_read_contents_into(const char* path, void** data, int* size)
 {
@@ -183,7 +203,7 @@ TigFileCacheEntry* tig_file_cache_acquire(TigFileCache* cache, const char* path)
     }
 
     if (new_item == NULL) {
-        new_item = sub_538D80(cache);
+        new_item = tig_file_cache_entry_acquire(cache);
         if (new_item == NULL) {
             return &null_entry;
         }
@@ -206,13 +226,13 @@ TigFileCacheEntry* tig_file_cache_acquire(TigFileCache* cache, const char* path)
 }
 
 // 0x538D80
-TigFileCacheItem* sub_538D80(TigFileCache* cache)
+TigFileCacheItem* tig_file_cache_entry_acquire(TigFileCache* cache)
 {
-    return sub_538D90(cache);
+    return tig_file_cache_entry_acquire_random(cache);
 }
 
 // 0x538D90
-TigFileCacheItem* sub_538D90(TigFileCache* cache)
+TigFileCacheItem* tig_file_cache_entry_acquire_random(TigFileCache* cache)
 {
     int attempt;
     int index;
@@ -231,11 +251,64 @@ TigFileCacheItem* sub_538D90(TigFileCache* cache)
         }
     }
 
-    return sub_538E00(cache);
+    return tig_file_cache_entry_acquire_scan(cache);
 }
 
+// FIX: This scans; the original's does not, and the difference is upstream's
+// rather than something introduced here - the body is unchanged from the
+// pristine snapshot, only the name was ours.
+//
+// The original at 0x538E00 loads `esi = cache->items` once and NEVER ADVANCES
+// IT. The loop head is at 0x538E14 and the only pointer that moves is `eax`,
+// which starts as the *cache* and gains 0x18 per iteration while the bound is
+// re-read from `[eax+0x1c]` - past the end of a 0x18-byte TigFileCache. So it
+// tests `items[0]` over and over and returns NULL unless item 0 itself is free.
+//
+// Established by RUNNING it, not by reading it, because a claim this odd
+// deserved better than one disassembly - and it is re-runnable:
+// `harness/emudiff/probe_file_cache_scan.py` asserts the table below and fails
+// loudly if it ever stops reproducing. With a four-item cache built to the
+// layout `tig_file_cache_entry_remove` (0x538AE0) attests - item stride 0x18,
+// `rep stos` of six dwords:
+//
+//   refcounts [1,0,1,1] -> NULL   (a real scan gives items[1])
+//   refcounts [1,1,1,0] -> NULL   (a real scan gives items[3])
+//   refcounts [0,1,1,1] -> items[0]
+//   refcounts [1,1,1,1] -> NULL
+//
+// The control that makes those readable: `tig_file_cache_entry_acquire_random`
+// (0x538D90) on the SAME fixture returns items[1] correctly, so the capacity
+// and items offsets are right and the fault is this loop's alone.
+//
+// Reachable in principle, and NOT reached in practice. `_acquire_random` falls
+// through to here only after 4 * capacity draws all land on held entries; with
+// sound.c's capacity of 20 and exactly one free slot that is (19/20)^80, about
+// 1.6% (computed). But that is conditional on the cache being full, and it is
+// not: a 300-frame instrumented run of Slot0001 on 2026-08-29 acquired **one**
+// cache entry in total, and `_acquire_random`, `_acquire_scan` and
+// `tig_file_cache_shrink` were **never called** - all three are present as
+// symbols in that build, so absent from the census means not called rather than
+// inlined. See `harness/tig_census.py`.
+//
+// One run of one save is not proof of unreachability, and combat with many
+// simultaneous effects would use more of the cache. But nothing observed so far
+// gets near twenty held sounds. When it does happen, the original fails the
+// load and `tig_file_cache_acquire` hands back the static null entry - which per
+// quirk 27 is silence with no error. Here it loads.
+//
+// KEPT, and the divergence is deliberate. zsogg's call, 2026-08-29, on three
+// grounds: the body is unchanged from the pristine snapshot, so this is
+// upstream's divergence rather than one introduced here; matching the original
+// would mean reintroducing a defect that silently drops sounds, to match a build
+// whose author plainly meant this loop to scan; and the path is not reached in a
+// measured run, so bug-compatibility would buy no observable fidelity at all.
+//
+// Recorded rather than hidden - `DIVERGENCES.md`, and quirk 28 in
+// `MODDING-NOTES.md` for the modder-facing half. Still worth raising upstream,
+// which is a separate matter from what this port does.
+//
 // 0x538E00
-TigFileCacheItem* sub_538E00(TigFileCache* cache)
+TigFileCacheItem* tig_file_cache_entry_acquire_scan(TigFileCache* cache)
 {
     int index;
     TigFileCacheItem* entry;
@@ -266,7 +339,7 @@ void tig_file_cache_shrink(TigFileCache* cache, int size)
         tig_file_cache_removed_bytes = 0;
 
         for (attempt = 0; attempt < 4 * cache->capacity; attempt++) {
-            sub_538D90(cache);
+            tig_file_cache_entry_acquire_random(cache);
             if (tig_file_cache_removed_bytes >= size) {
                 break;
             }

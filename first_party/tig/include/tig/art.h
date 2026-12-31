@@ -60,6 +60,11 @@ typedef enum TigArtCritterBodyType {
     TIG_ART_CRITTER_BODY_TYPE_COUNT,
 } TigArtCritterBodyType;
 
+// UAP (0x5B38C4, Race Mod, card RM1): the Orc's body type, one past the
+// last real one. With the Race Mod on, `tig_art_critter_id_body_type_set`
+// turns it into the orc monster art.
+#define TIG_ART_CRITTER_BODY_TYPE_UAP_ORC TIG_ART_CRITTER_BODY_TYPE_COUNT
+
 typedef enum TigArtCritterGender {
     TIG_ART_CRITTER_GENDER_FEMALE,
     TIG_ART_CRITTER_GENDER_MALE,
@@ -405,8 +410,15 @@ typedef struct TigArtBlitInfo {
     /* 0008 */ TigRect* src_rect;
     /* 000C */ TigPalette* palette;
     /* 0010 */ tig_color_t color;
+    // NOTE: Dual-purpose, which is why it is a `uint32_t*` and not a
+    // `tig_color_t[4]`. Under the lerp flags it is a four-entry colour array
+    // copied straight into `TigVideoBufferBlitInfo.lerp_colors` (art.c:619);
+    // under the mask path it is indexed per column as
+    // `&field_14[src_rect.x]` (art.c:3795). Naming it for either role would
+    // misdescribe the other, so it keeps its offset. Named 2026-08-23 only as
+    // far as the evidence goes.
     /* 0014 */ uint32_t* field_14;
-    /* 0018 */ TigRect* field_18;
+    /* 0018 */ TigRect* lerp_rect;
     /* 001C */ uint8_t alpha[4];
     /* 0020 */ TigVideoBuffer* dst_video_buffer;
     /* 0024 */ TigRect* dst_rect;
@@ -417,14 +429,20 @@ typedef bool (*TigArtBlitPaletteAdjustCallback)(tig_art_id_t art_id, TigPaletteM
 
 int tig_art_init(TigInitInfo* init_info);
 void tig_art_exit(void);
+// CE (card HW1): decodes one RLE-encoded frame of `src_size` bytes into at most
+// `dst_size` pixels; the pixels written, or -1 for a malformed frame.
+int tig_art_rle_decode(const uint8_t* src, int src_size, uint8_t* dst, int dst_size);
 void tig_art_ping(void);
 int tig_art_misc_id_create(unsigned int num, unsigned int palette, tig_art_id_t* art_id);
 void tig_art_flush(void);
+void tig_art_uap_fixes_set(bool enabled);
+void tig_art_uap_race_mod_set(bool enabled);
+void tig_art_mirroring_set(bool enabled);
 int tig_art_exists(tig_art_id_t art_id);
 int tig_art_touch(tig_art_id_t art_id);
-void sub_5022B0(TigArtBlitPaletteAdjustCallback callback);
-TigArtBlitPaletteAdjustCallback sub_5022C0(void);
-void sub_5022D0(void);
+void tig_art_blit_palette_adjust_callback_set(TigArtBlitPaletteAdjustCallback callback);
+TigArtBlitPaletteAdjustCallback tig_art_blit_palette_adjust_callback_get(void);
+void tig_art_cache_palettes_rebuild(void);
 int tig_art_blit(TigArtBlitInfo* blit_info);
 int tig_art_type(tig_art_id_t art_id);
 unsigned int tig_art_num_get(tig_art_id_t art_id);
@@ -440,21 +458,21 @@ tig_art_id_t tig_art_id_frame_set(tig_art_id_t art_id, int value);
 tig_art_id_t tig_art_id_flags_set(tig_art_id_t art_id, int value);
 int tig_art_id_palette_get(tig_art_id_t art_id);
 tig_art_id_t tig_art_id_palette_set(tig_art_id_t art_id, int value);
-int sub_502E00(tig_art_id_t art_id);
-int sub_502E50(tig_art_id_t art_id, int x, int y, unsigned int* color_ptr);
-int sub_502FD0(tig_art_id_t art_id, int x, int y);
+int tig_art_palette_check(tig_art_id_t art_id);
+int tig_art_pixel_color_get(tig_art_id_t art_id, int x, int y, unsigned int* color_ptr);
+int tig_art_hit_test(tig_art_id_t art_id, int x, int y);
 int tig_art_anim_data(tig_art_id_t art_id, TigArtAnimData* data);
 int tig_art_frame_data(tig_art_id_t art_id, TigArtFrameData* data);
-int sub_503340(tig_art_id_t art_id, uint8_t* dst, int pitch);
+int tig_art_pixels_copy(tig_art_id_t art_id, uint8_t* dst, int pitch);
 int sub_5033E0(tig_art_id_t art_id, int a2, int a3);
 int tig_art_size(tig_art_id_t art_id, int* width_ptr, int* height_ptr);
-int tig_art_tile_id_create(unsigned int a1, unsigned int a2, unsigned int a3, unsigned int a4, unsigned int a5, unsigned int a6, unsigned int a7, unsigned int a8, tig_art_id_t* art_id_ptr);
+int tig_art_tile_id_create(unsigned int num1, unsigned int num2, unsigned int corners, unsigned int variant, unsigned int type, unsigned int flippable1, unsigned int flippable2, unsigned int palette, tig_art_id_t* art_id_ptr);
 int tig_art_tile_id_num1_get(tig_art_id_t art_id);
 int tig_art_tile_id_num2_get(tig_art_id_t art_id);
-int sub_503700(tig_art_id_t art_id);
-tig_art_id_t sub_503740(tig_art_id_t art_id, int value);
-int sub_5037B0(tig_art_id_t art_id);
-tig_art_id_t sub_503800(tig_art_id_t art_id, int value);
+int tig_art_tile_id_corners_get(tig_art_id_t art_id);
+tig_art_id_t tig_art_tile_id_corners_set(tig_art_id_t art_id, int value);
+int tig_art_tile_id_variant_get(tig_art_id_t art_id);
+tig_art_id_t tig_art_tile_id_variant_set(tig_art_id_t art_id, int value);
 int tig_art_tile_id_type_get(tig_art_id_t art_id);
 int tig_art_tile_id_flippable_get(tig_art_id_t art_id);
 int tig_art_tile_id_flippable1_get(tig_art_id_t art_id);
@@ -503,9 +521,9 @@ tig_art_id_t tig_art_item_id_destroyed_set(tig_art_id_t art_id, int value);
 int tig_art_container_id_create(unsigned int num, int type, unsigned int frame, int rotation, unsigned int a5, tig_art_id_t* art_id_ptr);
 int tig_art_container_id_type_get(tig_art_id_t art_id);
 int tig_art_light_id_create(unsigned int num, unsigned int frame, unsigned int rotation, int a4, tig_art_id_t* art_id_ptr);
-int sub_504700(tig_art_id_t art_id);
-tig_art_id_t sub_504730(tig_art_id_t art_id, int rotation);
-int sub_504790(tig_art_id_t art_id);
+int tig_art_light_id_rotation_get(tig_art_id_t art_id);
+tig_art_id_t tig_art_light_id_rotation_set(tig_art_id_t art_id, int rotation);
+int tig_art_light_id_rotation_extended_get(tig_art_id_t art_id);
 int tig_art_roof_id_create(unsigned int num, int piece, unsigned int fill, unsigned int fade, tig_art_id_t* art_id_ptr);
 int tig_art_roof_id_piece_get(tig_art_id_t art_id);
 tig_art_id_t tig_art_roof_id_piece_set(tig_art_id_t art_id, int piece);
@@ -525,7 +543,7 @@ tig_art_id_t tig_art_eye_candy_id_translucency_set(tig_art_id_t art_id, int valu
 int tig_art_eye_candy_id_scale_get(tig_art_id_t art_id);
 tig_art_id_t tig_art_eye_candy_id_scale_set(tig_art_id_t art_id, int value);
 int tig_art_id_flags_get(tig_art_id_t art_id);
-void sub_505000(tig_art_id_t art_id, TigPalette* src_palette, TigPalette* dst_palette);
+void tig_art_palette_adjust(tig_art_id_t art_id, TigPalette* src_palette, TigPalette* dst_palette);
 void tig_art_cache_set_video_memory_fullness(int fullness);
 tig_art_id_t tig_art_id_reset(tig_art_id_t art_id);
 

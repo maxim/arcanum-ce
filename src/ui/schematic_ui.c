@@ -12,6 +12,7 @@
 #include "game/proto.h"
 #include "game/snd.h"
 #include "game/tech.h"
+#include "game/uap.h"
 #include "ui/intgame.h"
 #include "ui/tb_ui.h"
 
@@ -44,7 +45,7 @@ typedef enum SchematicUiReadiness {
     SCHEMATIC_UI_READINESS_COUNT,
 } SchematicUiReadiness;
 
-static void sub_56D0D0(void);
+static void schematic_ui_state_reset(void);
 static void schematic_ui_create(void);
 static void schematic_ui_destroy(void);
 static bool schematic_ui_message_filter(TigMessage* msg);
@@ -432,7 +433,7 @@ bool schematic_ui_init(GameInitInfo* init_info)
     schematic_ui_initialized = true;
     schematic_ui_primary_obj = OBJ_HANDLE_NULL;
     schematic_ui_secondary_obj = OBJ_HANDLE_NULL;
-    sub_56D0D0();
+    schematic_ui_state_reset();
 
     return true;
 }
@@ -468,11 +469,11 @@ void schematic_ui_reset(void)
 {
     schematic_ui_primary_obj = OBJ_HANDLE_NULL;
     schematic_ui_secondary_obj = OBJ_HANDLE_NULL;
-    sub_56D0D0();
+    schematic_ui_state_reset();
 }
 
 // 0x56D0D0
-void sub_56D0D0(void)
+void schematic_ui_state_reset(void)
 {
     schematic_ui_readiness = SCHEMATIC_UI_READINESS_NO_ITEMS;
 
@@ -528,7 +529,7 @@ void schematic_ui_toggle(int64_t primary_obj, int64_t secondary_obj)
 
     // Reset state for NPCs.
     if (obj_field_int32_get(primary_obj, OBJ_F_TYPE) == OBJ_TYPE_NPC) {
-        sub_56D0D0();
+        schematic_ui_state_reset();
     }
 
     // Initialize number of known schematics. The number of found schematics is
@@ -656,7 +657,10 @@ void schematic_ui_create(void)
     // Enable the PC lens.
     pc_lens.window_handle = schematic_ui_window;
     pc_lens.rect = &schematic_ui_pc_lens_rect;
-    tig_art_interface_id_create(231, 0, 0, 0, &(pc_lens.art_id));
+
+    // UAP (0x56D47E): art 367 instead of 231 - see the note in
+    // `written_ui_create` for the family.
+    tig_art_interface_id_create(uap_fixes_enabled() ? 367 : 231, 0, 0, 0, &(pc_lens.art_id));
     intgame_pc_lens_do(PC_LENS_MODE_PASSTHROUGH, &pc_lens);
 
     // Play sound effect for opening the UI.
@@ -719,7 +723,7 @@ bool schematic_ui_message_filter(TigMessage* msg)
             // Check mouse hover over "component 1" button.
             if (msg->data.button.button_handle == schematic_ui_component1_button) {
                 if (schematic_ui_component1_obj != OBJ_HANDLE_NULL) {
-                    sub_57CCF0(schematic_ui_secondary_obj, schematic_ui_component1_obj);
+                    tb_ui_examine_object(schematic_ui_secondary_obj, schematic_ui_component1_obj);
                 }
                 return true;
             }
@@ -727,7 +731,7 @@ bool schematic_ui_message_filter(TigMessage* msg)
             // Check mouse hover over "component 2" button.
             if (msg->data.button.button_handle == schematic_ui_component2_button) {
                 if (schematic_ui_component2_obj != OBJ_HANDLE_NULL) {
-                    sub_57CCF0(schematic_ui_secondary_obj, schematic_ui_component2_obj);
+                    tb_ui_examine_object(schematic_ui_secondary_obj, schematic_ui_component2_obj);
                 }
                 return true;
             }
@@ -934,7 +938,7 @@ int tech_from_schematic(int schematic)
     // field (`OBJ_F_ITEM_DISCIPLINE`).
     if (schematic >= 4000) {
         schematic_ui_info_get(schematic, &schematic_info);
-        obj = sub_4685A0(schematic_info.prod[0]);
+        obj = proto_get_by_description(schematic_info.prod[0]);
         return obj_field_int32_get(obj, OBJ_F_ITEM_DISCIPLINE);
     }
 
@@ -1167,7 +1171,7 @@ void schematic_ui_redraw(void)
     tig_font_pop();
 
     // Draw tech discipline icon.
-    obj = sub_4685A0(schematic_info.prod[0]);
+    obj = proto_get_by_description(schematic_info.prod[0]);
     icon[0] = (char)obj_field_int32_get(obj, OBJ_F_ITEM_DISCIPLINE) + '0';
     icon[1] = '\0';
 
@@ -1239,14 +1243,14 @@ void schematic_ui_draw_component(int ingr, SchematicInfo* schematic_info, bool* 
     // Check availability of the required item.
     if (ingr == 0) {
         for (index = 0; index < 3; index++) {
-            item_obj = sub_4685A0(schematic_info->item1[index]);
-            if (sub_462540(schematic_ui_primary_obj, item_obj, 0x7) != OBJ_HANDLE_NULL) {
+            item_obj = proto_get_by_description(schematic_info->item1[index]);
+            if (item_find_by_proto(schematic_ui_primary_obj, item_obj, 0x7) != OBJ_HANDLE_NULL) {
                 break;
             }
         }
 
         if (index == 3) {
-            item_obj = sub_4685A0(schematic_info->item1[0]);
+            item_obj = proto_get_by_description(schematic_info->item1[0]);
             *have_item = false;
         } else {
             *have_item = true;
@@ -1255,14 +1259,14 @@ void schematic_ui_draw_component(int ingr, SchematicInfo* schematic_info, bool* 
         schematic_ui_component1_obj = item_obj;
     } else {
         for (index = 0; index < 3; index++) {
-            item_obj = sub_4685A0(schematic_info->item2[index]);
-            if (sub_462540(schematic_ui_primary_obj, item_obj, 0x7) != OBJ_HANDLE_NULL) {
+            item_obj = proto_get_by_description(schematic_info->item2[index]);
+            if (item_find_by_proto(schematic_ui_primary_obj, item_obj, 0x7) != OBJ_HANDLE_NULL) {
                 break;
             }
         }
 
         if (index == 3) {
-            item_obj = sub_4685A0(schematic_info->item2[0]);
+            item_obj = proto_get_by_description(schematic_info->item2[0]);
             *have_item = false;
         } else {
             *have_item = true;
@@ -1274,6 +1278,11 @@ void schematic_ui_draw_component(int ingr, SchematicInfo* schematic_info, bool* 
     // Check expertise for the component's tech discipline.
     tech = obj_field_int32_get(item_obj, OBJ_F_ITEM_DISCIPLINE);
     complexity = -obj_field_int32_get(item_obj, OBJ_F_ITEM_MAGIC_TECH_COMPLEXITY);
+    // CE (`schematic second discipline cap`): outside the schematic's own
+    // discipline the requirement may be capped; the score drawn below is the
+    // requirement checked.
+    complexity = tech_component_level_required(tech,
+        tech_from_schematic(schematic_ui_current_id()), complexity);
     *have_expertise = tech_degree_level_get(schematic_ui_primary_obj, tech) >= complexity;
 
     // Draw component background based on expertise and item availability.
@@ -1434,8 +1443,8 @@ bool schematic_ui_process(int schematic, int64_t primary_obj, int64_t secondary_
 
     // Find available item for component 1.
     for (ingridient1 = 0; ingridient1 < 3; ingridient1++) {
-        obj = sub_4685A0(info.item1[ingridient1]);
-        ingridient1_obj = sub_462540(primary_obj, obj, 0x7);
+        obj = proto_get_by_description(info.item1[ingridient1]);
+        ingridient1_obj = item_find_by_proto(primary_obj, obj, 0x7);
         if (ingridient1_obj != OBJ_HANDLE_NULL) {
             break;
         }
@@ -1446,8 +1455,8 @@ bool schematic_ui_process(int schematic, int64_t primary_obj, int64_t secondary_
 
     // Find available item for component 2.
     for (ingridient2 = 0; ingridient2 < 3; ingridient2++) {
-        obj = sub_4685A0(info.item2[ingridient2]);
-        ingridient2_obj = sub_462540(primary_obj, obj, 0x7);
+        obj = proto_get_by_description(info.item2[ingridient2]);
+        ingridient2_obj = item_find_by_proto(primary_obj, obj, 0x7);
         if (ingridient2_obj != OBJ_HANDLE_NULL) {
             break;
         }
@@ -1469,7 +1478,10 @@ bool schematic_ui_process(int schematic, int64_t primary_obj, int64_t secondary_
         item_ammo_transfer(primary_obj,
             OBJ_HANDLE_NULL,
             1,
-            obj_field_int32_get(ingridient1_obj, OBJ_F_AMMO_QUANTITY),
+            // FIX (porting bug #121): the ammunition TYPE (0x56E86B
+            // `push $0x8f`, field 143); CE passed the quantity field. Read only
+            // when ammunition goes to an object, so it had no effect here.
+            obj_field_int32_get(ingridient1_obj, OBJ_F_AMMO_TYPE),
             ingridient1_obj);
     } else {
         object_destroy(ingridient1_obj);
@@ -1480,7 +1492,8 @@ bool schematic_ui_process(int schematic, int64_t primary_obj, int64_t secondary_
         item_ammo_transfer(primary_obj,
             OBJ_HANDLE_NULL,
             1,
-            obj_field_int32_get(ingridient2_obj, OBJ_F_AMMO_QUANTITY),
+            // FIX (porting bug #121): as for the first component.
+            obj_field_int32_get(ingridient2_obj, OBJ_F_AMMO_TYPE),
             ingridient2_obj);
     } else {
         object_destroy(ingridient2_obj);
@@ -1488,7 +1501,7 @@ bool schematic_ui_process(int schematic, int64_t primary_obj, int64_t secondary_
 
     // Create final product items.
     for (qty = 0; qty < info.qty; qty++) {
-        if (!object_create(sub_4685A0(prod), loc, &prod_obj)) {
+        if (!object_create(proto_get_by_description(prod), loc, &prod_obj)) {
             return false;
         }
 
@@ -1563,9 +1576,9 @@ void schematic_ui_learned_schematic_component_names(int tech, int degree, char* 
 
     schematic_ui_info_get(tech_schematic_get(tech, degree), &schematic_info);
 
-    obj = sub_4685A0(schematic_info.item1[0]);
+    obj = proto_get_by_description(schematic_info.item1[0]);
     object_examine(obj, obj, item1);
 
-    obj = sub_4685A0(schematic_info.item2[0]);
+    obj = proto_get_by_description(schematic_info.item2[0]);
     object_examine(obj, obj, item2);
 }

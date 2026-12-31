@@ -61,9 +61,12 @@ static bool invensource_editor;
 static char invensource_error[256];
 
 /**
+ * Skips the editor's error message box in show_error. Set only by an
+ * uncalled setter at 0x4BF380 that CE does not carry, so always false.
+ *
  * 0x5FC62C
  */
-static bool dword_5FC62C;
+static bool invensource_error_box_suppressed;
 
 /**
  * Flag indicating whether the inventory source system is initialized.
@@ -167,8 +170,21 @@ void invensource_exit(void)
 void invensource_get_id_list(int id, InvenSourceSet* set)
 {
     if (invensource_initialized) {
-        // TODO: Since `id` is 1-based, `id < invensource_num_sets` looks wrong.
-        if (id > 0 && id < invensource_num_sets) {
+        // FIX (porting bug #12): Was `id < invensource_num_sets`, which
+        // drops the last set.
+        //
+        // Ids are 1-based and `invensource_num_sets` is the entry count
+        // (`mes_entries_count`), so the valid range is 1..count inclusive. The
+        // original bounds it that way at 0x4BF5E4:
+        //
+        //     cmp DWORD PTR ds:0x5FC524, eax   ; invensource_num_sets vs id
+        //     jl  0x4BF619                     ; error iff num_sets < id
+        //
+        // The strict `<` made the highest-numbered source unreachable, so any
+        // critter or container whose OBJ_F_*_INVENTORY_SOURCE named it restocked
+        // empty and logged a range error: set 123 "Multi-Magic(Dark)" on stock
+        // data, 124 "General(sm-fem)PC" under UAP.
+        if (id > 0 && id <= invensource_num_sets) {
             *set = invensource_sets[id - 1].set;
             return;
         }
@@ -365,7 +381,7 @@ bool parse_invensource_entry(MesFileEntry* mes_file_entry, char* str)
             }
 
             // Validate prototype object.
-            obj = sub_4685A0(basic_prototype);
+            obj = proto_get_by_description(basic_prototype);
             if (!obj_handle_is_valid(obj)) {
                 snprintf(invensource_error, sizeof(invensource_error),
                     "Error: Can't get valid handle for prototype in [%s]: set %d, entry %d, basic prototype %d\n",
@@ -463,7 +479,7 @@ bool parse_invensourcebuy_entry(MesFileEntry* mes_file_entry, char* str)
         }
 
         // Validate prototype object.
-        obj = sub_4685A0(basic_prototype);
+        obj = proto_get_by_description(basic_prototype);
         if (!obj_handle_is_valid(obj)) {
             snprintf(invensource_error, sizeof(invensource_error),
                 "Error: Can't get valid handle for prototype in [%s]: set %d, entry %d, basic prototype %d\n",
@@ -493,7 +509,7 @@ void show_error(const char* msg)
 {
     tig_debug_println(msg);
 
-    if (!dword_5FC62C && invensource_editor) {
+    if (!invensource_error_box_suppressed && invensource_editor) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error", msg, NULL);
     }
 }

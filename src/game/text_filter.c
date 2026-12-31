@@ -24,7 +24,7 @@ static bool text_filter_sleeping_validate(int64_t obj);
 static void text_filter_sleeping_process(const char* src, char** dst);
 
 // 0x5BCEB8
-static TextFilterInfo stru_5BCEB8[] = {
+static TextFilterInfo text_filters[] = {
     {
         "sleeping",
         text_filter_sleeping_validate,
@@ -44,14 +44,17 @@ static char* text_filter_sleeping_replacement_str;
 // 0x603DDC
 static size_t text_filter_sleeping_replacement_length;
 
+// 0x603DE0
+static size_t text_filter_sleeping_replacement_index;
+
 // 0x4F67D0
 bool text_filter_init(void)
 {
     int index;
 
-    for (index = 0; stru_5BCEB8[index].name != NULL; index++) {
-        if (!stru_5BCEB8[index].init()) {
-            tig_debug_printf("TextFilter: module %s(%d) failed initialization.\n", stru_5BCEB8[index].name, index);
+    for (index = 0; text_filters[index].name != NULL; index++) {
+        if (!text_filters[index].init()) {
+            tig_debug_printf("TextFilter: module %s(%d) failed initialization.\n", text_filters[index].name, index);
             return false;
         }
     }
@@ -64,8 +67,8 @@ void text_filter_exit(void)
 {
     int index;
 
-    for (index = 0; stru_5BCEB8[index].name != NULL; index++) {
-        stru_5BCEB8[index].exit();
+    for (index = 0; text_filters[index].name != NULL; index++) {
+        text_filters[index].exit();
     }
 }
 
@@ -74,9 +77,9 @@ bool text_filter_process(int64_t obj, const char* src, char** dst)
 {
     int index;
 
-    for (index = 0; stru_5BCEB8[index].name != NULL; index++) {
-        if (stru_5BCEB8[index].validate(obj)) {
-            stru_5BCEB8[index].process(src, dst);
+    for (index = 0; text_filters[index].name != NULL; index++) {
+        if (text_filters[index].validate(obj)) {
+            text_filters[index].process(src, dst);
             return true;
         }
     }
@@ -86,15 +89,24 @@ bool text_filter_process(int64_t obj, const char* src, char** dst)
 }
 
 // 0x4F6920
-void sub_4F6920(void)
+// NOTE: Unreferenced in both binaries. Presumably the state init of a second
+// text filter that never shipped - the text_filters table only ever held
+// "sleeping". Zeroes the filter's string-list pointers.
+void text_filter_state_clear(int** state)
 {
-    // TODO: Incomplete.
+    state[0] = NULL;
+    state[1] = NULL;
 }
 
 // 0x4F69B0
-void sub_4F69B0(void)
+// NOTE: Unreferenced in both binaries; the exit counterpart of
+// text_filter_state_clear for the unshipped second filter. Frees the first
+// pointer if set.
+void text_filter_state_release(int** state)
 {
-    // TODO: Incomplete.
+    if (state[0] != NULL) {
+        FREE(state[0]);
+    }
 }
 
 // 0x4F69D0
@@ -106,7 +118,7 @@ bool text_filter_sleeping_init(void)
 
     if (!mes_load(TEXT_FILTER_SLEEP_MES_FILE_NAME, &mes_file)) {
         tig_debug_printf("text_filter_sleeping_init: ERROR: couldn't load message file: %s!\n", TEXT_FILTER_SLEEP_MES_FILE_NAME);
-        exit(EXIT_SUCCESS); // FIXME: Should be `EXIT_FAILURE`.
+        exit(EXIT_SUCCESS); // NOTE: Verified at 0x4F6A01/0x4F6A03 - original calls exit(0), i.e. EXIT_SUCCESS.
     }
 
     text_filter_sleeping_strings = (char**)CALLOC(sizeof(*text_filter_sleeping_strings), capacity);
@@ -160,9 +172,70 @@ bool text_filter_sleeping_validate(int64_t obj)
     return critter_is_unconscious(obj) || critter_is_sleeping(obj);
 }
 
+// FIX (porting bug #322): the sleeper mumbles - each letter becomes the next
+// character of the replacement line, except where one of the protected
+// strings matches, which is kept (0x4f6bb0: the alpha test at 0x4f6be3, the
+// case-folded match at 0x4f6c20-0x4f6c59, the run copy at 0x4f6c86, the
+// replacement and its rolling index at 0x4f6c9a-0x4f6cbd); CE copied the line
+// unchanged, so a sleeping PC's broadcasts were spoken and obeyed as typed.
+//
+// FIX: the original's compare runs on past both terminators, and after a
+// match at the end of the line it skips the end test and reads past the
+// input; CE stops at the terminator in both places.
+//
 // 0x4F6BB0
 void text_filter_sleeping_process(const char* src, char** dst)
 {
+    const char* in;
+    char* out;
+    int index;
+
     *dst = STRDUP(src);
-    // TODO: Incomplete.
+    out = *dst;
+    in = src;
+
+    while (*in != '\0') {
+        if (!SDL_isalpha((unsigned char)*in)) {
+            *out++ = *in++;
+            continue;
+        }
+
+        for (index = 0; text_filter_sleeping_strings[index] != NULL; index++) {
+            const char* p = in;
+            const char* q = text_filter_sleeping_strings[index];
+
+            while (*q != '\0' && SDL_tolower((unsigned char)*p) == SDL_tolower((unsigned char)*q)) {
+                p++;
+                q++;
+            }
+
+            if (*q == '\0' && p != in) {
+                break;
+            }
+        }
+
+        if (text_filter_sleeping_strings[index] != NULL) {
+            // A protected string: keep it as written.
+            const char* end = in + strlen(text_filter_sleeping_strings[index]);
+
+            while (in != end) {
+                *out++ = *in++;
+            }
+            continue;
+        }
+
+        // FIX: with an empty message 0 the original divides by zero here
+        // (0x4F6CB7 `idiv`) and the game dies on a sleeping PC's first
+        // letter; CE keeps the letter as typed.
+        if (text_filter_sleeping_replacement_length == 0) {
+            *out++ = *in++;
+            continue;
+        }
+
+        *out++ = text_filter_sleeping_replacement_str[text_filter_sleeping_replacement_index];
+        text_filter_sleeping_replacement_index = (text_filter_sleeping_replacement_index + 1) % text_filter_sleeping_replacement_length;
+        in++;
+    }
+
+    *out = '\0';
 }

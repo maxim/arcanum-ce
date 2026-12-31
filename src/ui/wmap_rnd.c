@@ -1,5 +1,15 @@
 #include "ui/wmap_rnd.h"
 
+#include <stdio.h>
+
+#include "game/combat.h"
+#include "game/critter.h"
+#include "game/description.h"
+#include "game/feature.h"
+#include "game/gamelib.h"
+#include "game/hrp.h"
+#include "game/settings.h"
+
 #include "game/area.h"
 #include "game/map.h"
 #include "game/mes.h"
@@ -14,6 +24,7 @@
 #include "game/tile.h"
 #include "game/timeevent.h"
 #include "game/townmap.h"
+#include "tig/window.h"
 #include "ui/sleep_ui.h"
 #include "ui/wmap_ui.h"
 
@@ -73,6 +84,8 @@ typedef struct WmapRndEncounterTableEntry {
     /* 0034 */ int max_trigger_cnt;
     /* 0038 */ int trigger_cnt;
     /* 003C */ int message_num;
+    // CE (card AP1): "Hostile: 1" on the entry's line.
+    bool ce_hostile;
 } WmapRndEncounterTableEntry;
 
 /**
@@ -122,6 +135,18 @@ static int wmap_rnd_encounter_entry_total_monsters(WmapRndEncounterTableEntry* e
 static void wmap_rnd_encounter_spawn(WmapRndEncounterTableEntry* entry);
 static void wmap_rnd_spawn_position_offset(int a1, int64_t* dx_ptr, int64_t* dy_ptr);
 static void wmap_rnd_encounter_build_object(int name, int64_t loc, int64_t* obj_ptr);
+static bool wmap_rnd_awareness(WmapRndEncounterTableEntry* entry);
+
+// CE (`encounter awareness`, card X10): the settings, and the distance the
+// next spawn uses - the original's 6 tiles unless awareness chose otherwise.
+#define WMAP_RND_AWARENESS_DIFFICULTY_KEY "encounter awareness difficulty"
+#define WMAP_RND_SPOT_DISTANCE_KEY "encounter spot distance"
+#define WMAP_RND_AMBUSH_DISTANCE_KEY "encounter ambush distance"
+#define WMAP_RND_STOCK_DISTANCE 6
+
+static int wmap_rnd_spawn_distance = WMAP_RND_STOCK_DISTANCE;
+// For the replay: -1 asks the player; 0 avoids and 1 engages without asking.
+static int wmap_rnd_awareness_answer = -1;
 
 /**
  * String tokens used to match power tier names when parsing the power chart
@@ -129,7 +154,7 @@ static void wmap_rnd_encounter_build_object(int name, int64_t loc, int64_t* obj_
  *
  * 0x5C79A0
  */
-static const char* off_5C79A0[] = {
+static const char* wmap_rnd_difficulty_names[] = {
     "none",
     "easy",
     "average",
@@ -143,7 +168,7 @@ static const char* off_5C79A0[] = {
  *
  * 0x5C79B0
  */
-static const char* off_5C79B0[] = {
+static const char* wmap_rnd_critter_slot_names[] = {
     "First:",
     "Second:",
     "Third:",
@@ -342,6 +367,15 @@ bool wmap_rnd_init(GameInitInfo* init_info)
 {
     (void)init_info;
 
+    // CE (`encounter awareness`): the difficulty's base and the two distances.
+    settings_register(&settings, WMAP_RND_AWARENESS_DIFFICULTY_KEY, "15", NULL);
+    settings_register(&settings, WMAP_RND_SPOT_DISTANCE_KEY, "12", NULL);
+    settings_register(&settings, WMAP_RND_AMBUSH_DISTANCE_KEY, "4", NULL);
+
+    // UAP (0x5581B6): the changed bytes are the skill-message icon cave planted
+    // in the padding behind this function, not this body (`mov eax, 1; ret` in
+    // both binaries). The cave is ported as `intgame_uap_skill_icon` in
+    // intgame.c.
     return true;
 }
 
@@ -405,7 +439,7 @@ bool wmap_rnd_mod_load(void)
 
     // Parse the power chart (entries 20000+). Power tier names are matched
     // against wmap_rnd_power_level_names to produce integer values 0-3.
-    if (!wmap_rnd_encounter_chart_parse(&wmap_rnd_power_chart, 20000, off_5C79A0)) {
+    if (!wmap_rnd_encounter_chart_parse(&wmap_rnd_power_chart, 20000, wmap_rnd_difficulty_names)) {
         tig_debug_println("Disabling random encounters because of bad message file.");
         wmap_rnd_encounter_chart_exit(&wmap_rnd_frequency_chart);
         mes_unload(wmap_rnd_mes_file);
@@ -458,6 +492,18 @@ bool wmap_rnd_mod_load(void)
             entry = &(table->entries[entry_idx]);
             wmap_rnd_encounter_table_entry_init(entry);
 
+            // CE (card AP1, zsogg 2026-11-12): a table may skip keys within its
+            // hundred. The original disables every encounter at a gap; two
+            // mods adding to one table cannot know each other's last key, so
+            // the Aptitude Balance mod adds at the top of the block whatever
+            // Encounter Variety adds below. `wmap_rnd_mes_count_entries`
+            // already counts the keys present, gaps or not. Stock data has
+            // none.
+            while (mes_file_entry.num < 50000 + 100 * table_idx + 99
+                && !mes_search(wmap_rnd_mes_file, &mes_file_entry)) {
+                mes_file_entry.num++;
+            }
+
             if (!mes_search(wmap_rnd_mes_file, &mes_file_entry)) {
                 tig_debug_printf("Error:  Random encounter table is discontinuous at line %d.\n", mes_file_entry.num);
                 tig_debug_println("Disabling random encounters because of bad message file.");
@@ -505,8 +551,9 @@ bool wmap_rnd_mod_load(void)
             }
 
             // Maximum player level required for this entry to be eligible.
-            // TODO: Check, probably should be "MaxLevel:".
-            if (tig_str_parse_named_value(&str, "MinLevel:", &value)) {
+            // FIX (porting bug #24): the original parses "MaxLevel:" at
+            // 0x558497; CE parsed "MinLevel:" twice.
+            if (tig_str_parse_named_value(&str, "MaxLevel:", &value)) {
                 if (value < 0 || value > 32000) {
                     tig_debug_printf("WmapRnd: Init: ERROR: MaxLevel Value Wrong: Line: %d.\n", mes_file_entry.num);
                     tig_debug_println("Disabling random encounters because of bad message file.");
@@ -538,6 +585,22 @@ bool wmap_rnd_mod_load(void)
             if (tig_str_parse_named_value(&str, "TriggerCount:", &value)) {
                 entry->max_trigger_cnt = value;
             }
+
+            // CE (card AP1, zsogg 2026-11-12): "Hostile: 1", last on the line,
+            // makes the entry's critters hostile on sight, so a prototype
+            // that is not - the Automaton - can make an encounter (the
+            // Aptitude Balance mod's tech encounters). Stock data never has
+            // it, and the original ignores it.
+            if (tig_str_parse_named_value(&str, "Hostile:", &value)) {
+                entry->ce_hostile = value != 0;
+            }
+            // FIX (porting bug #58): the original moves to the table's next
+            // line here (0x558513-0x558522: the line number is incremented and
+            // stored back before the loop repeats). CE never advanced it, so
+            // every entry was parsed from the table's first line - each table
+            // produced only its first encounter, with that line's level range
+            // and quest flag on every copy.
+            mes_file_entry.num++;
         }
     }
 
@@ -597,12 +660,31 @@ bool wmap_rnd_save(TigFile* stream)
         if (num_entries != 0) {
             save_info = (WmapRndSaveInfo*)MALLOC(sizeof(*save_info) * num_entries);
             save_info_idx = 0;
+            // FIX (porting bug #31): `save_info_idx` was never advanced, so
+            // every entry wrote
+            // into `save_info[0]` and records 1..n-1 went to disk as raw
+            // MALLOC memory - about 1.7 KB of uninitialized heap in every
+            // save file. Three consequences: encounter trigger counts were
+            // not actually persisted (the load below matches on
+            // `message_num`, and garbage never matches), the heap leaked into
+            // a file the player keeps, and no two saves of one state were
+            // ever byte-identical.
+            //
+            // The original advances the destination pointer inside the inner
+            // loop - `add edx, 0x8` at 0x5587BE, between the two stores at
+            // 0x5587C9 (`message_num`) and 0x5587D3 (`trigger_cnt`) - so this
+            // is CE's transcription, not Troika's.
+            //
+            // Found by the determinism gate
+            // (`arcanum-work/harness/determinism-check.sh`): two runs of one
+            // save differed in exactly this module and nowhere else.
             for (table_idx = 0; table_idx < wmap_rnd_num_encounter_tables; table_idx++) {
                 table = &(wmap_rnd_encounter_tables[table_idx]);
                 for (entry_idx = 0; entry_idx < table->num_entries; entry_idx++) {
                     entry = &(table->entries[entry_idx]);
                     save_info[save_info_idx].trigger_cnt = entry->trigger_cnt;
                     save_info[save_info_idx].message_num = entry->message_num;
+                    save_info_idx++;
                 }
             }
         }
@@ -710,8 +792,8 @@ bool wmap_rnd_terrain_clear(uint16_t tid)
     int base_terrain_type;
     int comp_terrain_type;
 
-    base_terrain_type = sub_4E8DC0(tid);
-    comp_terrain_type = sub_4E8DD0(tid);
+    base_terrain_type = terrain_tid_base(tid);
+    comp_terrain_type = terrain_tid_from(tid);
     if (!TERRAIN_TYPE_IS_VALID(base_terrain_type) || !TERRAIN_TYPE_IS_VALID(comp_terrain_type)) {
         tig_debug_println("Error:  Unknown terrain encountered in wmap_rnd_terrain_clear");
         return false;
@@ -782,6 +864,7 @@ void wmap_rnd_encounter_table_entry_init(WmapRndEncounterTableEntry* entry)
     entry->global_flag_num = -1;
     entry->max_trigger_cnt = -1;
     entry->trigger_cnt = 0;
+    entry->ce_hostile = false;
 }
 
 /**
@@ -911,7 +994,7 @@ void wmap_rnd_encounter_chart_exit(WmapRndEncounterChart* chart)
  */
 void wmap_rnd_encounter_chart_sort(WmapRndEncounterChart* chart)
 {
-    qsort(chart->entries, chart->num_entries, sizeof(*chart->entries), wmap_rnd_encounter_entry_compare);
+    tig_qsort(chart->entries, chart->num_entries, sizeof(*chart->entries), wmap_rnd_encounter_entry_compare);
 }
 
 /**
@@ -952,7 +1035,7 @@ bool wmap_rnd_parse_critters(char** str, WmapRndEncounterTableEntry* entry)
     int upper;
 
     for (index = 0; index < 5; index++) {
-        if (!tig_str_parse_named_value(str, off_5C79B0[index], &bp)) {
+        if (!tig_str_parse_named_value(str, wmap_rnd_critter_slot_names[index], &bp)) {
             entry->critter_basic_prototype[index] = 0;
             return index != 0;
         }
@@ -1088,12 +1171,12 @@ int wmap_rnd_determine_terrain(int64_t loc)
     int terrain_base_type;
 
     sec = sector_id_from_loc(loc);
-    tid = sub_4E87F0(sec);
+    tid = terrain_tid_get(sec);
     if (!wmap_rnd_terrain_clear(tid)) {
         return WMAP_TERRAIN_TYPE_INVALID;
     }
 
-    terrain_base_type = sub_4E8DC0(tid);
+    terrain_base_type = terrain_tid_base(tid);
     if (terrain_base_type < 0 || terrain_base_type >= 19) {
         tig_debug_println("Error:  Unknown terrain base encountered inwmap_rnd_determine_terrain");
         return WMAP_TERRAIN_TYPE_INVALID;
@@ -1161,7 +1244,18 @@ bool wmap_rnd_encounter_check(void)
         index = last_eligible;
     }
 
+    // CE (`encounter awareness`): the party may spot it first - and avoid it,
+    // in which case nothing spawns and it does not count as met.
+    wmap_rnd_spawn_distance = WMAP_RND_STOCK_DISTANCE;
+    if (feature_enabled(FEATURE_ENCOUNTER_AWARENESS)
+        && !wmap_rnd_awareness(&(table->entries[index]))) {
+        return false;
+    }
+
     table->entries[index].trigger_cnt++;
+    // CE (porting bug #58's check): which line fired.
+    tig_debug_printf("WMap_Rnd: entry %d of table %d fired\n",
+        table->entries[index].message_num, wmap_rnd_encounter);
 
     if (wmap_rnd_encounter_entry_total_monsters(&(table->entries[index])) == 0) {
         tig_debug_println("WmapRnd: Total monsters is zero.");
@@ -1287,13 +1381,18 @@ void wmap_rnd_encounter_spawn(WmapRndEncounterTableEntry* entry)
 
     // Randomly choose whether monsters approach from the left or from above.
     if (random_between(1, 100) < 51) {
-        // TODO: Check.
-        origin = LOCATION_MAKE(wmap_rnd_loc_x - 6, wmap_rnd_loc_y);
+        // NOTE: Verified against 0x55927C-0x5592AE - original rolls < 51, makes origin (loc_x - 6, loc_y), and sets direction 6.
+        origin = LOCATION_MAKE(wmap_rnd_loc_x - wmap_rnd_spawn_distance, wmap_rnd_loc_y);
         wmap_rnd_spawn_direction = 6;
     } else {
-        // TODO: Check.
-        origin = LOCATION_MAKE(wmap_rnd_loc_x, wmap_rnd_loc_y - 6);
+        // NOTE: Verified against 0x5592B0-0x5592D8 - original makes origin (loc_x, loc_y - 6) and sets direction 2.
+        origin = LOCATION_MAKE(wmap_rnd_loc_x, wmap_rnd_loc_y - wmap_rnd_spawn_distance);
         wmap_rnd_spawn_direction = 2;
+    }
+
+    // CE (`encounter awareness`): the distance, for the log.
+    if (feature_enabled(FEATURE_ENCOUNTER_AWARENESS)) {
+        tig_debug_printf("WMap_Rnd: spawning %d tiles away\n", wmap_rnd_spawn_distance);
     }
 
     for (index = 0; index < 5; index++) {
@@ -1303,7 +1402,7 @@ void wmap_rnd_encounter_spawn(WmapRndEncounterTableEntry* entry)
 
         for (k = 0; k < wmap_rnd_critter_spawn_counts[index]; k++) {
             // Calculate the spawn position for this individual monster.
-            // TODO: Check.
+            // NOTE: Verified against 0x559311-0x559334 - original loads the origin components into dx/dy and calls wmap_rnd_spawn_position_offset.
             dx = LOCATION_GET_X(origin);
             dy = LOCATION_GET_Y(origin);
             wmap_rnd_spawn_position_offset(k, &dx, &dy);
@@ -1314,12 +1413,40 @@ void wmap_rnd_encounter_spawn(WmapRndEncounterTableEntry* entry)
             // If the ideal spawn tile is blocked, try to find a nearby clear
             // tile (range 6). Destroy the monster if none can be found.
             if (tile_is_blocking(loc, 0)) {
-                pc_obj = player_get_local_pc_obj();
-                if (!target_find_displacement_loc(pc_obj, 6, &loc) || tile_is_blocking(loc, false)) {
-                    object_destroy(obj);
-                    obj = OBJ_HANDLE_NULL;
-                } else {
-                    sub_43E770(obj, loc, 0, 0);
+                // CE (`encounter awareness`, card X10): the original looks for
+                // a clear tile 6 steps from the player, which undoes any
+                // distance awareness chose. First step back towards the party
+                // along the monsters' line, one tile at a time, so the
+                // encounter keeps as much of its distance as the ground allows.
+                bool placed = false;
+                int distance;
+
+                if (feature_enabled(FEATURE_ENCOUNTER_AWARENESS)) {
+                    for (distance = wmap_rnd_spawn_distance - 1; distance >= 1 && !placed; distance--) {
+                        int64_t near_x = wmap_rnd_spawn_direction == 6 ? wmap_rnd_loc_x - distance : wmap_rnd_loc_x;
+                        int64_t near_y = wmap_rnd_spawn_direction == 6 ? wmap_rnd_loc_y : wmap_rnd_loc_y - distance;
+
+                        wmap_rnd_spawn_position_offset(k, &near_x, &near_y);
+                        if (!tile_is_blocking(LOCATION_MAKE(near_x, near_y), false)) {
+                            loc = LOCATION_MAKE(near_x, near_y);
+                            object_move_to(obj, loc, 0, 0);
+                            placed = true;
+                            tig_debug_printf("WMap_Rnd: spawn tile blocked; placed %d tiles away\n", distance);
+                        }
+                    }
+                    if (!placed) {
+                        tig_debug_printf("WMap_Rnd: spawn tile blocked; falling back to the player's surroundings\n");
+                    }
+                }
+
+                if (!placed) {
+                    pc_obj = player_get_local_pc_obj();
+                    if (!target_find_displacement_loc(pc_obj, 6, &loc) || tile_is_blocking(loc, false)) {
+                        object_destroy(obj);
+                        obj = OBJ_HANDLE_NULL;
+                    } else {
+                        object_move_to(obj, loc, 0, 0);
+                    }
                 }
             }
 
@@ -1329,6 +1456,10 @@ void wmap_rnd_encounter_spawn(WmapRndEncounterTableEntry* entry)
             node = objects.head;
             while (node != NULL) {
                 if (node->obj != obj) {
+                    // CE (`encounter awareness`): say so, for the log.
+                    if (feature_enabled(FEATURE_ENCOUNTER_AWARENESS)) {
+                        tig_debug_printf("WMap_Rnd: spawn tile occupied; monster removed\n");
+                    }
                     object_destroy(obj);
                     obj = OBJ_HANDLE_NULL;
                     break;
@@ -1336,6 +1467,10 @@ void wmap_rnd_encounter_spawn(WmapRndEncounterTableEntry* entry)
                 node = node->next;
             }
             object_list_destroy(&objects);
+
+            if (obj != OBJ_HANDLE_NULL && entry->ce_hostile) {
+                obj_field_int32_set(obj, OBJ_F_NPC_FLAGS, obj_field_int32_get(obj, OBJ_F_NPC_FLAGS) | ONF_KOS);
+            }
 
             // Orient the spawned monster to face toward the player's location.
             if (obj != OBJ_HANDLE_NULL) {
@@ -1353,22 +1488,19 @@ void wmap_rnd_encounter_spawn(WmapRndEncounterTableEntry* entry)
  * advancing `*dx_ptr` and `*dy_ptr` to spread monsters across adjacent tiles
  * rather than stacking them all on the same tile.
  *
- * TODO: Check.
- *
  * 0x5594E0
  */
 void wmap_rnd_spawn_position_offset(int index, int64_t* dx_ptr, int64_t* dy_ptr)
 {
-    int v1;
-
+    // FIX (porting bug #25): the original (0x5594E0-0x559543) adds
+    // `(index - 1) / 3 + 1` to `*dx_ptr`, `index % 3` to `*dy_ptr`, and
+    // `*dy_ptr += 1` for index 0; CE's old LOCATION_MAKE form moved both
+    // components on every path.
     if (index != 0) {
-        v1 = (index - 1) / 3 + 1;
-        *dx_ptr = LOCATION_MAKE(LOCATION_GET_X(*dx_ptr) + 1, LOCATION_GET_Y(*dx_ptr) + 1);
-
-        v1 = index / 3;
-        *dy_ptr = LOCATION_MAKE(LOCATION_GET_X(*dy_ptr) + v1, LOCATION_GET_Y(*dy_ptr) + v1);
+        *dx_ptr += (index - 1) / 3 + 1;
+        *dy_ptr += index % 3;
     } else {
-        *dy_ptr = LOCATION_MAKE(LOCATION_GET_X(*dy_ptr) + 1, LOCATION_GET_Y(*dy_ptr) + 1);
+        *dy_ptr += 1;
     }
 }
 
@@ -1386,7 +1518,7 @@ void wmap_rnd_encounter_build_object(int name, int64_t loc, int64_t* obj_ptr)
     int64_t proto_obj;
     int64_t obj;
 
-    proto_obj = sub_4685A0(name);
+    proto_obj = proto_get_by_description(name);
     if (!object_create(proto_obj, loc, &obj)) {
         tig_debug_printf("wmap_rnd_encounter_build_object: ERROR: object_create failed!\n");
         exit(EXIT_FAILURE);
@@ -1447,6 +1579,147 @@ void wmap_rnd_schedule(void)
     DateTime datetime;
 
     timeevent.type = TIMEEVENT_TYPE_RANDOM_ENCOUNTER;
-    sub_45A950(&datetime, 60000 * random_between(300, 700));
+    datetime_from_milliseconds(&datetime, 60000 * random_between(300, 700));
     timeevent_add_delay(&timeevent, &datetime);
+}
+
+// CE (`encounter awareness`; card X10, zsogg's choices of 2026-10-20): the
+// party's chance to see a random encounter coming. The best Perception +
+// Intelligence among the player and their conscious followers, plus 1-20,
+// against `encounter awareness difficulty` + 5 for each step of the area's
+// encounter power. Spotted, the spotter is named and the player chooses:
+// avoid (returns false: nothing spawns) or engage, the monsters spawning
+// `encounter spot distance` tiles away. Unspotted, they spawn `encounter
+// ambush distance` tiles away and the fight is marked an ambush.
+static bool wmap_rnd_awareness(WmapRndEncounterTableEntry* entry)
+{
+    int64_t pc_obj;
+    int64_t spotter_obj;
+    ObjectList followers;
+    ObjectNode* node;
+    int best;
+    int score;
+    int roll;
+    int difficulty;
+    bool spotted;
+    bool avoid;
+    char spotter[MAX_STRING];
+    char text[MAX_STRING];
+    const char* monster;
+    TigWindowModalDialogInfo modal_info;
+    TigWindowModalDialogChoice choice;
+
+    pc_obj = player_get_local_pc_obj();
+    spotter_obj = OBJ_HANDLE_NULL;
+    best = -1;
+    if (critter_is_active(pc_obj)) {
+        best = encounter_awareness_score(stat_level_get(pc_obj, STAT_PERCEPTION),
+            stat_level_get(pc_obj, STAT_INTELLIGENCE));
+        spotter_obj = pc_obj;
+    }
+    object_list_followers(pc_obj, &followers);
+    for (node = followers.head; node != NULL; node = node->next) {
+        if (!critter_is_active(node->obj)) {
+            continue;
+        }
+        score = encounter_awareness_score(stat_level_get(node->obj, STAT_PERCEPTION),
+            stat_level_get(node->obj, STAT_INTELLIGENCE));
+        if (score > best) {
+            best = score;
+            spotter_obj = node->obj;
+        }
+    }
+    object_list_destroy(&followers);
+
+    roll = random_between(1, 20);
+    difficulty = encounter_awareness_difficulty(
+        settings_get_value(&settings, WMAP_RND_AWARENESS_DIFFICULTY_KEY), wmap_rnd_power);
+    spotted = spotter_obj != OBJ_HANDLE_NULL
+        && encounter_awareness_spots(best, roll, difficulty);
+
+    spotter[0] = '\0';
+    if (spotter_obj != OBJ_HANDLE_NULL) {
+        object_examine(spotter_obj, pc_obj, spotter);
+    }
+    monster = description_get(entry->critter_basic_prototype[0]);
+    tig_debug_printf("WMap_Rnd: awareness: %s %d + %d against %d (power %d): %s\n",
+        spotter, best, roll, difficulty, wmap_rnd_power, spotted ? "spotted" : "ambush");
+
+    if (!spotted) {
+        wmap_rnd_spawn_distance = settings_get_value(&settings, WMAP_RND_AMBUSH_DISTANCE_KEY);
+        combat_ambush_mark();
+        return true;
+    }
+
+    if (wmap_rnd_awareness_answer >= 0) {
+        avoid = wmap_rnd_awareness_answer == 0;
+    } else {
+        snprintf(text, sizeof(text), "%.200s spots %.200s ahead.\n\nAvoid them? (Y avoids, N engages.)",
+            spotter, monster != NULL ? monster : "something");
+        modal_info.keys[TIG_WINDOW_MODAL_DIALOG_CHOICE_OK] = 'y';
+        modal_info.keys[TIG_WINDOW_MODAL_DIALOG_CHOICE_CANCEL] = 'n';
+        modal_info.text = text;
+        modal_info.process = NULL;
+        modal_info.type = TIG_WINDOW_MODAL_DIALOG_TYPE_OK_CANCEL;
+        modal_info.x = 237;
+        modal_info.y = 232;
+        modal_info.redraw = gamelib_redraw;
+        hrp_center(&(modal_info.x), &(modal_info.y));
+        tig_window_modal_dialog(&modal_info, &choice);
+        avoid = choice == TIG_WINDOW_MODAL_DIALOG_CHOICE_OK;
+    }
+
+    tig_debug_printf("WMap_Rnd: awareness: %s\n", avoid ? "avoided" : "engaged at a distance");
+    if (avoid) {
+        return false;
+    }
+
+    wmap_rnd_spawn_distance = settings_get_value(&settings, WMAP_RND_SPOT_DISTANCE_KEY);
+    return true;
+}
+
+// CE (the replay's `encounter` row, card X10): a random encounter from
+// `table` at the player's tile, now, as one fired while travelling would be -
+// the awareness check included. `answer` stands in for the player at the
+// avoid-or-engage choice: 0 avoids, 1 engages, -1 asks.
+bool wmap_rnd_force_encounter(int table, int answer)
+{
+    bool fired;
+
+    if (!wmap_rnd_initialized || table < 0 || table >= wmap_rnd_num_encounter_tables) {
+        return false;
+    }
+
+    wmap_rnd_loc = obj_field_int64_get(player_get_local_pc_obj(), OBJ_F_LOCATION);
+    wmap_rnd_loc_x = LOCATION_GET_X(wmap_rnd_loc);
+    wmap_rnd_loc_y = LOCATION_GET_Y(wmap_rnd_loc);
+    if (!wmap_rnd_encounter_chart_lookup(&wmap_rnd_power_chart, wmap_rnd_loc, &wmap_rnd_power)) {
+        wmap_rnd_power = 2;
+    }
+    wmap_rnd_night = datetime_current_hour() < 6 || datetime_current_hour() >= 18;
+    wmap_rnd_encounter = table;
+    wmap_rnd_awareness_answer = answer;
+    tig_debug_printf("WMap_Rnd: forced encounter: table %d of %d holds %d entries\n",
+        table, wmap_rnd_num_encounter_tables, wmap_rnd_encounter_tables[table].num_entries);
+    fired = wmap_rnd_encounter_check();
+    wmap_rnd_awareness_answer = -1;
+
+    return fired;
+}
+
+// CE (porting bug #58's test): one loaded entry's line number, weight and
+// level range, for `tests/test_wmap_rnd.c`. False if there is no such entry.
+bool wmap_rnd_entry_info(int table, int index, int* message_num, int* frequency, int* min_level, int* max_level)
+{
+    if (!wmap_rnd_initialized
+        || table < 0 || table >= wmap_rnd_num_encounter_tables
+        || index < 0 || index >= wmap_rnd_encounter_tables[table].num_entries) {
+        return false;
+    }
+
+    *message_num = wmap_rnd_encounter_tables[table].entries[index].message_num;
+    *frequency = wmap_rnd_encounter_tables[table].entries[index].frequency;
+    *min_level = wmap_rnd_encounter_tables[table].entries[index].min_level;
+    *max_level = wmap_rnd_encounter_tables[table].entries[index].max_level;
+    return true;
 }

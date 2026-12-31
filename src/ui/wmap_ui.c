@@ -189,7 +189,7 @@ static WmapNoteTypeInfo wmap_note_type_info[WMAP_NOTE_TYPE_COUNT] = {
     /*  WMAP_NOTE_TYPE_NEW_LOC */ { .num = 814, .enabled = true },
 };
 
-static void sub_560010(void);
+static void wmap_ui_town_shutdown(void);
 static void wmap_ui_town_notes_save(void);
 static void wmap_ui_destroy(void);
 static bool wmap_ui_town_note_save(WmapNote* note, TigFile* stream);
@@ -198,92 +198,94 @@ static bool wmap_ui_town_note_load(WmapNote* note, TigFile* stream);
 static bool wmap_ui_rect_read(TigRect* rect, TigFile* stream);
 static void wmap_ui_open_internal(void);
 static bool wmap_load_worldmap_info(void);
-static void sub_560EE0(void);
-static void sub_560EF0(void);
+static void wmap_ui_info_loaded_hook(void);
+static void wmap_ui_can_travel_update(void);
 static bool wmap_ui_create(void);
-static void sub_561430(int64_t location);
-static void sub_561490(int64_t location, WmapCoords* coords);
-static void sub_5614C0(int x, int y);
+static void wmap_ui_center_on_location(int64_t location);
+static void wmap_ui_loc_to_coords(int64_t location, WmapCoords* coords);
+static void wmap_ui_scroll_to(int x, int y);
 static bool is_default_wmap(void);
 static bool wmap_ui_state_set(WmapUiState state);
-static void sub_561800(WmapCoords* coords, int64_t* loc_ptr);
+static void wmap_ui_coords_to_loc(WmapCoords* coords, int64_t* loc_ptr);
 static bool wmap_ui_teleport(int64_t loc);
 static bool wmap_ui_message_filter(TigMessage* msg);
-static bool sub_5627B0(WmapCoords* coords);
-static bool sub_5627F0(int64_t loc);
-static void sub_562800(int id);
+static bool wmap_ui_can_travel_to_coords(WmapCoords* coords);
+static bool wmap_ui_loc_travel_allowed(int64_t loc);
+static void wmap_ui_add_area_note(int id);
 static void wmap_ui_draw_coords(WmapCoords* coords);
 static void wmap_ui_navigate(int x, int y);
-static void sub_562AF0(int x, int y);
+static void wmap_ui_edge_scroll(int x, int y);
 static void wmap_ui_mode_set(WmapUiMode mode);
 static bool wmap_load_townmap_info(void);
-static void sub_562F90(WmapTile* a1);
+static void wmTileArtInit(WmapTile* a1);
 static bool wmTileArtLock(int tile);
 static void wmTileArtUnlock(int tile);
 static void wmTileArtUnload(int tile);
 static bool wmTileArtLockMode(WmapUiMode mode, int tile);
+static void wmap_ui_tile_keep_flush(WmapUiMode mode);
 static bool wmTileArtLoad(const char* path, TigVideoBuffer** video_buffer_ptr, TigRect* rect);
 static bool wmTileArtUnlockMode(WmapUiMode mode, int tile);
 static void wmTileArtUnloadMode(WmapUiMode mode, int tile);
-static void sub_563270(void);
-static void sub_5632A0(int direction, int a2, int a3, int a4);
-static void sub_563300(int direction, int a2, int a3, int a4);
-static void sub_563590(WmapCoords* a1, bool a2);
+static void wmap_ui_refresh(void);
+static void wmap_world_scroll(int direction, int a2, int a3, int a4);
+static void wmap_town_scroll(int direction, int a2, int a3, int a4);
+static void wmap_ui_set_scroll_origin(WmapCoords* a1, bool a2);
 static void wmap_ui_handle_scroll(void);
 static void wmap_ui_scroll_with_kb(int direction);
 static void wmap_ui_scroll_internal(int direction, int scale);
-static void sub_563AC0(int x, int y, WmapCoords* coords);
-static void sub_563B10(int x, int y, WmapCoords* coords);
-static void sub_563C00(int x, int y, WmapCoords* coords);
-static bool sub_563C60(WmapNote* note);
-static void sub_563D50(WmapNote* note);
-static void sub_563D80(int a1, int a2);
-static WmapNote* sub_563D90(int id);
+static void wmap_world_xy_to_coords(int x, int y, WmapCoords* coords);
+static void wmap_continent_xy_to_coords(int x, int y, WmapCoords* coords);
+static void wmap_town_xy_to_coords(int x, int y, WmapCoords* coords);
+static bool wmap_ui_add_note(WmapNote* note);
+static void wmap_ui_note_calc_rect(WmapNote* note);
+static void wmap_ui_note_added_hook(int a1, int a2);
+static WmapNote* wmap_ui_find_note(int id);
 static bool find_note_by_coords(WmapCoords* coords, int* id_ptr);
 static bool find_note_by_coords_mode(WmapCoords* coords, int* id_ptr, WmapUiMode mode);
-static bool sub_563F00(WmapCoords* coords, int64_t* a2);
-static void sub_563F90(WmapCoords* coords);
-static void sub_564030(WmapNote* note);
-static void sub_564070(bool a1);
+static bool wmap_ui_snap_note_to_pc(WmapCoords* coords, int64_t* a2);
+static void wmap_ui_begin_new_note(WmapCoords* coords);
+static void wmap_ui_open_note_editor(WmapNote* note);
+static void wmap_ui_close_note_editor(bool a1);
 static void wmap_ui_textedit_on_enter(TextEdit* textedit);
 static bool wmap_note_add(WmapNote* note);
 static bool wmap_note_add_mode(WmapNote* note, WmapUiMode mode);
 static bool wmap_note_remove(WmapNote* note);
-static void sub_5642E0(int id, WmapUiMode mode);
-static void sub_5642F0(WmapNote* note);
+static void wmap_ui_note_removed_hook(int id, WmapUiMode mode);
+static void wmap_ui_note_free_buffer(WmapNote* note);
 static void wmap_ui_textedit_on_change(TextEdit* textedit);
-static void sub_564360(int id);
-static bool sub_5643C0(const char* str);
-static bool sub_5643E0(WmapCoords* coords);
-static bool sub_564780(WmapCoords* coords, int* idx_ptr);
-static void sub_564830(int a1, WmapCoords* coords);
-static void sub_564840(int a1);
-static void sub_5648E0(int a1, int a2, bool a3);
-static void sub_564940(void);
-static void sub_564970(WmapRouteWaypoint* wp);
-static void sub_5649C0(void);
-static void sub_5649D0(int a1);
-static bool sub_5649F0(int64_t loc);
-static void sub_564A70(int64_t pc_obj, int64_t loc);
-static void sub_564E30(WmapCoords* coords, int64_t* loc_ptr);
-static int64_t sub_564EE0(WmapCoords* a1, WmapCoords* a2, DateTime* datetime);
+static void wmap_ui_edit_note(int id);
+static bool wmap_ui_str_has_content(const char* str);
+static bool wmap_ui_add_waypoint(WmapCoords* coords);
+static bool wmap_ui_waypoint_at_coords(WmapCoords* coords, int* idx_ptr);
+static void wmap_ui_waypoint_update_hook(int a1, WmapCoords* coords);
+static void wmap_ui_remove_waypoint(int a1);
+static void wmap_ui_waypoint_field_4_set(int a1, int a2, bool a3);
+static void wmap_ui_snap_selected_waypoint(void);
+static void wmap_ui_snap_waypoint_to_area(WmapRouteWaypoint* wp);
+static void wmap_ui_route_changed_hook(void);
+static void wmap_ui_waypoint_field_4_hook(int a1);
+static bool wmap_ui_travel_to_loc(int64_t loc);
+static void wmap_ui_discover_area(int64_t pc_obj, int64_t loc);
+static void wmap_ui_coords_to_known_loc(WmapCoords* coords, int64_t* loc_ptr);
+static int64_t wmap_ui_travel_time_calc(WmapCoords* a1, WmapCoords* a2, DateTime* datetime);
 static void wmap_ui_town_notes_load(void);
-static void sub_5650C0(void);
+static bool wmap_ui_notes_read(WmapNote* notes, int cnt, TigFile* stream);
+static void wmap_ui_town_notes_flush(void);
 static int wmap_ui_compass_arrow_frame_calc(WmapCoords* a, WmapCoords* b);
 static void wmap_ui_compass_arrow_frame_set(int frame);
 static int wmap_ui_compass_arrow_frame_get(void);
-static bool sub_565140(void);
-static void sub_565170(WmapCoords* coords);
-static void sub_565230(void);
-static void sub_5656B0(int x, int y, WmapCoords* coords);
+static bool wmap_ui_moving_prepare(void);
+static void wmap_ui_travel_step(WmapCoords* coords);
+static void wmap_continent_refresh(void);
+static void wmap_continent_scale_coords(int x, int y, WmapCoords* coords);
 static void wmap_world_refresh_rect(TigRect* rect);
-static bool sub_565CF0(WmapNote* note);
-static void sub_565D00(WmapNote* note, TigRect* a2, TigRect* a3);
+static bool wmap_ui_note_is_drawable(WmapNote* note);
+static void wmap_note_blit(WmapNote* note, TigRect* a2, TigRect* a3);
 static void wmap_note_vbid_lock(WmapNote* note);
-static void sub_565F00(TigVideoBuffer* video_buffer, TigRect* rect);
+static void wmap_note_background_blit(TigVideoBuffer* video_buffer, TigRect* rect);
 static void wmap_town_refresh_rect(TigRect* rect);
-static void sub_566A80(WmapInfo* a1, TigRect* a2, TigRect* a3);
-static void sub_566D10(int type, WmapCoords* coords, TigRect* a3, TigRect* a4, WmapInfo* wmap_info);
+static void wmap_ui_route_draw(WmapInfo* a1, TigRect* a2, TigRect* a3);
+static void wmap_note_icon_blit(int type, WmapCoords* coords, TigRect* a3, TigRect* a4, WmapInfo* wmap_info);
 
 // 0x5C9220
 static int wmap_ui_spell = -1;
@@ -291,11 +293,26 @@ static int wmap_ui_spell = -1;
 // 0x5C9A68
 static TigRect wmap_ui_canvas_frame = { 150, 52, 501, 365 };
 
+// Destination for the per-mode decoration art blitted by `wmap_ui_mode_set`.
+//
+// NOTE: That blit is unreachable, in the original too. It is guarded by
+// `wmap_ui_mode_info[mode].field_54 != -1`, and field_54 is -1 for all three
+// modes in the shipped table (verified against the exe at 0x5C927C, 0x5C953C
+// and 0x5C97FC, all `ffffffff`) and is never written: the only instruction in
+// the whole image naming it is the read at 0x562C8F, inside this very branch.
+// So Troika wired up the rect and never supplied the art. The rect itself is
+// live in the sense that `wmap_ui_init` still converts it to window-relative
+// coordinates, exactly as the original does at 0x55FAB7/0x55FACF.
+//
 // 0x5C9A78
-static TigRect stru_5C9A78 = { 662, 248, 130, 130 };
+static TigRect wmap_ui_mode_art_frame = { 662, 248, 130, 130 };
 
+// The neutral centre of the world map's navigation control: a click inside it
+// scrolls nowhere, and outside it scrolls in whichever direction the point
+// lies. See `wmap_ui_navigate`.
+//
 // 0x5C9A88
-static TigRect stru_5C9A88 = { 391, 403, 10, 12 };
+static TigRect wmap_ui_nav_deadzone_frame = { 391, 403, 10, 12 };
 
 // 0x5C9A98
 static TigRect wmap_ui_lat_long_frame[] = {
@@ -310,7 +327,7 @@ static TigRect wmap_ui_pc_lens_frame = { 25, 65, 89, 89 };
 static TigRect wmap_ui_note_bounds = { 0, 0, 200, 50 };
 
 // 0x5C9AD8
-static int dword_5C9AD8 = -1;
+static int wmap_ui_selected_waypoint = -1;
 
 // 0x5C9B00
 static tig_window_handle_t wmap_ui_window = TIG_WINDOW_HANDLE_INVALID;
@@ -319,6 +336,12 @@ static tig_window_handle_t wmap_ui_window = TIG_WINDOW_HANDLE_INVALID;
 static TigRect wmap_ui_window_frame = { 0, 41, 800, 400 };
 
 // 0x5C9B18
+// NOTE: Left unnamed deliberately. Dead in the original as well as here:
+// 0x5C9B18 is named by exactly one instruction in the whole image, the write
+// at 0x5613DB in `wmap_ui_create`, and never read. With no read there is
+// nothing to infer a meaning from, so a name would be invention. Its
+// neighbour in that function is the compass arrow, which is suggestive and
+// not evidence.
 static int dword_5C9B18 = -1;
 
 // 0x5C9B20
@@ -359,31 +382,33 @@ static int wmap_ui_scroll_speed_x = 5;
 static int wmap_ui_scroll_speed_y = 5;
 
 // 0x64E030
+// NOTE: The unused half of the route palette - see `dword_65E970`. Written by
+// `wmap_ui_init` (0x55FA40) and read by nothing, in the original as well.
 static tig_color_t dword_64E030;
 
 // 0x64E034
-static tig_color_t dword_64E034;
+static tig_color_t wmap_ui_route_selected_color;
 
 // 0x64E03C
-static tig_color_t dword_64E03C;
+static tig_color_t wmap_ui_color_key;
 
 // 0x64E048
 static WmapRoute wmap_ui_routes[WMAP_ROUTE_TYPE_COUNT];
 
 // 0x64E7E8
-static WmapCoords stru_64E7E8;
+static WmapCoords wmap_ui_mouse_coords;
 
 // 0x64E7F0
 static mes_file_handle_t wmap_ui_worldmap_mes_file;
 
 // 0x64E7F4
-static TigVideoBuffer* dword_64E7F4;
+static TigVideoBuffer* wmap_ui_video_buffer;
 
 // 0x64E7F8
 static TownMapInfo wmap_ui_tmi;
 
 // 0x64E828
-static int8_t byte_64E828[5000];
+static int8_t wmap_ui_route_rotations[5000];
 
 // 0x64FBB0
 static TigRect wmap_ui_compass_base_bounds;
@@ -391,38 +416,48 @@ static TigRect wmap_ui_compass_base_bounds;
 // 0x64FBC8
 static PcLens wmap_ui_pc_lens;
 
+// Both note arrays; the save loader bounds its count by this.
+#define WMAP_UI_NOTES_MAX 200
+
 // 0x64FBD8
-static WmapNote wmap_ui_world_notes[200];
+static WmapNote wmap_ui_world_notes[WMAP_UI_NOTES_MAX];
 
 // 0x65E968
-static int dword_65E968;
+static int wmap_ui_route_step;
 
 // 0x65E970
+// NOTE: `wmap_ui_init` makes four route colours and wires up two.
+// `wmap_ui_route_selected_color` (dark blue) and `wmap_ui_route_color` (red)
+// are the pair `wmap_ui_route_draw` actually picks between; this green and the
+// bright blue `dword_64E030` are written there and read nowhere - confirmed
+// against the exe, where 0x65E970 and 0x64E030 are each named by exactly one
+// instruction, the write in `wmap_ui_init` (0x55F9E0, 0x55FA40). Left unnamed
+// because which state each was meant to signal is not recoverable.
 static tig_color_t dword_65E970;
 
 // 0x65E974
-static tig_color_t dword_65E974;
+static tig_color_t wmap_ui_route_color;
 
 // 0x65E978
-static WmapNote wmap_ui_town_notes[200];
+static WmapNote wmap_ui_town_notes[WMAP_UI_NOTES_MAX];
 
 // 0x66D6F8
-static int dword_66D6F8;
+static int wmap_ui_width_in_sectors;
 
 // 0x66D6FC
 static mes_file_handle_t wmap_ui_worldmap_info_mes_file;
 
 // 0x66D708
-static TigRect stru_66D708;
+static TigRect wmap_ui_coords_text_rect;
 
 // 0x66D718
-static WmapNote stru_66D718;
+static WmapNote wmap_ui_new_note;
 
 // 0x66D848
 static tig_sound_handle_t wmap_ui_music_handle;
 
 // 0x66D850
-static int64_t qword_66D850;
+static int64_t wmap_ui_snap_range;
 
 // 0x66D858
 static int wmap_ui_offset_x;
@@ -449,13 +484,13 @@ static int wmap_ui_num_town_notes;
 static int wmap_ui_townmap;
 
 // 0x66D878
-static int dword_66D878;
+static int wmap_ui_loaded_townmap;
 
 // 0x66D87C
-static int dword_66D87C;
+static int wmap_ui_map_keyed_to;
 
 // 0x66D880
-static int dword_66D880;
+static int wmap_ui_can_travel;
 
 // 0x66D888
 static int64_t wmap_ui_obj;
@@ -470,7 +505,7 @@ static int wmap_note_type_icon_max_height;
 static bool wmap_ui_textedit_focused;
 
 // 0x66D89C
-static WmapNoteType dword_66D89C;
+static WmapNoteType wmap_ui_note_type;
 
 // 0x66D8A0
 static int wmap_ui_note_width;
@@ -508,14 +543,17 @@ static bool wmap_ui_encounter;
 // 0x66D9C8
 static bool wmap_ui_selecting;
 
+// A latch nothing reads: wmap_ui_create sets it to 1 when it is 0, and those
+// are its only two references, in the original too (0x56113E, 0x561146).
+//
 // 0x66D9CC
 static int dword_66D9CC;
 
 // 0x66D9D0
-static tig_timestamp_t dword_66D9D0;
+static tig_timestamp_t wmap_ui_scroll_timestamp;
 
 // 0x66D9D4
-static WmapNote* dword_66D9D4;
+static WmapNote* wmap_ui_edited_note;
 
 // NOTE: Rare case - this array is put behind uninitialized stuff because it
 // obtains references to many internal state variables.
@@ -534,9 +572,9 @@ static WmapInfo wmap_ui_mode_info[WMAP_UI_MODE_COUNT] = {
         0,
         { 0, 0 },
         1,
-        sub_563270,
+        wmap_ui_refresh,
         wmap_world_refresh_rect,
-        sub_5632A0,
+        wmap_world_scroll,
         -1,
         0,
         0,
@@ -560,7 +598,7 @@ static WmapInfo wmap_ui_mode_info[WMAP_UI_MODE_COUNT] = {
         { 0 },
         { 0 },
         NULL,
-        sub_563AC0,
+        wmap_world_xy_to_coords,
     },
     {
         0,
@@ -574,7 +612,7 @@ static WmapInfo wmap_ui_mode_info[WMAP_UI_MODE_COUNT] = {
         0,
         { 0, 0 },
         0,
-        sub_565230,
+        wmap_continent_refresh,
         NULL,
         NULL,
         -1,
@@ -600,7 +638,7 @@ static WmapInfo wmap_ui_mode_info[WMAP_UI_MODE_COUNT] = {
         { 0 },
         { 0 },
         NULL,
-        sub_563B10,
+        wmap_continent_xy_to_coords,
     },
     {
         4,
@@ -614,9 +652,9 @@ static WmapInfo wmap_ui_mode_info[WMAP_UI_MODE_COUNT] = {
         0,
         { 0, 0 },
         1,
-        sub_563270,
+        wmap_ui_refresh,
         wmap_town_refresh_rect,
-        sub_563300,
+        wmap_town_scroll,
         -1,
         0,
         0,
@@ -640,7 +678,7 @@ static WmapInfo wmap_ui_mode_info[WMAP_UI_MODE_COUNT] = {
         { 0 },
         { 0 },
         NULL,
-        sub_563C00,
+        wmap_town_xy_to_coords,
     }
 };
 
@@ -678,9 +716,9 @@ bool wmap_ui_init(GameInitInfo* init_info)
     wmap_ui_nav_cvr_width = art_frame_data.width;
     wmap_ui_nav_cvr_height = art_frame_data.height;
     dword_65E970 = tig_color_make(50, 160, 50);
-    dword_65E974 = tig_color_make(160, 50, 50);
+    wmap_ui_route_color = tig_color_make(160, 50, 50);
     dword_64E030 = tig_color_make(50, 50, 235);
-    dword_64E034 = tig_color_make(50, 50, 110);
+    wmap_ui_route_selected_color = tig_color_make(50, 50, 110);
 
     for (index = 0; index < WMAP_UI_MODE_COUNT; index++) {
         if (wmap_ui_mode_info[index].rect.y > wmap_ui_window_frame.y) {
@@ -691,9 +729,9 @@ bool wmap_ui_init(GameInitInfo* init_info)
     wmap_ui_canvas_frame.y -= wmap_ui_window_frame.y;
     wmap_ui_lat_long_frame[0].y -= wmap_ui_window_frame.y;
     wmap_ui_lat_long_frame[1].y -= wmap_ui_window_frame.y;
-    stru_5C9A78.y -= wmap_ui_window_frame.y;
+    wmap_ui_mode_art_frame.y -= wmap_ui_window_frame.y;
     wmap_ui_pc_lens_frame.y -= wmap_ui_window_frame.y;
-    dword_64E03C = tig_color_make(0, 0, 255);
+    wmap_ui_color_key = tig_color_make(0, 0, 255);
 
     for (index = 0; index < WMAP_NOTE_TYPE_COUNT; index++) {
         wmap_note_type_info[index].enabled = true;
@@ -741,10 +779,10 @@ bool wmap_ui_init(GameInitInfo* init_info)
 
     wmap_note_type_info[WMAP_NOTE_TYPE_WAYPOINT].color = tig_color_make(150, 150, 150);
 
-    stru_66D708.x = 0;
-    stru_66D708.y = wmap_ui_note_bounds.y;
-    stru_66D708.width = wmap_ui_note_bounds.width + wmap_note_type_icon_max_width + 3;
-    stru_66D708.height = wmap_ui_note_bounds.height;
+    wmap_ui_coords_text_rect.x = 0;
+    wmap_ui_coords_text_rect.y = wmap_ui_note_bounds.y;
+    wmap_ui_coords_text_rect.width = wmap_ui_note_bounds.width + wmap_note_type_icon_max_width + 3;
+    wmap_ui_coords_text_rect.height = wmap_ui_note_bounds.height;
 
     wmap_ui_note_bounds.x = wmap_note_type_icon_max_width + 3;
 
@@ -809,13 +847,16 @@ void wmap_ui_exit(void)
     }
 
     wmap_ui_destroy();
-    sub_560010();
+    wmap_ui_town_shutdown();
     mes_unload(wmap_ui_worldmap_mes_file);
+    for (mode = 0; mode < WMAP_UI_MODE_COUNT; mode++) {
+        wmap_ui_tile_keep_flush(mode);
+    }
     wmap_ui_initialized = false;
 }
 
 // 0x560010
-void sub_560010(void)
+void wmap_ui_town_shutdown(void)
 {
     wmap_ui_town_notes_save();
     wmap_ui_mode_info[WMAP_UI_MODE_TOWN].num_tiles = 0;
@@ -833,19 +874,19 @@ void wmap_ui_town_notes_save(void)
     char path[TIG_MAX_PATH];
     TigFile* stream;
 
-    if (dword_66D878 == 0) {
+    if (wmap_ui_loaded_townmap == 0) {
         return;
     }
 
-    if (dword_66D878 >= townmap_count()) {
-        dword_66D878 = 0;
+    if (wmap_ui_loaded_townmap >= townmap_count()) {
+        wmap_ui_loaded_townmap = 0;
         return;
     }
 
     snprintf(path, sizeof(path),
         "%s\\%s.tmn",
         "Save\\Current",
-        townmap_name(dword_66D878));
+        townmap_name(wmap_ui_loaded_townmap));
 
     stream = tig_file_fopen(path, "wb");
     if (stream == NULL) {
@@ -862,7 +903,7 @@ void wmap_ui_town_notes_save(void)
                 }
             }
         } else {
-            // FIXME: Should set error?
+            // NOTE: Verified against 0x5600F4-0x560128 - original skips the success=false path when the second fwrite fails; transcription faithful.
         }
     } else {
         success = false;
@@ -898,7 +939,7 @@ void wmap_ui_destroy(void)
     }
 
     wmap_ui_mode = WMAP_UI_MODE_WORLD;
-    dword_66D87C = 0;
+    wmap_ui_map_keyed_to = 0;
     wmap_ui_module_name[0] = '\0';
 
     if (wmap_ui_info_loaded) {
@@ -929,10 +970,10 @@ void wmap_ui_reset(void)
             wmap_ui_routes[index].field_3C8 = 1;
         }
 
-        dword_5C9AD8 = -1;
+        wmap_ui_selected_waypoint = -1;
         wmap_ui_mode = WMAP_UI_MODE_WORLD;
         wmap_ui_state = WMAP_UI_STATE_NORMAL;
-        dword_65E968 = 0;
+        wmap_ui_route_step = 0;
         wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].length = 0;
         wmap_ui_encounter = false;
     }
@@ -1019,7 +1060,6 @@ bool wmap_ui_load(GameLoadInfo* load_info)
 {
     int mode;
     int cnt;
-    int note;
     int64_t loc;
     int64_t sector_id;
 
@@ -1042,15 +1082,14 @@ bool wmap_ui_load(GameLoadInfo* load_info)
                 exit(EXIT_FAILURE);
             }
 
-            *wmap_ui_mode_info[mode].num_notes = cnt;
-
-            for (note = 0; note < cnt; note++) {
-                tig_debug_printf("WMapUI: Reading Individual Note: %d.\n", note);
-
-                if (!wmap_ui_town_note_load(&(wmap_ui_mode_info[mode].notes[note]), load_info->stream)) {
-                    return false;
-                }
+            // FIX: the count indexes a 200-entry array and came out of the
+            // stream unchecked (review 2026-10-22, finding 2); the notes are
+            // read by the reader the town notes share.
+            if (!wmap_ui_notes_read(wmap_ui_mode_info[mode].notes, cnt, load_info->stream)) {
+                return false;
             }
+
+            *wmap_ui_mode_info[mode].num_notes = cnt;
         }
     }
 
@@ -1074,10 +1113,42 @@ bool wmap_ui_town_note_load(WmapNote* note, TigFile* stream)
     if (tig_file_fread(&(note->coords.y), sizeof(note->coords.y), 1, stream) != 1) return false;
     if (!wmap_ui_rect_read(&(note->field_18), stream)) return false;
     if (tig_file_fread(&(note->type), sizeof(note->type), 1, stream) != 1) return false;
+
+    // FIX: the type indexes the 8-entry note type table when the note is
+    // drawn and hit-tested, and came out of the stream unchecked (review
+    // 2026-10-31, finding 1).
+    if (note->type < 0 || note->type >= WMAP_NOTE_TYPE_COUNT) return false;
+
     if (tig_file_fread(&size, sizeof(size), 1, stream) != 1) return false;
+
+    // FIX: the length is bounded by the 250-byte field it fills (review
+    // 2026-10-22, finding 2).
+    if (size < 0 || (size_t)size >= sizeof(note->str)) return false;
 
     memset(note->str, 0, sizeof(note->str));
     if (tig_file_fread(note->str, 1, size, stream) != size) return false;
+
+    return true;
+}
+
+// CE: the world notes in the save stream and the town notes in
+// `Save\Current\<town>.tmn` are both a count and then that many notes into a
+// 200-entry array; one reader refuses a count the array cannot hold (review
+// 2026-10-22 finding 2 bounded the world count only; 2026-10-31 finding 1).
+static bool wmap_ui_notes_read(WmapNote* notes, int cnt, TigFile* stream)
+{
+    int note;
+
+    if (cnt < 0 || cnt > WMAP_UI_NOTES_MAX) {
+        tig_debug_printf("WMapUI: Load: refusing implausible note count %d.\n", cnt);
+        return false;
+    }
+
+    for (note = 0; note < cnt; note++) {
+        if (!wmap_ui_town_note_load(&(notes[note]), stream)) {
+            return false;
+        }
+    }
 
     return true;
 }
@@ -1125,10 +1196,10 @@ void wmap_ui_open(void)
 void wmap_ui_select(int64_t obj, int spell)
 {
     wmap_ui_obj = obj;
-    dword_65E968 = 0;
+    wmap_ui_route_step = 0;
     wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].length = 0;
     wmap_ui_selecting = true;
-    dword_66D880 = 0;
+    wmap_ui_can_travel = 0;
     wmap_ui_spell = spell;
     wmap_ui_open_internal();
 }
@@ -1195,7 +1266,7 @@ void wmap_ui_open_internal(void)
 
     if (!wmap_load_worldmap_info()) {
         if (wmap_ui_selecting) {
-            sub_452650(pc_obj);
+            magictech_teleport_to_area(pc_obj);
             return;
         }
 
@@ -1212,7 +1283,7 @@ void wmap_ui_open_internal(void)
     if (wmap_ui_selecting) {
         wmap_ui_townmap = TOWNMAP_NONE;
     } else {
-        sub_560EF0();
+        wmap_ui_can_travel_update();
     }
 
     if (wmap_ui_created) {
@@ -1228,14 +1299,14 @@ void wmap_ui_open_internal(void)
         return;
     }
 
-    sub_424070(player_get_local_pc_obj(), 4, false, true);
+    anim_interrupt_all_goals_of_obj(player_get_local_pc_obj(), 4, false, true);
 
     if (!wmap_ui_create()) {
         wmap_ui_close();
         intgame_mode_set(INTGAME_MODE_MAIN);
 
         if (wmap_ui_selecting) {
-            sub_452650(pc_obj);
+            magictech_teleport_to_area(pc_obj);
             return;
         }
 
@@ -1307,7 +1378,7 @@ bool wmap_load_worldmap_info(void)
             wmap_ui_mode_info[WMAP_UI_MODE_WORLD].num_tiles = wmap_ui_mode_info[WMAP_UI_MODE_WORLD].num_hor_tiles * wmap_ui_mode_info[WMAP_UI_MODE_WORLD].num_vert_tiles;
             wmap_ui_mode_info[WMAP_UI_MODE_WORLD].tiles = (WmapTile*)CALLOC(wmap_ui_mode_info[WMAP_UI_MODE_WORLD].num_tiles, sizeof(WmapTile));
 
-            // FIXME: Meaningless, calloc already zeroes it out.
+            // NOTE: Verified against 0x560C1B-0x560C55 - original CALLOCs the tile array and then zeroes each flags field again; transcription faithful.
             for (idx = 0; idx < wmap_ui_mode_info[WMAP_UI_MODE_WORLD].num_tiles; idx++) {
                 wmap_ui_mode_info[WMAP_UI_MODE_WORLD].tiles[idx].flags = 0;
             }
@@ -1329,9 +1400,9 @@ bool wmap_load_worldmap_info(void)
 
         tig_str_parse_named_str_value(&str, "ZoomedName:", wmap_ui_mode_info[WMAP_UI_MODE_WORLD].str);
 
-        dword_66D87C = 0;
+        wmap_ui_map_keyed_to = 0;
         if (tig_str_parse_named_value(&str, "MapKeyedTo:", &map_keyed_to)) {
-            dword_66D87C = map_keyed_to;
+            wmap_ui_map_keyed_to = map_keyed_to;
         }
 
         for (idx = 0; idx < wmap_ui_mode_info[WMAP_UI_MODE_WORLD].num_tiles; idx++) {
@@ -1356,6 +1427,9 @@ bool wmap_load_worldmap_info(void)
         wmap_ui_mode_info[WMAP_UI_MODE_WORLD].map_width = wmap_ui_mode_info[WMAP_UI_MODE_WORLD].tile_width * wmap_ui_mode_info[WMAP_UI_MODE_WORLD].num_hor_tiles;
         wmap_ui_mode_info[WMAP_UI_MODE_WORLD].map_height = wmap_ui_mode_info[WMAP_UI_MODE_WORLD].tile_height * wmap_ui_mode_info[WMAP_UI_MODE_WORLD].num_vert_tiles;
         wmap_ui_mode_info[WMAP_UI_MODE_WORLD].str[0] = '\0';
+        // FIX (porting bug #241): the fallback also clears the keyed map
+        // (0x560E18); CE left the previous module's.
+        wmap_ui_map_keyed_to = 0;
     }
 
     for (idx = 0; idx < WMAP_UI_MODE_COUNT; idx++) {
@@ -1374,30 +1448,35 @@ bool wmap_load_worldmap_info(void)
         wmap_info->field_198 = -1;
     }
 
-    dword_5C9AD8 = -1;
+    wmap_ui_selected_waypoint = -1;
     wmap_ui_note_width = wmap_note_type_info[WMAP_NOTE_TYPE_LOC].width;
     wmap_ui_note_height = wmap_note_type_info[WMAP_NOTE_TYPE_LOC].height;
-    qword_66D850 = 320;
-    sub_560EE0();
+    wmap_ui_snap_range = 320;
+    wmap_ui_info_loaded_hook();
 
     wmap_ui_info_loaded = true;
 
     return true;
 }
 
+// NOTE: Empty in the original too - 0x560EE0 is a bare `ret`, a sixth
+// instance of the stubbed-hook class documented above wmap_ui_note_added_hook. Called
+// once, right after the wmap info loads. Left as `sub_`; an empty body
+// gives nothing to name from.
+//
 // 0x560EE0
-void sub_560EE0(void)
+void wmap_ui_info_loaded_hook(void)
 {
 }
 
 // 0x560EF0
-void sub_560EF0(void)
+void wmap_ui_can_travel_update(void)
 {
-    dword_66D880 = 0;
+    wmap_ui_can_travel = 0;
     wmap_ui_townmap = townmap_get(sector_id_from_loc(obj_field_int64_get(player_get_local_pc_obj(), OBJ_F_LOCATION)));
-    if (map_current_map() == dword_66D87C) {
+    if (map_current_map() == wmap_ui_map_keyed_to) {
         if (wmap_ui_townmap == TOWNMAP_NONE) {
-            dword_66D880 = 1;
+            wmap_ui_can_travel = 1;
         }
     }
 }
@@ -1416,11 +1495,11 @@ void wmap_ui_close(void)
     if (pc_obj != OBJ_HANDLE_NULL
         && (obj_field_int32_get(pc_obj, OBJ_F_FLAGS) & OF_OFF) != 0) {
         critter_toggle_on_off(pc_obj);
-        sub_4AA580(pc_obj);
+        ai_allow_attacking(pc_obj);
     }
 
     if (intgame_mode_set(INTGAME_MODE_MAIN) && wmap_ui_created) {
-        sub_564070(false);
+        wmap_ui_close_note_editor(false);
         wmap_ui_state_set(WMAP_UI_STATE_NORMAL);
         intgame_pc_lens_do(PC_LENS_MODE_NONE, NULL);
         ambient_lighting_enable();
@@ -1431,12 +1510,12 @@ void wmap_ui_close(void)
         for (index = 0; index < WMAP_NOTE_TYPE_COUNT; index++) {
             tig_font_destroy(wmap_note_type_info[index].font);
         }
-        tig_video_buffer_destroy(dword_64E7F4);
+        tig_video_buffer_destroy(wmap_ui_video_buffer);
         wmap_ui_created = 0;
         wmap_ui_obj = OBJ_HANDLE_NULL;
         wmap_ui_spell = -1;
         wmap_ui_destroy();
-        sub_560010();
+        wmap_ui_town_shutdown();
     }
 }
 
@@ -1508,13 +1587,13 @@ bool wmap_ui_create(void)
         }
 
         if (is_default_wmap()) {
-            dword_66D6F8 = 2000;
+            wmap_ui_width_in_sectors = 2000;
         } else {
             int64_t limit_x;
             int64_t limit_y;
 
             location_limits_get(&limit_x, &limit_y);
-            dword_66D6F8 = (int)(limit_x / 64);
+            wmap_ui_width_in_sectors = (int)(limit_x / 64);
         }
 
         if (dword_66D9CC == 0) {
@@ -1528,7 +1607,8 @@ bool wmap_ui_create(void)
 
     if (tig_art_anim_data(art_id, &art_anim_data) != TIG_OK) {
         tig_debug_printf("wmap_ui_create: ERROR: tig_art_anim_data failed!\n");
-        exit(EXIT_SUCCESS); // FIXME: Should be EXIT_FAILURE.
+        // NOTE: Verified against 0x561339-0x561342 - original falls through to this shared error path and calls exit(0); transcription faithful (EXIT_SUCCESS == 0).
+        exit(EXIT_SUCCESS);
     }
 
     src_rect.x = wmap_ui_window_frame.x;
@@ -1547,9 +1627,9 @@ bool wmap_ui_create(void)
     art_blit_info.dst_rect = &dst_rect;
 
     if (!intgame_big_window_lock(wmap_ui_message_filter, &wmap_ui_window)) {
-        // FIXME: Message is misleading.
+        // NOTE: Verified against 0x561339-0x561342 - original also prints the tig_art_anim_data message on window-lock failure, then calls exit(0); transcription faithful.
         tig_debug_printf("wmap_ui_create: ERROR: tig_art_anim_data failed!\n");
-        exit(EXIT_SUCCESS); // FIXME: Should be EXIT_FAILURE.
+        exit(EXIT_SUCCESS);
     }
 
     tig_window_blit_art(wmap_ui_window, &art_blit_info);
@@ -1581,12 +1661,13 @@ bool wmap_ui_create(void)
     vb_create_info.flags = TIG_VIDEO_BUFFER_CREATE_COLOR_KEY | TIG_VIDEO_BUFFER_CREATE_SYSTEM_MEMORY;
     vb_create_info.width = wmap_note_type_icon_max_width + 203;
     vb_create_info.height = 50;
-    vb_create_info.background_color = dword_64E03C;
-    vb_create_info.color_key = dword_64E03C;
+    vb_create_info.background_color = wmap_ui_color_key;
+    vb_create_info.color_key = wmap_ui_color_key;
 
-    if (tig_video_buffer_create(&vb_create_info, &dword_64E7F4) != TIG_OK) {
+    if (tig_video_buffer_create(&vb_create_info, &wmap_ui_video_buffer) != TIG_OK) {
         tig_debug_printf("wmap_ui_create: ERROR: tig_video_buffer_create failed!\n");
-        exit(EXIT_SUCCESS); // FIXME: Should be `EXIT_FAILURE`.
+        // NOTE: Verified against 0x561321-0x56132F - original calls exit(0) here too; transcription faithful.
+        exit(EXIT_SUCCESS);
     }
 
     wmap_ui_pc_lens.window_handle = wmap_ui_window;
@@ -1596,12 +1677,12 @@ bool wmap_ui_create(void)
 
     for (index = area_count() - 1; index > 0; index--) {
         if (area_is_known(player_get_local_pc_obj(), index)) {
-            sub_562800(index);
+            wmap_ui_add_area_note(index);
         }
     }
 
-    sub_561430(loc);
-    sub_563590(&(wmap_ui_mode_info[wmap_ui_mode].field_3C), false);
+    wmap_ui_center_on_location(loc);
+    wmap_ui_set_scroll_origin(&(wmap_ui_mode_info[wmap_ui_mode].field_3C), false);
 
     mode = wmap_ui_mode;
     wmap_ui_mode = -1;
@@ -1609,20 +1690,20 @@ bool wmap_ui_create(void)
 
     dword_5C9B18 = -1;
     wmap_ui_compass_arrow_frame_set(1);
-    wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].field_3C8 = dword_66D880 != 0;
+    wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].field_3C8 = wmap_ui_can_travel != 0;
     wmap_ui_created = true;
 
     return true;
 }
 
 // 0x561430
-void sub_561430(int64_t location)
+void wmap_ui_center_on_location(int64_t location)
 {
     WmapCoords coords;
     int x;
     int y;
 
-    sub_561490(location, &coords);
+    wmap_ui_loc_to_coords(location, &coords);
 
     x = coords.x;
     if (x > 99999 || x == 0) {
@@ -1634,18 +1715,18 @@ void sub_561430(int64_t location)
         y = 180;
     }
 
-    sub_5614C0(x, y);
+    wmap_ui_scroll_to(x, y);
 }
 
 // 0x561490
-void sub_561490(int64_t location, WmapCoords* coords)
+void wmap_ui_loc_to_coords(int64_t location, WmapCoords* coords)
 {
-    coords->x = dword_66D6F8 - ((location >> 6) & 0x3FFFFFF);
+    coords->x = wmap_ui_width_in_sectors - ((location >> 6) & 0x3FFFFFF);
     coords->y = (location >> 32) >> 6;
 }
 
 // 0x5614C0
-void sub_5614C0(int x, int y)
+void wmap_ui_scroll_to(int x, int y)
 {
     wmap_ui_mode_info[wmap_ui_mode].field_3C.x = x;
     wmap_ui_mode_info[wmap_ui_mode].field_3C.y = y;
@@ -1678,10 +1759,10 @@ bool wmap_ui_state_set(WmapUiState state)
     if (wmap_ui_state != state) {
         switch (state) {
         case WMAP_UI_STATE_NORMAL:
-            wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].field_3C8 = dword_66D880 != 0;
+            wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].field_3C8 = wmap_ui_can_travel != 0;
             break;
         case WMAP_UI_STATE_MOVING:
-            if (!sub_565140()) {
+            if (!wmap_ui_moving_prepare()) {
                 return false;
             }
 
@@ -1697,7 +1778,7 @@ bool wmap_ui_state_set(WmapUiState state)
             wmap_ui_music_handle = gsound_play_music_indefinitely("sound\\music\\arcanum.mp3", 25);
             break;
         case WMAP_UI_STATE_EDITING:
-            dword_5C9AD8 = -1;
+            wmap_ui_selected_waypoint = -1;
             tig_art_interface_id_create(21, 0, 0, 0, &art_id);
             tig_mouse_cursor_set_art_id(art_id);
             refresh = true;
@@ -1708,7 +1789,7 @@ bool wmap_ui_state_set(WmapUiState state)
 
         switch (wmap_ui_state) {
         case WMAP_UI_STATE_1:
-            sub_564940();
+            wmap_ui_snap_selected_waypoint();
             refresh = true;
             break;
         case WMAP_UI_STATE_MOVING:
@@ -1717,17 +1798,17 @@ bool wmap_ui_state_set(WmapUiState state)
             if (pc_obj != OBJ_HANDLE_NULL
                 && (obj_field_int32_get(pc_obj, OBJ_F_FLAGS) & OF_OFF) != 0) {
                 critter_toggle_on_off(pc_obj);
-                sub_4AA580(pc_obj);
+                ai_allow_attacking(pc_obj);
             }
             timeevent_clear_all_typed(TIMEEVENT_TYPE_WORLDMAP);
             wmap_ui_state = state;
             intgame_pc_lens_do(PC_LENS_MODE_PASSTHROUGH, &wmap_ui_pc_lens);
-            sub_561800(&(wmap_info->field_3C), &loc);
+            wmap_ui_coords_to_loc(&(wmap_info->field_3C), &loc);
             wmap_ui_teleport(loc);
-            sub_5649F0(loc);
+            wmap_ui_travel_to_loc(loc);
             break;
         case WMAP_UI_STATE_EDITING:
-            sub_564070(1);
+            wmap_ui_close_note_editor(1);
             tig_art_interface_id_create(0, 0, 0, 0, &art_id);
             tig_mouse_cursor_set_art_id(art_id);
             break;
@@ -1739,7 +1820,7 @@ bool wmap_ui_state_set(WmapUiState state)
         wmap_ui_state = state;
 
         if (refresh) {
-            sub_5649C0();
+            wmap_ui_route_changed_hook();
             wmap_ui_mode_info[wmap_ui_mode].refresh();
         }
     }
@@ -1748,12 +1829,12 @@ bool wmap_ui_state_set(WmapUiState state)
 }
 
 // 0x561800
-void sub_561800(WmapCoords* coords, int64_t* loc_ptr)
+void wmap_ui_coords_to_loc(WmapCoords* coords, int64_t* loc_ptr)
 {
     int x;
     int y;
 
-    x = ((dword_66D6F8 - coords->x) << 6) + 32;
+    x = ((wmap_ui_width_in_sectors - coords->x) << 6) + 32;
     y = (coords->y << 6) + 32;
     *loc_ptr = location_make(x, y);
 }
@@ -1789,7 +1870,8 @@ bool wmap_ui_message_filter(TigMessage* msg)
     // area.
     if (msg->type == TIG_MESSAGE_MOUSE) {
         TigRect rect = { 0, 0, 800, 600 };
-        hrp_apply(&rect, GRAVITY_CENTER_HORIZONTAL | GRAVITY_CENTER_VERTICAL);
+        // MenuPosition: world map locks that panel, so its mouse math must match.
+        hrp_apply(&rect, GRAVITY_CENTER_HORIZONTAL | hrp_menu_gravity());
         msg->data.mouse.x -= rect.x;
         msg->data.mouse.y -= rect.y;
     }
@@ -1813,7 +1895,7 @@ bool wmap_ui_message_filter(TigMessage* msg)
             }
 
             if (wmap_info->field_2BC != NULL) {
-                wmap_info->field_2BC(msg->data.mouse.x, msg->data.mouse.y, &stru_64E7E8);
+                wmap_info->field_2BC(msg->data.mouse.x, msg->data.mouse.y, &wmap_ui_mouse_coords);
             }
 
             switch (wmap_ui_mode) {
@@ -1821,15 +1903,15 @@ bool wmap_ui_message_filter(TigMessage* msg)
                 switch (wmap_ui_state) {
                 case WMAP_UI_STATE_NORMAL: {
                     if (wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].field_3C8) {
-                        if (sub_564780(&stru_64E7E8, &dword_5C9AD8)) {
-                            sub_5649D0(wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[dword_5C9AD8].field_4);
+                        if (wmap_ui_waypoint_at_coords(&wmap_ui_mouse_coords, &wmap_ui_selected_waypoint)) {
+                            wmap_ui_waypoint_field_4_hook(wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[wmap_ui_selected_waypoint].field_4);
                             wmap_ui_state_set(WMAP_UI_STATE_1);
                             wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].field_3C8 = 0;
                             return true;
                         }
 
-                        if (sub_5627B0(&stru_64E7E8) && sub_5643E0(&stru_64E7E8)) {
-                            dword_5C9AD8 = wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].length - 1;
+                        if (wmap_ui_can_travel_to_coords(&wmap_ui_mouse_coords) && wmap_ui_add_waypoint(&wmap_ui_mouse_coords)) {
+                            wmap_ui_selected_waypoint = wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].length - 1;
                             wmap_ui_state_set(WMAP_UI_STATE_1);
                             wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].field_3C8 = 0;
                             return true;
@@ -1841,25 +1923,25 @@ bool wmap_ui_message_filter(TigMessage* msg)
                     return true;
                 }
                 case WMAP_UI_STATE_1:
-                    if (!dword_66D880) {
+                    if (!wmap_ui_can_travel) {
                         return true;
                     }
 
-                    sub_562AF0(msg->data.mouse.x, msg->data.mouse.y);
+                    wmap_ui_edge_scroll(msg->data.mouse.x, msg->data.mouse.y);
 
-                    if (!sub_5627B0(&stru_64E7E8)) {
+                    if (!wmap_ui_can_travel_to_coords(&wmap_ui_mouse_coords)) {
                         return true;
                     }
 
-                    sub_564830(dword_5C9AD8, &stru_64E7E8);
+                    wmap_ui_waypoint_update_hook(wmap_ui_selected_waypoint, &wmap_ui_mouse_coords);
 
                     return true;
                 case WMAP_UI_STATE_EDITING: {
                     int id;
-                    if (find_note_by_coords(&stru_64E7E8, &id)) {
-                        sub_564360(id);
+                    if (find_note_by_coords(&wmap_ui_mouse_coords, &id)) {
+                        wmap_ui_edit_note(id);
                     } else {
-                        sub_563F90(&stru_64E7E8);
+                        wmap_ui_begin_new_note(&wmap_ui_mouse_coords);
                     }
                     return true;
                 }
@@ -1873,14 +1955,14 @@ bool wmap_ui_message_filter(TigMessage* msg)
                 switch (wmap_ui_state) {
                 case WMAP_UI_STATE_NORMAL:
                     if (wmap_ui_routes[WMAP_ROUTE_TYPE_TOWN].field_3C8) {
-                        if (sub_564780(&stru_64E7E8, &dword_5C9AD8)) {
-                            sub_5649D0(wmap_ui_routes[WMAP_ROUTE_TYPE_TOWN].waypoints[dword_5C9AD8].field_4);
+                        if (wmap_ui_waypoint_at_coords(&wmap_ui_mouse_coords, &wmap_ui_selected_waypoint)) {
+                            wmap_ui_waypoint_field_4_hook(wmap_ui_routes[WMAP_ROUTE_TYPE_TOWN].waypoints[wmap_ui_selected_waypoint].field_4);
                             wmap_ui_routes[WMAP_ROUTE_TYPE_TOWN].field_3C8 = 0;
                             return true;
                         }
 
-                        if (sub_5627B0(&stru_64E7E8) && sub_5643E0(&stru_64E7E8)) {
-                            dword_5C9AD8 = wmap_ui_routes[WMAP_ROUTE_TYPE_TOWN].length - 1;
+                        if (wmap_ui_can_travel_to_coords(&wmap_ui_mouse_coords) && wmap_ui_add_waypoint(&wmap_ui_mouse_coords)) {
+                            wmap_ui_selected_waypoint = wmap_ui_routes[WMAP_ROUTE_TYPE_TOWN].length - 1;
                             wmap_ui_routes[WMAP_ROUTE_TYPE_TOWN].field_3C8 = 0;
                             return true;
                         }
@@ -1898,7 +1980,7 @@ bool wmap_ui_message_filter(TigMessage* msg)
         case TIG_MESSAGE_MOUSE_LEFT_BUTTON_UP:
             switch (wmap_ui_mode) {
             case WMAP_UI_MODE_WORLD:
-                wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].field_3C8 = dword_66D880 != 0;
+                wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].field_3C8 = wmap_ui_can_travel != 0;
                 if (wmap_ui_state == WMAP_UI_STATE_1 || wmap_ui_state == WMAP_UI_STATE_NAVIGATING) {
                     wmap_ui_state_set(WMAP_UI_STATE_NORMAL);
                 }
@@ -1908,12 +1990,12 @@ bool wmap_ui_message_filter(TigMessage* msg)
                 // subsequent "mouse up" event to the destination map (which
                 // may have unexpected consequences like starting a dialog).
                 if (wmap_ui_selecting) {
-                    wmap_info->field_2BC(msg->data.mouse.x, msg->data.mouse.y, &stru_64E7E8);
+                    wmap_info->field_2BC(msg->data.mouse.x, msg->data.mouse.y, &wmap_ui_mouse_coords);
 
                     int64_t loc;
-                    sub_561800(&stru_64E7E8, &loc);
+                    wmap_ui_coords_to_loc(&wmap_ui_mouse_coords, &loc);
 
-                    int area = area_get_nearest_known_area(loc, player_get_local_pc_obj(), qword_66D850);
+                    int area = area_get_nearest_known_area(loc, player_get_local_pc_obj(), wmap_ui_snap_range);
                     if (area <= 0) {
                         return true;
                     }
@@ -1926,7 +2008,7 @@ bool wmap_ui_message_filter(TigMessage* msg)
                     int64_t pc_obj = player_get_local_pc_obj();
                     if (antiteleport_check(pc_obj, loc)) {
                         if (player_is_local_pc_obj(wmap_ui_obj)) {
-                            sub_4507B0(wmap_ui_obj, wmap_ui_spell);
+                            magictech_charge_wmap_spell_fatigue(wmap_ui_obj, wmap_ui_spell);
                         }
 
                         if (area_get_last_known_area(pc_obj) == area) {
@@ -1952,10 +2034,10 @@ bool wmap_ui_message_filter(TigMessage* msg)
                     && msg->data.mouse.x < wmap_info->field_14.x + wmap_info->field_14.width
                     && msg->data.mouse.y < wmap_info->field_14.y + wmap_info->field_14.height
                     && wmap_ui_state == WMAP_UI_STATE_NORMAL) {
-                    sub_563B10(msg->data.mouse.x, msg->data.mouse.y, &stru_64E7E8);
+                    wmap_continent_xy_to_coords(msg->data.mouse.x, msg->data.mouse.y, &wmap_ui_mouse_coords);
                     wmap_ui_mode_set(WMAP_UI_MODE_WORLD);
-                    sub_563590(&stru_64E7E8, 0);
-                    sub_563270();
+                    wmap_ui_set_scroll_origin(&wmap_ui_mouse_coords, 0);
+                    wmap_ui_refresh();
                 }
                 break;
             case WMAP_UI_MODE_TOWN:
@@ -1987,14 +2069,14 @@ bool wmap_ui_message_filter(TigMessage* msg)
             WmapRouteType route_type = wmap_ui_mode == WMAP_UI_MODE_TOWN
                 ? WMAP_ROUTE_TYPE_TOWN
                 : WMAP_ROUTE_TYPE_WORLD;
-            if (dword_5C9AD8 == -1) {
-                dword_5C9AD8 = wmap_ui_routes[route_type].length - 1;
+            if (wmap_ui_selected_waypoint == -1) {
+                wmap_ui_selected_waypoint = wmap_ui_routes[route_type].length - 1;
             }
 
-            if (dword_5C9AD8 >= 0) {
-                sub_564840(dword_5C9AD8);
-                if (dword_5C9AD8 >= wmap_ui_routes[route_type].length) {
-                    dword_5C9AD8 = wmap_ui_routes[route_type].length - 1;
+            if (wmap_ui_selected_waypoint >= 0) {
+                wmap_ui_remove_waypoint(wmap_ui_selected_waypoint);
+                if (wmap_ui_selected_waypoint >= wmap_ui_routes[route_type].length) {
+                    wmap_ui_selected_waypoint = wmap_ui_routes[route_type].length - 1;
                 }
             }
 
@@ -2010,11 +2092,11 @@ bool wmap_ui_message_filter(TigMessage* msg)
                 && msg->data.mouse.x < wmap_info->field_14.x + wmap_info->field_14.width
                 && msg->data.mouse.y < wmap_info->field_14.y + wmap_info->field_14.height) {
                 if (wmap_ui_mode == WMAP_UI_MODE_WORLD || wmap_ui_mode == WMAP_UI_MODE_CONTINENT) {
-                    wmap_info->field_2BC(msg->data.mouse.x, msg->data.mouse.y, &stru_64E7E8);
+                    wmap_info->field_2BC(msg->data.mouse.x, msg->data.mouse.y, &wmap_ui_mouse_coords);
                 }
 
                 if (wmap_ui_mode != WMAP_UI_MODE_TOWN) {
-                    wmap_ui_draw_coords(&stru_64E7E8);
+                    wmap_ui_draw_coords(&wmap_ui_mouse_coords);
                 }
 
                 inside = true;
@@ -2025,12 +2107,12 @@ bool wmap_ui_message_filter(TigMessage* msg)
                 switch (wmap_ui_state) {
                 case WMAP_UI_STATE_NORMAL:
                     if (inside) {
-                        wmap_info->field_2BC(msg->data.mouse.x, msg->data.mouse.y, &stru_64E7E8);
+                        wmap_info->field_2BC(msg->data.mouse.x, msg->data.mouse.y, &wmap_ui_mouse_coords);
 
                         int id;
-                        if (find_note_by_coords(&stru_64E7E8, &id)) {
+                        if (find_note_by_coords(&wmap_ui_mouse_coords, &id)) {
                             if (wmap_info->field_198 != id) {
-                                WmapNote* note = sub_563D90(id);
+                                WmapNote* note = wmap_ui_find_note(id);
                                 if (note->id < 200) {
                                     wmap_info->field_198 = id;
                                     intgame_message_window_display_str(-1, area_get_description(note->id));
@@ -2047,10 +2129,14 @@ bool wmap_ui_message_filter(TigMessage* msg)
 
                     return true;
                 case WMAP_UI_STATE_1:
-                    if (wmap_info) {
-                        sub_562AF0(msg->data.mouse.x, msg->data.mouse.y);
-                        if (sub_5627B0(&stru_64E7E8)) {
-                            sub_564830(dword_5C9AD8, &stru_64E7E8);
+                    // FIX (porting bug #239): only with the pointer inside the
+                    // map (0x562018 `test ebx,ebx` on the inside flag); CE
+                    // tested wmap_info, always set, so a drag that left the
+                    // map kept scrolling it.
+                    if (inside) {
+                        wmap_ui_edge_scroll(msg->data.mouse.x, msg->data.mouse.y);
+                        if (wmap_ui_can_travel_to_coords(&wmap_ui_mouse_coords)) {
+                            wmap_ui_waypoint_update_hook(wmap_ui_selected_waypoint, &wmap_ui_mouse_coords);
                         }
                     }
 
@@ -2060,12 +2146,12 @@ bool wmap_ui_message_filter(TigMessage* msg)
                 }
             case WMAP_UI_MODE_CONTINENT: {
                 if (inside) {
-                    wmap_info->field_2BC(msg->data.mouse.x, msg->data.mouse.y, &stru_64E7E8);
+                    wmap_info->field_2BC(msg->data.mouse.x, msg->data.mouse.y, &wmap_ui_mouse_coords);
 
                     int id;
-                    if (find_note_by_coords(&stru_64E7E8, &id)) {
+                    if (find_note_by_coords(&wmap_ui_mouse_coords, &id)) {
                         if (wmap_info->field_198 != id) {
-                            WmapNote* note = sub_563D90(id);
+                            WmapNote* note = wmap_ui_find_note(id);
                             if (note->id < 200) {
                                 wmap_info->field_198 = id;
                                 intgame_message_window_display_str(-1, area_get_description(note->id));
@@ -2085,12 +2171,12 @@ bool wmap_ui_message_filter(TigMessage* msg)
                 switch (wmap_ui_state) {
                 case WMAP_UI_STATE_NORMAL:
                     if (inside) {
-                        wmap_info->field_2BC(msg->data.mouse.x, msg->data.mouse.y, &stru_64E7E8);
+                        wmap_info->field_2BC(msg->data.mouse.x, msg->data.mouse.y, &wmap_ui_mouse_coords);
 
                         int id;
-                        if (find_note_by_coords(&stru_64E7E8, &id)) {
+                        if (find_note_by_coords(&wmap_ui_mouse_coords, &id)) {
                             if (wmap_info->field_198 != id) {
-                                WmapNote* note = sub_563D90(id);
+                                WmapNote* note = wmap_ui_find_note(id);
                                 intgame_message_window_display_str(-1, note->str);
                             }
                         }
@@ -2104,8 +2190,8 @@ bool wmap_ui_message_filter(TigMessage* msg)
                     return true;
                 case WMAP_UI_STATE_1:
                     if (inside) {
-                        sub_562AF0(msg->data.mouse.x, msg->data.mouse.y);
-                        if (!sub_5627B0(&stru_64E7E8)) {
+                        wmap_ui_edge_scroll(msg->data.mouse.x, msg->data.mouse.y);
+                        if (!wmap_ui_can_travel_to_coords(&wmap_ui_mouse_coords)) {
                             return true;
                         }
                     }
@@ -2155,7 +2241,7 @@ bool wmap_ui_message_filter(TigMessage* msg)
 
             if (msg->data.button.button_handle == wmap_ui_navigate_button_info.button_handle) {
                 if (wmap_info->navigatable && !wmap_ui_navigating) {
-                    sub_563590(&(wmap_info->field_3C), true);
+                    wmap_ui_set_scroll_origin(&(wmap_info->field_3C), true);
                 } else {
                     wmap_ui_navigating = false;
                 }
@@ -2168,19 +2254,19 @@ bool wmap_ui_message_filter(TigMessage* msg)
                 }
 
                 if (wmap_ui_state == WMAP_UI_STATE_NORMAL) {
-                    if (dword_66D880) {
+                    if (wmap_ui_can_travel) {
                         WmapRouteType route_type = wmap_ui_mode == WMAP_UI_MODE_TOWN
                             ? WMAP_ROUTE_TYPE_TOWN
                             : WMAP_ROUTE_TYPE_WORLD;
                         if (wmap_ui_routes[route_type].length > 0) {
-                            dword_5C9AD8 = -1;
+                            wmap_ui_selected_waypoint = -1;
 
                             if (wmap_ui_state_set(WMAP_UI_STATE_MOVING)) {
                                 TimeEvent timeevent;
                                 DateTime datetime;
 
                                 timeevent.type = TIMEEVENT_TYPE_WORLDMAP;
-                                sub_45A950(&datetime, 50);
+                                datetime_from_milliseconds(&datetime, 50);
                                 timeevent_add_delay(&timeevent, &datetime);
 
                                 return true;
@@ -2192,13 +2278,13 @@ bool wmap_ui_message_filter(TigMessage* msg)
                                 wmap_ui_routes[WMAP_ROUTE_TYPE_TOWN].waypoints[0].loc);
 
                             for (int idx = 1; idx < wmap_ui_routes[WMAP_ROUTE_TYPE_TOWN].length; idx++) {
-                                sub_433A00(player_get_local_pc_obj(),
+                                anim_goal_move_to_tile_append(player_get_local_pc_obj(),
                                     wmap_ui_routes[WMAP_ROUTE_TYPE_TOWN].waypoints[idx].loc,
                                     tig_net_is_active()
                                         && !tig_net_is_host());
                             }
 
-                            sub_436D20(0x80000, 0);
+                            anim_scratch_goal_turn_on_flags(0x80000, 0);
                             wmap_ui_close();
                         }
                     }
@@ -2280,8 +2366,12 @@ bool wmap_ui_message_filter(TigMessage* msg)
                 return false;
             }
 
+            // FIX (porting bug #237): Z does nothing while travelling
+            // (0x562565 `je` to `return 1`), and from the continent with a
+            // town map open it switches to the town map (0x56258A to
+            // `push 2` at 0x5621AB); CE had the town switch on the travel
+            // test and none on the continent.
             if (wmap_ui_state == WMAP_UI_STATE_MOVING) {
-                wmap_ui_mode_set(WMAP_UI_MODE_TOWN);
                 return true;
             }
 
@@ -2297,11 +2387,12 @@ bool wmap_ui_message_filter(TigMessage* msg)
                 return true;
             }
 
+            wmap_ui_mode_set(WMAP_UI_MODE_TOWN);
             return true;
         case SDL_SCANCODE_HOME:
             if (wmap_ui_state != WMAP_UI_STATE_MOVING) {
                 gsound_play_sfx(0, 1);
-                sub_563590(&(wmap_info->field_3C), true);
+                wmap_ui_set_scroll_origin(&(wmap_info->field_3C), true);
             }
             return true;
         case SDL_SCANCODE_LEFT:
@@ -2333,7 +2424,30 @@ bool wmap_ui_message_filter(TigMessage* msg)
                 return false;
             }
 
-            // TODO: Incomplete.
+            // FIX (porting bug #238): Delete removes the selected waypoint, or
+            // the last when none is selected, as the right button does
+            // (0x562682-0x5626C8, wmap_ui_remove_waypoint at 0x5626C8, then
+            // 0x5626F7 ends a move); CE left it a TODO that did nothing.
+            {
+                WmapRouteType route_type = wmap_ui_mode == WMAP_UI_MODE_TOWN
+                    ? WMAP_ROUTE_TYPE_TOWN
+                    : WMAP_ROUTE_TYPE_WORLD;
+                if (wmap_ui_selected_waypoint == -1) {
+                    wmap_ui_selected_waypoint = wmap_ui_routes[route_type].length - 1;
+                }
+
+                if (wmap_ui_selected_waypoint >= 0) {
+                    wmap_ui_remove_waypoint(wmap_ui_selected_waypoint);
+                    if (wmap_ui_selected_waypoint >= wmap_ui_routes[route_type].length) {
+                        wmap_ui_selected_waypoint = wmap_ui_routes[route_type].length - 1;
+                    }
+                }
+            }
+
+            if (wmap_ui_state == WMAP_UI_STATE_MOVING) {
+                wmap_ui_state_set(WMAP_UI_STATE_NORMAL);
+            }
+
             return true;
         case SDL_SCANCODE_D:
             if (!msg->data.keyboard.pressed
@@ -2343,7 +2457,7 @@ bool wmap_ui_message_filter(TigMessage* msg)
 
                 for (int area = area_count() - 1; area > 0; area--) {
                     area_set_known(player_get_local_pc_obj(), area);
-                    sub_562800(area);
+                    wmap_ui_add_area_note(area);
                 }
 
                 wmap_info->refresh();
@@ -2358,7 +2472,7 @@ bool wmap_ui_message_filter(TigMessage* msg)
 }
 
 // 0x5627B0
-bool sub_5627B0(WmapCoords* coords)
+bool wmap_ui_can_travel_to_coords(WmapCoords* coords)
 {
     int64_t loc;
 
@@ -2366,12 +2480,16 @@ bool sub_5627B0(WmapCoords* coords)
         return 1;
     }
 
-    sub_561800(coords, &loc);
-    return sub_5627F0(loc);
+    wmap_ui_coords_to_loc(coords, &loc);
+    return wmap_ui_loc_travel_allowed(loc);
 }
 
+// Constant-true predicate: 0x5627F0 is literally `mov eax, 1; ret` in the exe,
+// so the location is ignored and wmap_ui_can_travel_to_coords always says yes.
+// The name records what the call site asks, not a check that shipped.
+//
 // 0x5627F0
-bool sub_5627F0(int64_t loc)
+bool wmap_ui_loc_travel_allowed(int64_t loc)
 {
     (void)loc;
 
@@ -2379,7 +2497,7 @@ bool sub_5627F0(int64_t loc)
 }
 
 // 0x562800
-void sub_562800(int id)
+void wmap_ui_add_area_note(int id)
 {
     WmapNote note;
     const char* name;
@@ -2392,8 +2510,8 @@ void sub_562800(int id)
     name = area_get_name(id);
     if (name != NULL) {
         strncpy(note.str, name, sizeof(note.str));
-        sub_561490(area_get_location(id), &(note.coords));
-        sub_563C60(&note);
+        wmap_ui_loc_to_coords(area_get_location(id), &(note.coords));
+        wmap_ui_add_note(&note);
     }
 }
 
@@ -2413,7 +2531,7 @@ void wmap_ui_draw_coords(WmapCoords* coords)
     y = wmap_ui_offset_y + coords->y;
 
     for (index = 0; index < 2; index++) {
-        if (tig_video_buffer_fill(dword_64E7F4, &stru_66D708, dword_64E03C) == TIG_OK) {
+        if (tig_video_buffer_fill(wmap_ui_video_buffer, &wmap_ui_coords_text_rect, wmap_ui_color_key) == TIG_OK) {
             tig_window_fill(wmap_ui_window,
                 &wmap_ui_lat_long_frame[index],
                 tig_color_make(0, 0, 0));
@@ -2432,7 +2550,7 @@ void wmap_ui_draw_coords(WmapCoords* coords)
             }
 
             tig_font_push(wmap_note_type_info[WMAP_NOTE_TYPE_NOTE].font);
-            if (tig_font_write(dword_64E7F4, str, &stru_66D708, &dst_rect) == TIG_OK) {
+            if (tig_font_write(wmap_ui_video_buffer, str, &wmap_ui_coords_text_rect, &dst_rect) == TIG_OK) {
                 dst_rect.x = wmap_ui_lat_long_frame[index].x;
                 dst_rect.y = wmap_ui_lat_long_frame[index].y;
 
@@ -2443,7 +2561,7 @@ void wmap_ui_draw_coords(WmapCoords* coords)
 
                 tig_window_copy_from_vbuffer(wmap_ui_window,
                     &dst_rect,
-                    dword_64E7F4,
+                    wmap_ui_video_buffer,
                     &src_rect);
             }
             tig_font_pop();
@@ -2458,30 +2576,30 @@ void wmap_ui_navigate(int x, int y)
         return;
     }
 
-    if (x >= stru_5C9A88.x
-        && y >= stru_5C9A88.y
-        && x < stru_5C9A88.x + stru_5C9A88.width
-        && y < stru_5C9A88.y + stru_5C9A88.height) {
+    if (x >= wmap_ui_nav_deadzone_frame.x
+        && y >= wmap_ui_nav_deadzone_frame.y
+        && x < wmap_ui_nav_deadzone_frame.x + wmap_ui_nav_deadzone_frame.width
+        && y < wmap_ui_nav_deadzone_frame.y + wmap_ui_nav_deadzone_frame.height) {
         return;
     }
 
     wmap_ui_navigating = true;
 
-    if (y < stru_5C9A88.y) {
+    if (y < wmap_ui_nav_deadzone_frame.y) {
         wmap_ui_scroll_internal(0, 8);
-    } else if (y > stru_5C9A88.y + stru_5C9A88.height) {
+    } else if (y > wmap_ui_nav_deadzone_frame.y + wmap_ui_nav_deadzone_frame.height) {
         wmap_ui_scroll_internal(4, 8);
     }
 
-    if (x < stru_5C9A88.x) {
+    if (x < wmap_ui_nav_deadzone_frame.x) {
         wmap_ui_scroll_internal(6, 8);
-    } else if (x > stru_5C9A88.x + stru_5C9A88.width) {
+    } else if (x > wmap_ui_nav_deadzone_frame.x + wmap_ui_nav_deadzone_frame.width) {
         wmap_ui_scroll_internal(2, 8);
     }
 }
 
 // 0x562AF0
-void sub_562AF0(int x, int y)
+void wmap_ui_edge_scroll(int x, int y)
 {
     if (y < wmap_ui_mode_info[wmap_ui_mode].field_14.y + 23) {
         wmap_ui_scroll_internal(0, 10);
@@ -2555,7 +2673,7 @@ void wmap_ui_mode_set(WmapUiMode mode)
         }
         break;
     default:
-        if (dword_66D880) {
+        if (wmap_ui_can_travel) {
             if (wmap_ui_travel_button_info.button_handle != TIG_BUTTON_HANDLE_INVALID) {
                 tig_button_show(wmap_ui_travel_button_info.button_handle);
             }
@@ -2569,7 +2687,7 @@ void wmap_ui_mode_set(WmapUiMode mode)
 
     if (wmap_ui_window != TIG_WINDOW_HANDLE_INVALID) {
         v2 = mode;
-        if (!dword_66D880) {
+        if (!wmap_ui_can_travel) {
             v2 = 2;
         }
 
@@ -2583,8 +2701,8 @@ void wmap_ui_mode_set(WmapUiMode mode)
                 src_rect.width = art_frame_data.width;
                 src_rect.height = art_frame_data.height;
 
-                dst_rect.x = stru_5C9A78.x;
-                dst_rect.y = stru_5C9A78.y;
+                dst_rect.x = wmap_ui_mode_art_frame.x;
+                dst_rect.y = wmap_ui_mode_art_frame.y;
                 dst_rect.width = art_frame_data.width;
                 dst_rect.height = art_frame_data.height;
 
@@ -2597,7 +2715,7 @@ void wmap_ui_mode_set(WmapUiMode mode)
         }
 
         wmap_ui_mode_info[wmap_ui_mode].refresh();
-        wmap_ui_draw_coords(&stru_64E7E8);
+        wmap_ui_draw_coords(&wmap_ui_mouse_coords);
     }
 }
 
@@ -2647,7 +2765,7 @@ bool wmap_load_townmap_info(void)
     wmTileArtUnloadMode(2, 0);
 
     for (index = 0; index < wmap_info->num_tiles; index++) {
-        sub_562F90(&(wmap_info->tiles[index]));
+        wmTileArtInit(&(wmap_info->tiles[index]));
         wmap_info->tiles[index].rect.width = wmap_info->tile_width;
         wmap_info->tiles[index].rect.height = wmap_info->tile_height;
     }
@@ -2657,13 +2775,13 @@ bool wmap_load_townmap_info(void)
     wmap_info->field_30 = wmap_info->num_vert_tiles * wmap_info->tile_height - wmap_info->field_28;
     wmap_info->field_64 = wmap_info->num_vert_tiles * wmap_info->tile_height - wmap_info->rect.height;
 
-    sub_563590(&(wmap_info->field_3C), false);
+    wmap_ui_set_scroll_origin(&(wmap_info->field_3C), false);
 
     return true;
 }
 
 // 0x562F90
-void sub_562F90(WmapTile* a1)
+void wmTileArtInit(WmapTile* a1)
 {
     a1->flags = 0;
     a1->field_18 = NULL;
@@ -2688,10 +2806,77 @@ void wmTileArtUnload(int tile)
     wmTileArtUnloadMode(wmap_ui_mode, tile);
 }
 
+// CE (card HW1): a map's tile pictures, kept when the map closes. The original
+// destroys every tile on each close (`wmap_ui_destroy`) and reads them again
+// from the archives on the next open; here an unloaded tile's picture is kept
+// per mode, for the map it belongs to (its tile name and count), and a lock
+// of that tile takes it back instead of reading it. Opening another map, or
+// another town, drops what was kept. The open and close paths are the
+// original's.
+typedef struct WmapTileKeep {
+    char name[TIG_MAX_PATH];
+    int count;
+    TigVideoBuffer** buffers;
+} WmapTileKeep;
+
+static WmapTileKeep wmap_ui_tile_keep[WMAP_UI_MODE_COUNT];
+
+static void wmap_ui_tile_keep_flush(WmapUiMode mode)
+{
+    WmapTileKeep* keep = &(wmap_ui_tile_keep[mode]);
+    int index;
+
+    for (index = 0; index < keep->count; index++) {
+        if (keep->buffers[index] != NULL) {
+            tig_video_buffer_destroy(keep->buffers[index]);
+        }
+    }
+    if (keep->buffers != NULL) {
+        FREE(keep->buffers);
+    }
+    keep->buffers = NULL;
+    keep->count = 0;
+    keep->name[0] = '\0';
+}
+
+// The slot for `tile` of the map `mode` shows now, the store first emptied if
+// it held another map's tiles.
+static TigVideoBuffer** wmap_ui_tile_keep_slot(WmapUiMode mode, int tile)
+{
+    WmapTileKeep* keep = &(wmap_ui_tile_keep[mode]);
+    WmapInfo* info = &(wmap_ui_mode_info[mode]);
+
+    if (keep->count != info->num_tiles || strcmp(keep->name, info->field_68) != 0) {
+        wmap_ui_tile_keep_flush(mode);
+        if (info->num_tiles <= 0) {
+            return NULL;
+        }
+        keep->buffers = (TigVideoBuffer**)CALLOC(info->num_tiles, sizeof(*keep->buffers));
+        keep->count = info->num_tiles;
+        SDL_strlcpy(keep->name, info->field_68, sizeof(keep->name));
+    }
+
+    return tile >= 0 && tile < keep->count ? &(keep->buffers[tile]) : NULL;
+}
+
 // 0x563000
 bool wmTileArtLockMode(WmapUiMode mode, int tile)
 {
     char path[TIG_MAX_PATH];
+    TigVideoBuffer** kept;
+    TigVideoBufferData kept_data;
+
+    kept = (wmap_ui_mode_info[mode].tiles[tile].flags & 0x1) == 0 ? wmap_ui_tile_keep_slot(mode, tile) : NULL;
+    if (kept != NULL && *kept != NULL && tig_video_buffer_data(*kept, &kept_data) == TIG_OK) {
+        wmap_ui_mode_info[mode].tiles[tile].video_buffer = *kept;
+        wmap_ui_mode_info[mode].tiles[tile].rect.x = 0;
+        wmap_ui_mode_info[mode].tiles[tile].rect.y = 0;
+        wmap_ui_mode_info[mode].tiles[tile].rect.width = kept_data.width;
+        wmap_ui_mode_info[mode].tiles[tile].rect.height = kept_data.height;
+        wmap_ui_mode_info[mode].tiles[tile].flags |= 0x1;
+        wmap_ui_mode_info[mode].num_loaded_tiles++;
+        *kept = NULL;
+    }
 
     if ((wmap_ui_mode_info[mode].tiles[tile].flags & 0x1) == 0) {
         if (mode == 2) {
@@ -2765,6 +2950,20 @@ bool wmTileArtUnlockMode(WmapUiMode mode, int tile)
 // 0x563210
 void wmTileArtUnloadMode(WmapUiMode mode, int tile)
 {
+    TigVideoBuffer** kept;
+
+    // CE (card HW1): kept for the same map's next opening (`wmap_ui_tile_keep`).
+    if ((wmap_ui_mode_info[mode].tiles[tile].flags & 0x1) != 0
+        && (kept = wmap_ui_tile_keep_slot(mode, tile)) != NULL) {
+        if (*kept != NULL) {
+            tig_video_buffer_destroy(*kept);
+        }
+        *kept = wmap_ui_mode_info[mode].tiles[tile].video_buffer;
+        wmap_ui_mode_info[mode].tiles[tile].flags &= ~0x1;
+        wmap_ui_mode_info[mode].num_loaded_tiles--;
+        return;
+    }
+
     if ((wmap_ui_mode_info[mode].tiles[tile].flags & 0x1) != 0) {
         if (tig_video_buffer_destroy(wmap_ui_mode_info[mode].tiles[tile].video_buffer) == TIG_OK) {
             wmap_ui_mode_info[mode].tiles[tile].flags &= ~0x1;
@@ -2776,7 +2975,7 @@ void wmTileArtUnloadMode(WmapUiMode mode, int tile)
 }
 
 // 0x563270
-void sub_563270(void)
+void wmap_ui_refresh(void)
 {
     if (wmap_ui_mode_info[wmap_ui_mode].refresh_rect != NULL) {
         wmap_ui_mode_info[wmap_ui_mode].refresh_rect(&(wmap_ui_mode_info[wmap_ui_mode].rect));
@@ -2784,7 +2983,7 @@ void sub_563270(void)
 }
 
 // 0x5632A0
-void sub_5632A0(int direction, int a2, int a3, int a4)
+void wmap_world_scroll(int direction, int a2, int a3, int a4)
 {
     (void)a2;
     (void)a3;
@@ -2810,7 +3009,7 @@ void sub_5632A0(int direction, int a2, int a3, int a4)
 }
 
 // 0x563300
-void sub_563300(int direction, int a2, int a3, int a4)
+void wmap_town_scroll(int direction, int a2, int a3, int a4)
 {
     WmapInfo* wmap_info;
     TigRect one;
@@ -2853,8 +3052,11 @@ void sub_563300(int direction, int a2, int a3, int a4)
     case 3:
         dx = -a4;
         dy = -a4;
-        one.height = wmap_ui_nav_cvr_frame.height + a4;
+        // FIX (porting bug #243): the strip is the bottom one - y comes from
+        // the full height before it is cut (0x5633F7-0x563421, as case 5); CE
+        // cut it first and got the top. Cases 3 and 4; no caller today.
         one.y = one.height + three.y - (a4 + wmap_ui_nav_cvr_frame.height);
+        one.height = wmap_ui_nav_cvr_frame.height + a4;
         two.width = 0;
         three.x += three.width - a4;
         three.width = a4;
@@ -2863,8 +3065,8 @@ void sub_563300(int direction, int a2, int a3, int a4)
     case 4:
         dx = 0;
         dy = -a4;
-        one.height = wmap_ui_nav_cvr_frame.height + a4;
         one.y = one.height + three.y - (wmap_ui_nav_cvr_frame.height + a4);
+        one.height = wmap_ui_nav_cvr_frame.height + a4;
         two.width = 0;
         three.width = 0;
         break;
@@ -2894,6 +3096,10 @@ void sub_563300(int direction, int a2, int a3, int a4)
         three.width = dy;
         three.height -= dy;
         break;
+    default:
+        // FIX (porting bug #243): an unknown direction scrolls nothing
+        // (0x56354C returns after its print); CE scrolled by garbage.
+        return;
     }
 
     tig_window_scroll_rect(wmap_ui_window, &(wmap_info->rect), dx, dy);
@@ -2914,7 +3120,7 @@ void sub_563300(int direction, int a2, int a3, int a4)
 }
 
 // 0x563590
-void sub_563590(WmapCoords* coords, bool a2)
+void wmap_ui_set_scroll_origin(WmapCoords* coords, bool a2)
 {
     WmapInfo* wmap_info;
     int v1;
@@ -2932,7 +3138,10 @@ void sub_563590(WmapCoords* coords, bool a2)
     v2 = coords->y - wmap_info->field_28;
     if (v2 < 0) {
         v2 = 0;
-    } else if (v2 > wmap_info->field_24 + wmap_info->field_30) {
+        // FIX (porting bug #200): the y bound is the y origin plus the y extent
+        // (0x563590 adds +0x28 and +0x30), as the x branch adds +0x24 and
+        // +0x2C; CE added the x origin to the y extent.
+    } else if (v2 > wmap_info->field_28 + wmap_info->field_30) {
         v2 = wmap_info->field_30;
     }
 
@@ -2955,8 +3164,8 @@ void wmap_ui_handle_scroll(void)
     int vertical_direction = -69;
     bool scroll_horizontally = false;
 
-    if (tig_timer_between(dword_66D9D0, gamelib_ping_time) >= 10) {
-        dword_66D9D0 = gamelib_ping_time;
+    if (tig_timer_between(wmap_ui_scroll_timestamp, gamelib_ping_time) >= 10) {
+        wmap_ui_scroll_timestamp = gamelib_ping_time;
 
         if (wmap_ui_state != WMAP_UI_STATE_MOVING) {
             if (tig_kb_is_key_pressed(SDL_SCANCODE_LEFT)) {
@@ -3185,14 +3394,14 @@ void wmap_ui_scroll_internal(int direction, int scale)
 }
 
 // 0x563AC0
-void sub_563AC0(int x, int y, WmapCoords* coords)
+void wmap_world_xy_to_coords(int x, int y, WmapCoords* coords)
 {
     coords->x = x + wmap_ui_mode_info[wmap_ui_mode].field_34 - wmap_ui_mode_info[wmap_ui_mode].rect.x;
     coords->y = y + wmap_ui_mode_info[wmap_ui_mode].field_38 - wmap_ui_mode_info[wmap_ui_mode].rect.y - wmap_ui_window_frame.y;
 }
 
 // 0x563B10
-void sub_563B10(int x, int y, WmapCoords* coords)
+void wmap_continent_xy_to_coords(int x, int y, WmapCoords* coords)
 {
     TigRect rect;
     int64_t width;
@@ -3217,14 +3426,14 @@ void sub_563B10(int x, int y, WmapCoords* coords)
 }
 
 // 0x563C00
-void sub_563C00(int x, int y, WmapCoords* coords)
+void wmap_town_xy_to_coords(int x, int y, WmapCoords* coords)
 {
     coords->x = x + wmap_ui_mode_info[wmap_ui_mode].field_34 - wmap_ui_mode_info[wmap_ui_mode].rect.x;
     coords->y = y + wmap_ui_mode_info[wmap_ui_mode].field_38 - wmap_ui_mode_info[wmap_ui_mode].rect.y - wmap_ui_window_frame.y;
 }
 
 // 0x563C60
-bool sub_563C60(WmapNote* note)
+bool wmap_ui_add_note(WmapNote* note)
 {
     WmapInfo* wmap_info;
     int index;
@@ -3240,7 +3449,7 @@ bool sub_563C60(WmapNote* note)
         if (wmap_info->notes[index].id == note->id) {
             // Note already exists, copy over everything.
             wmap_info->notes[index] = *note;
-            sub_563D50(&(wmap_info->notes[index]));
+            wmap_ui_note_calc_rect(&(wmap_info->notes[index]));
             return true;
         }
     }
@@ -3248,10 +3457,10 @@ bool sub_563C60(WmapNote* note)
     if (index < 199) {
         // Note does not exists, but there is a room for a new note.
         wmap_info->notes[index] = *note;
-        sub_563D50(&(wmap_info->notes[index]));
+        wmap_ui_note_calc_rect(&(wmap_info->notes[index]));
         note->flags &= ~0x4;
         (*wmap_info->num_notes)++;
-        sub_563D80(wmap_info->notes[index].id, wmap_ui_mode);
+        wmap_ui_note_added_hook(wmap_info->notes[index].id, wmap_ui_mode);
         return true;
     }
 
@@ -3260,7 +3469,7 @@ bool sub_563C60(WmapNote* note)
 }
 
 // 0x563D50
-void sub_563D50(WmapNote* note)
+void wmap_ui_note_calc_rect(WmapNote* note)
 {
     note->field_18.x = note->coords.x;
     note->field_18.y = note->coords.y;
@@ -3268,15 +3477,25 @@ void sub_563D50(WmapNote* note)
     note->field_18.height = 50;
 }
 
+// NOTE: Five empty hooks, and all five are empty in the shipped game rather
+// than emptied here - 0x563D80, 0x5642E0, 0x564830, 0x5649C0 and 0x5649D0 are each a bare
+// `return` in the exe. They are called for real, so they are hooks Troika
+// stubbed rather than dead code, and an empty body gives nothing to name from.
+// Left as `sub_`, same as the anim goal table's constant stubs.
+//
+// wmap_ui_note_added_hook and wmap_ui_note_removed_hook are a pair: same `(note id, WmapUiMode)` signature,
+// called from opposite ends of note handling. Whatever notification Troika
+// meant to send when a note appeared or went away, neither half shipped.
+//
 // 0x563D80
-void sub_563D80(int a1, int a2)
+void wmap_ui_note_added_hook(int a1, int a2)
 {
     (void)a1;
     (void)a2;
 }
 
 // 0x563D90
-WmapNote* sub_563D90(int id)
+WmapNote* wmap_ui_find_note(int id)
 {
     int index;
 
@@ -3346,7 +3565,7 @@ bool find_note_by_coords_mode(WmapCoords* coords, int* id_ptr, WmapUiMode mode)
 }
 
 // 0x563F00
-bool sub_563F00(WmapCoords* coords, int64_t* a2)
+bool wmap_ui_snap_note_to_pc(WmapCoords* coords, int64_t* a2)
 {
     int64_t v1;
     int64_t pc_location;
@@ -3355,10 +3574,10 @@ bool sub_563F00(WmapCoords* coords, int64_t* a2)
         return false;
     }
 
-    sub_561800(coords, &v1);
+    wmap_ui_coords_to_loc(coords, &v1);
     pc_location = obj_field_int64_get(player_get_local_pc_obj(), OBJ_F_LOCATION);
-    if (location_dist(v1, pc_location) < qword_66D850) {
-        sub_561490(pc_location, coords);
+    if (location_dist(v1, pc_location) < wmap_ui_snap_range) {
+        wmap_ui_loc_to_coords(pc_location, coords);
         *a2 = pc_location;
         return true;
     }
@@ -3368,33 +3587,33 @@ bool sub_563F00(WmapCoords* coords, int64_t* a2)
 }
 
 // 0x563F90
-void sub_563F90(WmapCoords* coords)
+void wmap_ui_begin_new_note(WmapCoords* coords)
 {
-    stru_66D718.str[0] = '\0';
-    stru_66D718.type = dword_66D89C;
-    stru_66D718.coords = *coords;
-    sub_563D50(&stru_66D718);
-    stru_66D718.field_10 = 0;
-    sub_563F00(&(stru_66D718.coords), &(stru_66D718.field_10));
-    sub_564030(&stru_66D718);
+    wmap_ui_new_note.str[0] = '\0';
+    wmap_ui_new_note.type = wmap_ui_note_type;
+    wmap_ui_new_note.coords = *coords;
+    wmap_ui_note_calc_rect(&wmap_ui_new_note);
+    wmap_ui_new_note.field_10 = 0;
+    wmap_ui_snap_note_to_pc(&(wmap_ui_new_note.coords), &(wmap_ui_new_note.field_10));
+    wmap_ui_open_note_editor(&wmap_ui_new_note);
 }
 
 // 0x564000
-void sub_564000(int a1)
+void wmap_ui_set_note_type(int a1)
 {
     int v1[3];
 
     v1[0] = WMAP_NOTE_TYPE_NOTE;
     v1[1] = WMAP_NOTE_TYPE_SKULL;
     v1[2] = WMAP_NOTE_TYPE_CHEST;
-    dword_66D89C = v1[a1];
+    wmap_ui_note_type = v1[a1];
 }
 
 // 0x564030
-void sub_564030(WmapNote* note)
+void wmap_ui_open_note_editor(WmapNote* note)
 {
     iso_interface_window_set(ROTWIN_TYPE_MAP_NOTE);
-    dword_66D9D4 = note;
+    wmap_ui_edited_note = note;
     wmap_ui_textedit.buffer = note->str;
     textedit_ui_focus(&wmap_ui_textedit);
     wmap_ui_textedit_focused = true;
@@ -3402,11 +3621,11 @@ void sub_564030(WmapNote* note)
 }
 
 // 0x564070
-void sub_564070(bool a1)
+void wmap_ui_close_note_editor(bool a1)
 {
-    dword_66D9D4 = 0;
-    stru_66D718.str[0] = '\0';
-    stru_66D718.id = -1;
+    wmap_ui_edited_note = 0;
+    wmap_ui_new_note.str[0] = '\0';
+    wmap_ui_new_note.id = -1;
     wmap_ui_textedit_focused = false;
     textedit_ui_unfocus(&wmap_ui_textedit);
     wmap_ui_textedit.buffer = NULL;
@@ -3420,18 +3639,18 @@ void wmap_ui_textedit_on_enter(TextEdit* textedit)
 {
     bool should_refresh;
 
-    if (*textedit->buffer != '\0' && sub_5643C0(textedit->buffer)) {
-        if (textedit->buffer == stru_66D718.str) {
-            dword_66D9D4->flags = 0;
-            should_refresh = wmap_note_add(dword_66D9D4);
+    if (*textedit->buffer != '\0' && wmap_ui_str_has_content(textedit->buffer)) {
+        if (textedit->buffer == wmap_ui_new_note.str) {
+            wmap_ui_edited_note->flags = 0;
+            should_refresh = wmap_note_add(wmap_ui_edited_note);
         } else {
             should_refresh = true;
         }
     } else {
-        should_refresh = wmap_note_remove(dword_66D9D4);
+        should_refresh = wmap_note_remove(wmap_ui_edited_note);
     }
 
-    sub_564070(1);
+    wmap_ui_close_note_editor(1);
 
     if (should_refresh) {
         wmap_ui_mode_info[wmap_ui_mode].refresh();
@@ -3459,9 +3678,9 @@ bool wmap_note_add_mode(WmapNote* note, WmapUiMode mode)
     note->id = wmap_ui_mode_info[mode].field_194++;
     note->flags &= ~0x4;
     wmap_ui_mode_info[mode].notes[note_index] = *note;
-    sub_563D50(&(wmap_ui_mode_info[mode].notes[note_index]));
+    wmap_ui_note_calc_rect(&(wmap_ui_mode_info[mode].notes[note_index]));
     (*wmap_ui_mode_info[mode].num_notes)++;
-    sub_563D80(wmap_ui_mode_info[mode].notes[note_index].id, mode);
+    wmap_ui_note_added_hook(wmap_ui_mode_info[mode].notes[note_index].id, mode);
 
     return true;
 }
@@ -3494,8 +3713,8 @@ bool wmap_note_remove(WmapNote* note)
         return false;
     }
 
-    sub_5642F0(&(wmap_info->notes[index]));
-    sub_5642E0(wmap_info->notes[index].id, wmap_ui_mode);
+    wmap_ui_note_free_buffer(&(wmap_info->notes[index]));
+    wmap_ui_note_removed_hook(wmap_info->notes[index].id, wmap_ui_mode);
 
     (*wmap_info->num_notes)--;
 
@@ -3509,14 +3728,14 @@ bool wmap_note_remove(WmapNote* note)
 }
 
 // 0x5642E0
-void sub_5642E0(int id, WmapUiMode mode)
+void wmap_ui_note_removed_hook(int id, WmapUiMode mode)
 {
     (void)id;
     (void)mode;
 }
 
 // 0x5642F0
-void sub_5642F0(WmapNote* note)
+void wmap_ui_note_free_buffer(WmapNote* note)
 {
     if ((note->flags & 0x4) != 0) {
         tig_video_buffer_destroy(note->video_buffer);
@@ -3535,7 +3754,7 @@ void wmap_ui_textedit_on_change(TextEdit* textedit)
 }
 
 // 0x564360
-void sub_564360(int id)
+void wmap_ui_edit_note(int id)
 {
     WmapInfo* wmap_info;
     int index;
@@ -3551,13 +3770,13 @@ void sub_564360(int id)
         }
 
         if (index < cnt && (wmap_info->notes[index].flags & 0x2) == 0) {
-            sub_564030(&(wmap_info->notes[index]));
+            wmap_ui_open_note_editor(&(wmap_info->notes[index]));
         }
     }
 }
 
 // 0x5643C0
-bool sub_5643C0(const char* str)
+bool wmap_ui_str_has_content(const char* str)
 {
     while (*str != '\0') {
         if (*str != ' ') {
@@ -3570,7 +3789,7 @@ bool sub_5643C0(const char* str)
 }
 
 // 0x5643E0
-bool sub_5643E0(WmapCoords* coords)
+bool wmap_ui_add_waypoint(WmapCoords* coords)
 {
     int start = 0;
     WmapRouteType route_type = WMAP_ROUTE_TYPE_WORLD;
@@ -3583,7 +3802,7 @@ bool sub_5643E0(WmapCoords* coords)
     int steps;
     UiMessage ui_message;
 
-    if (dword_66D880) {
+    if (wmap_ui_can_travel) {
         if (wmap_ui_mode == WMAP_UI_MODE_TOWN) {
             route_type = WMAP_ROUTE_TYPE_TOWN;
         }
@@ -3618,7 +3837,7 @@ bool sub_5643E0(WmapCoords* coords)
 
         townmap_coords_to_loc(&wmap_ui_tmi, coords->x, coords->y, &to);
 
-        steps = sub_44EB40(player_get_local_pc_obj(), from, to);
+        steps = anim_path_is_possible(player_get_local_pc_obj(), from, to);
         if (steps == 0) {
             // "Your path is blocked. Try clicking closer to the previous
             // waypoint."
@@ -3631,7 +3850,7 @@ bool sub_5643E0(WmapCoords* coords)
         }
     } else {
         if (wp_idx == 0) {
-            sub_561800(&(wmap_ui_mode_info[wmap_ui_mode].field_3C), &from);
+            wmap_ui_coords_to_loc(&(wmap_ui_mode_info[wmap_ui_mode].field_3C), &from);
         } else {
             start = wmap_ui_routes[route_type].waypoints[wp_idx - 1].start + wmap_ui_routes[route_type].waypoints[wp_idx - 1].steps;
             from = wmap_ui_routes[route_type].waypoints[wp_idx - 1].loc;
@@ -3639,10 +3858,17 @@ bool sub_5643E0(WmapCoords* coords)
 
         path_info.from = sector_id_from_loc(from);
 
-        sub_561800(coords, &to);
+        wmap_ui_coords_to_loc(coords, &to);
+        // FIX (porting bug #240): the waypoint snaps to a known area close
+        // by before the path is planned (0x5644BA calls the snap, 0x5644BF
+        // re-reads the location); the clicked coordinates are still the ones
+        // stored. CE never snapped a new world waypoint.
+        wp->loc = to;
+        wmap_ui_snap_waypoint_to_area(wp);
+        to = wp->loc;
         path_info.to = sector_id_from_loc(to);
         path_info.max_rotations = 5000 - start;
-        path_info.rotations = &(byte_64E828[start]);
+        path_info.rotations = &(wmap_ui_route_rotations[start]);
 
         steps = wmap_path_make(&path_info);
         if (steps == 0) {
@@ -3657,7 +3883,7 @@ bool sub_5643E0(WmapCoords* coords)
         }
     }
 
-    dword_5C9AD8 = wmap_ui_routes[route_type].length;
+    wmap_ui_selected_waypoint = wmap_ui_routes[route_type].length;
 
     wp->steps = steps;
     wp->start = start;
@@ -3666,10 +3892,10 @@ bool sub_5643E0(WmapCoords* coords)
     wp->loc = to;
     wp->field_4 = -1;
 
-    sub_5648E0(wmap_ui_routes[route_type].length, wmap_ui_routes[route_type].field_3C4, false);
+    wmap_ui_waypoint_field_4_set(wmap_ui_routes[route_type].length, wmap_ui_routes[route_type].field_3C4, false);
     wmap_ui_routes[route_type].length++;
 
-    sub_5649C0();
+    wmap_ui_route_changed_hook();
 
     wmap_ui_mode_info[wmap_ui_mode].refresh();
 
@@ -3677,7 +3903,7 @@ bool sub_5643E0(WmapCoords* coords)
 }
 
 // 0x564780
-bool sub_564780(WmapCoords* coords, int* idx_ptr)
+bool wmap_ui_waypoint_at_coords(WmapCoords* coords, int* idx_ptr)
 {
     WmapRouteType route_type;
     int dx;
@@ -3691,10 +3917,13 @@ bool sub_564780(WmapCoords* coords, int* idx_ptr)
     dy = wmap_ui_note_height / 2 + 5;
 
     for (idx = wmap_ui_routes[route_type].length - 1; idx >= 0; idx--) {
+        // FIX (porting bug #242): the right and bottom edges are exclusive
+        // (0x5647EB `jge` miss, 0x564802 `jl` hit); CE's hit box was a pixel
+        // wider and taller.
         if (coords->x >= wmap_ui_routes[route_type].waypoints[idx].coords.x - dx
-            && coords->x <= wmap_ui_routes[route_type].waypoints[idx].coords.x + dx
+            && coords->x < wmap_ui_routes[route_type].waypoints[idx].coords.x + dx
             && coords->y >= wmap_ui_routes[route_type].waypoints[idx].coords.y - dy
-            && coords->y <= wmap_ui_routes[route_type].waypoints[idx].coords.y + dy) {
+            && coords->y < wmap_ui_routes[route_type].waypoints[idx].coords.y + dy) {
             *idx_ptr = idx;
             return true;
         }
@@ -3703,15 +3932,18 @@ bool sub_564780(WmapCoords* coords, int* idx_ptr)
     return false;
 }
 
+// Empty-hook twin from the note above wmap_ui_note_added_hook; the call site is the
+// "selected waypoint follows the mouse" path.
+//
 // 0x564830
-void sub_564830(int a1, WmapCoords* coords)
+void wmap_ui_waypoint_update_hook(int a1, WmapCoords* coords)
 {
     (void)a1;
     (void)coords;
 }
 
 // 0x564840
-void sub_564840(int a1)
+void wmap_ui_remove_waypoint(int a1)
 {
     WmapRouteType route_type;
     int index;
@@ -3726,17 +3958,22 @@ void sub_564840(int a1)
             wmap_ui_routes[route_type].waypoints[index] = wmap_ui_routes[route_type].waypoints[index + 1];
         }
 
-        sub_5649C0();
+        wmap_ui_route_changed_hook();
         wmap_ui_mode_info[wmap_ui_mode].refresh();
 
         if (wmap_ui_routes[route_type].length == 0) {
-            dword_65E968 = 0;
+            wmap_ui_route_step = 0;
         }
     }
 }
 
+// Sets `waypoints[a1].field_4`. The field is write-only in the shipped game:
+// initialised to -1, written only here, and read only to be handed to
+// wmap_ui_waypoint_field_4_hook (an empty hook). The field_4 name records the
+// storage, not an inferred meaning.
+//
 // 0x5648E0
-void sub_5648E0(int a1, int a2, bool a3)
+void wmap_ui_waypoint_field_4_set(int a1, int a2, bool a3)
 {
     WmapRouteType route_type;
 
@@ -3754,44 +3991,50 @@ void sub_5648E0(int a1, int a2, bool a3)
     wmap_ui_routes[route_type].waypoints[a1].field_4 = a2;
 
     if (a3) {
-        sub_5649C0();
+        wmap_ui_route_changed_hook();
         wmap_ui_mode_info[wmap_ui_mode].refresh();
     }
 }
 
 // 0x564940
-void sub_564940(void)
+void wmap_ui_snap_selected_waypoint(void)
 {
-    if (dword_5C9AD8 != -1 && wmap_ui_mode != WMAP_UI_MODE_TOWN) {
-        sub_564970(&(wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[dword_5C9AD8]));
+    if (wmap_ui_selected_waypoint != -1 && wmap_ui_mode != WMAP_UI_MODE_TOWN) {
+        wmap_ui_snap_waypoint_to_area(&(wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[wmap_ui_selected_waypoint]));
     }
 }
 
 // 0x564970
-void sub_564970(WmapRouteWaypoint* wp)
+void wmap_ui_snap_waypoint_to_area(WmapRouteWaypoint* wp)
 {
     int area;
 
-    area = area_get_nearest_known_area(wp->loc, player_get_local_pc_obj(), qword_66D850);
+    area = area_get_nearest_known_area(wp->loc, player_get_local_pc_obj(), wmap_ui_snap_range);
     if (area > 0) {
         wp->loc = area_get_location(area);
-        sub_561490(wp->loc, &(wp->coords));
+        wmap_ui_loc_to_coords(wp->loc, &(wp->coords));
     }
 }
 
+// Empty hook called after route edits; see the note above
+// wmap_ui_note_added_hook.
+//
 // 0x5649C0
-void sub_5649C0(void)
+void wmap_ui_route_changed_hook(void)
 {
 }
 
+// Empty hook that receives a waypoint's write-only field_4; see the note
+// above wmap_ui_note_added_hook.
+//
 // 0x5649D0
-void sub_5649D0(int a1)
+void wmap_ui_waypoint_field_4_hook(int a1)
 {
     (void)a1;
 }
 
 // 0x5649F0
-bool sub_5649F0(int64_t loc)
+bool wmap_ui_travel_to_loc(int64_t loc)
 {
     WmapInfo* wmap_info;
     int area;
@@ -3803,7 +4046,7 @@ bool sub_5649F0(int64_t loc)
     }
 
     if (wmap_ui_teleport(loc)) {
-        sub_561490(loc, &(wmap_info->field_3C));
+        wmap_ui_loc_to_coords(loc, &(wmap_info->field_3C));
     }
 
     if (wmap_info->refresh != NULL) {
@@ -3816,7 +4059,7 @@ bool sub_5649F0(int64_t loc)
 }
 
 // 0x564A70
-void sub_564A70(int64_t pc_obj, int64_t loc)
+void wmap_ui_discover_area(int64_t pc_obj, int64_t loc)
 {
     int area;
 
@@ -3827,7 +4070,7 @@ void sub_564A70(int64_t pc_obj, int64_t loc)
                 area_reset_last_known_area(pc_obj);
             }
             area_set_known(pc_obj, area);
-            sub_562800(area);
+            wmap_ui_add_area_note(area);
         }
 
         if (area_get_last_known_area(pc_obj) == area) {
@@ -3871,12 +4114,12 @@ void wmap_ui_mark_townmap(int64_t obj)
     }
 
     object_examine(obj, OBJ_HANDLE_NULL, note.str);
-    sub_563D50(&note);
+    wmap_ui_note_calc_rect(&note);
     note.field_10 = 0;
     note.flags = 0x2;
     note.type = WMAP_NOTE_TYPE_QUEST;
 
-    dword_66D878 = pc_townmap;
+    wmap_ui_loaded_townmap = pc_townmap;
 
     if (!wmap_note_add_mode(&note, 2)) {
         tig_debug_printf("WmapUI: WARNING: Attempt to mark TownMap Failed: Note didn't Add!\n");
@@ -3906,39 +4149,39 @@ bool wmap_ui_bkg_process_callback(TimeEvent* timeevent)
         v8 = wmap_info->field_3C;
 
         v6 = wmap_info->field_3C;
-        sub_565170(&v6);
-        sub_564E30(&v6, &loc);
+        wmap_ui_travel_step(&v6);
+        wmap_ui_coords_to_known_loc(&v6, &loc);
         wmap_info->field_3C = v6;
 
-        sub_564A70(player_get_local_pc_obj(), loc);
+        wmap_ui_discover_area(player_get_local_pc_obj(), loc);
 
-        if (dword_65E968 >= wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].start + wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].steps) {
+        if (wmap_ui_route_step >= wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].start + wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].steps) {
             v0 = true;
 
-            sub_564840(0);
+            wmap_ui_remove_waypoint(0);
 
             if (wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].length > 0) {
-                if (!sub_565140()) {
+                if (!wmap_ui_moving_prepare()) {
                     while (wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].length > 0) {
-                        sub_564840(0);
+                        wmap_ui_remove_waypoint(0);
                     }
 
-                    sub_5649F0(loc);
+                    wmap_ui_travel_to_loc(loc);
                 }
             } else {
-                if (sub_5649F0(loc)) {
+                if (wmap_ui_travel_to_loc(loc)) {
                     v1 = true;
                 }
             }
         }
 
-        sub_563590(&wmap_info->field_3C, false);
+        wmap_ui_set_scroll_origin(&wmap_info->field_3C, false);
         wmap_ui_compass_arrow_frame_set(wmap_ui_compass_arrow_frame_calc(&wmap_info->field_3C, &wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].coords));
-        sub_5649C0();
+        wmap_ui_route_changed_hook();
         wmap_ui_mode_info[wmap_ui_mode].refresh();
     }
 
-    sub_564EE0(&v8, &(wmap_info->field_3C), &v9);
+    wmap_ui_travel_time_calc(&v8, &(wmap_info->field_3C), &v9);
     if (!v0) {
         timeevent_inc_datetime(&v9);
     }
@@ -3950,53 +4193,53 @@ bool wmap_ui_bkg_process_callback(TimeEvent* timeevent)
     }
 
     if (wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].length <= 0
-        || dword_65E968 >= wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].start + wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].steps) {
+        || wmap_ui_route_step >= wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].start + wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].steps) {
         wmap_ui_state_set(WMAP_UI_STATE_NORMAL);
         wmap_ui_close();
-        dword_65E968 = 0;
+        wmap_ui_route_step = 0;
         wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].length = 0;
         return true;
     }
 
     next_timeevent.type = TIMEEVENT_TYPE_WORLDMAP;
-    sub_45A950(&datetime, 62);
+    datetime_from_milliseconds(&datetime, 62);
     timeevent_add_delay(&next_timeevent, &datetime);
     return true;
 }
 
 // 0x564E30
-void sub_564E30(WmapCoords* coords, int64_t* loc_ptr)
+void wmap_ui_coords_to_known_loc(WmapCoords* coords, int64_t* loc_ptr)
 {
     int x;
     int y;
     int area;
 
-    x = ((dword_66D6F8 - coords->x) << 6) + 32;
+    x = ((wmap_ui_width_in_sectors - coords->x) << 6) + 32;
     y = (coords->y << 6) + 32;
     *loc_ptr = location_make(x, y);
 
-    area = area_get_nearest_known_area(*loc_ptr, player_get_local_pc_obj(), qword_66D850);
+    area = area_get_nearest_known_area(*loc_ptr, player_get_local_pc_obj(), wmap_ui_snap_range);
     if (area > 0) {
         if (!area_is_known(player_get_local_pc_obj(), area)) {
             *loc_ptr = area_get_location(area);
-            sub_561490(*loc_ptr, coords);
+            wmap_ui_loc_to_coords(*loc_ptr, coords);
         }
     }
 }
 
 // 0x564EE0
-int64_t sub_564EE0(WmapCoords* a1, WmapCoords* a2, DateTime* datetime)
+int64_t wmap_ui_travel_time_calc(WmapCoords* a1, WmapCoords* a2, DateTime* datetime)
 {
     int64_t v1;
     int64_t v2;
     int v3;
 
-    sub_561800(a1, &v1);
-    sub_561800(a2, &v2);
+    wmap_ui_coords_to_loc(a1, &v1);
+    wmap_ui_coords_to_loc(a2, &v2);
     v3 = (int)(location_dist(v1, v2) / 64);
 
     if (datetime != NULL) {
-        sub_45A950(datetime, 3600000 * v3);
+        datetime_from_milliseconds(datetime, 3600000 * v3);
     }
 
     return v3;
@@ -4007,14 +4250,14 @@ void wmap_ui_notify_sector_changed(int64_t pc_obj, int64_t sec)
 {
     wmap_ui_townmap = townmap_get(sec);
     if (wmap_ui_townmap != TOWNMAP_NONE) {
-        sub_564A70(pc_obj, sector_loc_from_id(sec));
+        wmap_ui_discover_area(pc_obj, sector_loc_from_id(sec));
         wmap_ui_town_notes_load();
         ui_set_map_button(UI_PRIMARY_BUTTON_TOWNMAP);
     } else {
-        sub_5650C0();
+        wmap_ui_town_notes_flush();
         ui_set_map_button(UI_PRIMARY_BUTTON_WORLDMAP);
     }
-    sub_560EF0();
+    wmap_ui_can_travel_update();
 }
 
 // 0x564FD0
@@ -4022,34 +4265,34 @@ void wmap_ui_town_notes_load(void)
 {
     char path[TIG_MAX_PATH];
     TigFile* stream;
-    int index;
+    int cnt;
     bool success = true;
 
-    if (dword_66D878 != wmap_ui_townmap) {
-        sub_5650C0();
+    if (wmap_ui_loaded_townmap != wmap_ui_townmap) {
+        wmap_ui_town_notes_flush();
     }
-    dword_66D878 = wmap_ui_townmap;
+    wmap_ui_loaded_townmap = wmap_ui_townmap;
 
-    if (dword_66D878 != 0) {
+    if (wmap_ui_loaded_townmap != 0) {
         snprintf(path, sizeof(path),
             "%s\\%s.tmn",
             "Save\\Current",
-            townmap_name(dword_66D878));
+            townmap_name(wmap_ui_loaded_townmap));
 
         stream = tig_file_fopen(path, "rb");
         if (stream == NULL) {
             return;
         }
 
-        if (tig_file_fread(&wmap_ui_num_town_notes, sizeof(wmap_ui_num_town_notes), 1, stream) == 1
-            && tig_file_fread(&(wmap_ui_mode_info[WMAP_UI_MODE_TOWN].field_194), sizeof(wmap_ui_mode_info[WMAP_UI_MODE_TOWN].field_194), 1, stream) == 1) {
-            for (index = 0; index < wmap_ui_num_town_notes; index++) {
-                if (!wmap_ui_town_note_load(&(wmap_ui_town_notes[index]), stream)) {
-                    success = false;
-                    break;
-                }
-            }
+        // FIX: the count came out of the file unchecked and indexed a
+        // 200-entry array (review 2026-10-31, finding 1). A file refused
+        // part-way leaves no notes rather than a count over unread ones.
+        if (tig_file_fread(&cnt, sizeof(cnt), 1, stream) == 1
+            && tig_file_fread(&(wmap_ui_mode_info[WMAP_UI_MODE_TOWN].field_194), sizeof(wmap_ui_mode_info[WMAP_UI_MODE_TOWN].field_194), 1, stream) == 1
+            && wmap_ui_notes_read(wmap_ui_town_notes, cnt, stream)) {
+            wmap_ui_num_town_notes = cnt;
         } else {
+            wmap_ui_num_town_notes = 0;
             success = false;
         }
 
@@ -4062,12 +4305,12 @@ void wmap_ui_town_notes_load(void)
 }
 
 // 0x5650C0
-void sub_5650C0(void)
+void wmap_ui_town_notes_flush(void)
 {
-    if (dword_66D878 != 0) {
+    if (wmap_ui_loaded_townmap != 0) {
         wmap_ui_town_notes_save();
     }
-    dword_66D878 = 0;
+    wmap_ui_loaded_townmap = 0;
     wmap_ui_num_town_notes = 0;
 }
 
@@ -4104,9 +4347,9 @@ int wmap_ui_compass_arrow_frame_get(void)
 }
 
 // 0x565140
-bool sub_565140(void)
+bool wmap_ui_moving_prepare(void)
 {
-    if (!sub_424070(player_get_local_pc_obj(), 3, 0, 1)) {
+    if (!anim_interrupt_all_goals_of_obj(player_get_local_pc_obj(), 3, 0, 1)) {
         return false;
     }
 
@@ -4116,24 +4359,24 @@ bool sub_565140(void)
 }
 
 // 0x565170
-void sub_565170(WmapCoords* coords)
+void wmap_ui_travel_step(WmapCoords* coords)
 {
     int64_t loc;
     int64_t adjacent_sec;
 
-    sub_561800(coords, &loc);
-    sector_in_dir(sector_id_from_loc(loc), byte_64E828[dword_65E968], &adjacent_sec);
+    wmap_ui_coords_to_loc(coords, &loc);
+    sector_in_dir(sector_id_from_loc(loc), wmap_ui_route_rotations[wmap_ui_route_step], &adjacent_sec);
 
-    dword_65E968++;
-    if (dword_65E968 < wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].start + wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].steps) {
-        sub_561490(sector_loc_from_id(adjacent_sec), coords);
+    wmap_ui_route_step++;
+    if (wmap_ui_route_step < wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].start + wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].steps) {
+        wmap_ui_loc_to_coords(sector_loc_from_id(adjacent_sec), coords);
     } else {
-        sub_561490(wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].loc, coords);
+        wmap_ui_loc_to_coords(wmap_ui_routes[WMAP_ROUTE_TYPE_WORLD].waypoints[0].loc, coords);
     }
 }
 
 // 0x565230
-void sub_565230(void)
+void wmap_continent_refresh(void)
 {
     TigVideoBufferBlitInfo vb_blit_info;
     TigArtFrameData art_frame_data;
@@ -4178,10 +4421,14 @@ void sub_565230(void)
 
     for (idx = 0; idx < *wmap_ui_mode_info[WMAP_UI_MODE_WORLD].num_notes; idx++) {
         note = &(wmap_ui_mode_info[WMAP_UI_MODE_WORLD].notes[idx]);
+        // FIX: the original tests the type table by the NOTE's index (0x565387
+        // `cmp [ebx],1`, ebx stepping 0x18 per note from 0x5C9174), which reads
+        // past the 8-entry table from the ninth note on; CE tests the note's
+        // own type.
         if (wmap_note_type_info[note->type].enabled) {
             tmp_rect.x = vb_dst_rect.x + note->coords.x;
             tmp_rect.y = vb_dst_rect.y + note->coords.y + wmap_ui_window_frame.y;
-            sub_5656B0(tmp_rect.x, tmp_rect.y, &coords);
+            wmap_continent_scale_coords(tmp_rect.x, tmp_rect.y, &coords);
             tmp_rect.x = vb_dst_rect.x + coords.x;
             tmp_rect.y = vb_dst_rect.y + coords.y;
             tmp_rect.width = 2;
@@ -4192,10 +4439,13 @@ void sub_565230(void)
 
     area = area_get_last_known_area(player_get_local_pc_obj());
     if (area != AREA_UNKNOWN) {
-        sub_561490(area_get_location(area), &coords);
-        tmp_rect.x = vb_dst_rect.x + note->coords.x;
-        tmp_rect.y = vb_dst_rect.y + note->coords.y + wmap_ui_window_frame.y;
-        sub_5656B0(tmp_rect.x, tmp_rect.y, &coords);
+        wmap_ui_loc_to_coords(area_get_location(area), &coords);
+        // FIX (porting bug #244): the marker is placed at the area's own
+        // coordinates, just computed (0x565480, then 0x565489-0x5654A8 read
+        // them); CE used the last note's, stale - or unset with no notes.
+        tmp_rect.x = vb_dst_rect.x + coords.x;
+        tmp_rect.y = vb_dst_rect.y + coords.y + wmap_ui_window_frame.y;
+        wmap_continent_scale_coords(tmp_rect.x, tmp_rect.y, &coords);
         tmp_rect.x = vb_dst_rect.x + coords.x - 1;
         tmp_rect.y = vb_dst_rect.y + coords.y - 1;
         tmp_rect.width = 5;
@@ -4205,7 +4455,7 @@ void sub_565230(void)
 
     tmp_rect.x = vb_dst_rect.x + wmap_ui_mode_info[WMAP_UI_MODE_WORLD].field_3C.x;
     tmp_rect.y = vb_dst_rect.y + wmap_ui_mode_info[WMAP_UI_MODE_WORLD].field_3C.y + wmap_ui_window_frame.y;
-    sub_5656B0(tmp_rect.x, tmp_rect.y, &coords);
+    wmap_continent_scale_coords(tmp_rect.x, tmp_rect.y, &coords);
     tmp_rect.x = vb_dst_rect.x + coords.x;
     tmp_rect.y = vb_dst_rect.y + coords.y;
     tmp_rect.width = 3;
@@ -4232,7 +4482,7 @@ void sub_565230(void)
 }
 
 // 0x5656B0
-void sub_5656B0(int x, int y, WmapCoords* coords)
+void wmap_continent_scale_coords(int x, int y, WmapCoords* coords)
 {
     TigRect rect;
     int64_t width;
@@ -4297,9 +4547,14 @@ void wmap_world_refresh_rect(TigRect* rect)
         rect = &(wmap_info->rect);
     }
 
-    tmp_rect = *rect;
+    // FIX (porting bug #246): tiles and notes are placed relative to the
+    // whole map rect and only the fill and the overlays are clipped to the
+    // refreshed one (0x5657c8-0x5657f4 copies 0x5c922c, the fill takes
+    // param_1); CE offset everything by the refreshed rect's origin. Latent:
+    // the world and continent maps refresh the whole rect.
+    tmp_rect = wmap_info->rect;
 
-    tig_window_fill(wmap_ui_window, &tmp_rect, tig_color_make(0, 0, 0));
+    tig_window_fill(wmap_ui_window, rect, tig_color_make(0, 0, 0));
 
     if (wmap_info->field_68[0] == '\0') {
         return;
@@ -4389,20 +4644,20 @@ void wmap_world_refresh_rect(TigRect* rect)
     for (idx = 0; idx < *wmap_info->num_notes; idx++) {
         note = &(wmap_info->notes[idx]);
         if (wmap_note_type_info[note->type].enabled
-            && sub_565CF0(note)) {
-            sub_566D10(note->type, &(note->coords), &tmp_rect, rect, wmap_info);
-            sub_565D00(note, &tmp_rect, rect);
+            && wmap_ui_note_is_drawable(note)) {
+            wmap_note_icon_blit(note->type, &(note->coords), &tmp_rect, rect, wmap_info);
+            wmap_note_blit(note, &tmp_rect, rect);
         }
     }
 
-    sub_566A80(wmap_info, &tmp_rect, rect);
+    wmap_ui_route_draw(wmap_info, &tmp_rect, rect);
 
     area = area_get_last_known_area(player_get_local_pc_obj());
     if (area != AREA_UNKNOWN) {
         WmapCoords coords;
 
-        sub_561490(area_get_location(area), &coords);
-        sub_566D10(WMAP_NOTE_TYPE_NEW_LOC, &coords, &tmp_rect, rect, wmap_info);
+        wmap_ui_loc_to_coords(area_get_location(area), &coords);
+        wmap_note_icon_blit(WMAP_NOTE_TYPE_NEW_LOC, &coords, &tmp_rect, rect, wmap_info);
     }
 
     offset_x = wmap_info->field_3C.x - wmap_note_type_info[WMAP_NOTE_TYPE_CROSS].width / 2 - wmap_info->field_34;
@@ -4422,7 +4677,7 @@ void wmap_world_refresh_rect(TigRect* rect)
         art_blit_info.art_id = wmap_note_type_info[WMAP_NOTE_TYPE_CROSS].art_id;
         art_blit_info.src_rect = &vb_dst_rect;
         art_blit_info.dst_rect = &dst_rect;
-        art_blit_info.dst_video_buffer = dword_64E7F4;
+        art_blit_info.dst_video_buffer = wmap_ui_video_buffer;
         tig_window_blit_art(wmap_ui_window, &art_blit_info);
     }
 
@@ -4440,8 +4695,12 @@ void wmap_world_refresh_rect(TigRect* rect)
     }
 }
 
+// Constant-true note drawability filter: 0x565CF0 is literally
+// `mov eax, 1; ret` in the exe. The name records the draw loop's question;
+// the filter never shipped.
+//
 // 0x565CF0
-bool sub_565CF0(WmapNote* note)
+bool wmap_ui_note_is_drawable(WmapNote* note)
 {
     (void)note;
 
@@ -4449,7 +4708,7 @@ bool sub_565CF0(WmapNote* note)
 }
 
 // 0x565D00
-void sub_565D00(WmapNote* note, TigRect* a2, TigRect* a3)
+void wmap_note_blit(WmapNote* note, TigRect* a2, TigRect* a3)
 {
     TigWindowBlitInfo win_blit_info;
     TigRect src_rect;
@@ -4506,16 +4765,17 @@ void wmap_note_vbid_lock(WmapNote* note)
         vb_create_info.flags = TIG_VIDEO_BUFFER_LOCKED | TIG_VIDEO_BUFFER_VIDEO_MEMORY;
         vb_create_info.width = wmap_note_type_icon_max_width + 203;
         vb_create_info.height = 50;
-        vb_create_info.background_color = dword_64E03C;
-        vb_create_info.color_key = dword_64E03C;
+        vb_create_info.background_color = wmap_ui_color_key;
+        vb_create_info.color_key = wmap_ui_color_key;
         if (tig_video_buffer_create(&vb_create_info, &(note->video_buffer)) != TIG_OK) {
             tig_debug_printf("wmap_note_vbid_lock: ERROR: tig_video_buffer_create failed!\n");
-            exit(EXIT_SUCCESS); // FIXME: Should be EXIT_FAILURE.
+            // NOTE: Verified against 0x565EA3-0x565EA5 - original calls exit(0); transcription faithful.
+            exit(EXIT_SUCCESS);
         }
 
         note->flags |= 0x4;
 
-        sub_565F00(note->video_buffer, &(note->field_18));
+        wmap_note_background_blit(note->video_buffer, &(note->field_18));
         tig_font_push(wmap_note_type_info[note->type].font);
         tig_font_write(note->video_buffer, note->str, &wmap_ui_note_bounds, &dirty_rect);
         tig_font_pop();
@@ -4523,7 +4783,7 @@ void wmap_note_vbid_lock(WmapNote* note)
 }
 
 // 0x565F00
-void sub_565F00(TigVideoBuffer* video_buffer, TigRect* rect)
+void wmap_note_background_blit(TigVideoBuffer* video_buffer, TigRect* rect)
 {
     TigVideoBufferBlitInfo vb_blit_info;
     TigRect src_rect;
@@ -4592,27 +4852,36 @@ void sub_565F00(TigVideoBuffer* video_buffer, TigRect* rect)
             idx = col + wmap_ui_mode_info[WMAP_UI_MODE_WORLD].num_hor_tiles * row;
             entry = &(wmap_ui_mode_info[WMAP_UI_MODE_WORLD].tiles[idx]);
 
-            src_rect.x = bounds.x + src_rect.width * min_x - offset_x;
-            src_rect.y = bounds.y + src_rect.height * min_y - offset_y;
+            // FIX (porting bug #245): each tile is placed at its own column
+            // and row, sized by its own rect, and the first tile outside the
+            // bounds ends the row (0x566032-0x56606c, 0x566081 jne
+            // 0x5660f7); CE placed every tile at the first one's position
+            // with the 5x5 initial size.
+            src_rect.width = entry->rect.width;
+            src_rect.height = entry->rect.height;
+            src_rect.x = bounds.x + src_rect.width * col - offset_x;
+            src_rect.y = bounds.y + src_rect.height * row - offset_y;
 
-            if (tig_rect_intersection(&src_rect, &bounds, &dst_rect) == TIG_OK) {
-                src_rect.x = dst_rect.x - src_rect.x;
-                src_rect.y = dst_rect.y - src_rect.y;
-                src_rect.width = dst_rect.width;
-                src_rect.height = dst_rect.height;
+            if (tig_rect_intersection(&src_rect, &bounds, &dst_rect) != TIG_OK) {
+                break;
+            }
 
-                if (wmTileArtLock(idx)) {
-                    dst_rect.x = 0;
-                    dst_rect.y = 0;
-                    vb_blit_info.src_video_buffer = entry->video_buffer;
+            src_rect.x = dst_rect.x - src_rect.x;
+            src_rect.y = dst_rect.y - src_rect.y;
+            src_rect.width = dst_rect.width;
+            src_rect.height = dst_rect.height;
 
-                    if (tig_video_buffer_blit(&vb_blit_info) != TIG_OK) {
-                        tig_debug_printf("WMapUI: Zoomed Blit: ERROR: Blit FAILED!\n");
-                        return;
-                    }
+            if (wmTileArtLock(idx)) {
+                dst_rect.x = 0;
+                dst_rect.y = 0;
+                vb_blit_info.src_video_buffer = entry->video_buffer;
 
-                    wmTileArtUnlock(idx);
+                if (tig_video_buffer_blit(&vb_blit_info) != TIG_OK) {
+                    tig_debug_printf("WMapUI: Zoomed Blit: ERROR: Blit FAILED!\n");
+                    return;
                 }
+
+                wmTileArtUnlock(idx);
             }
         }
     }
@@ -4760,13 +5029,13 @@ void wmap_town_refresh_rect(TigRect* rect)
             art_blit_info.flags = 0;
             art_blit_info.art_id = wmap_note_type_info[WMAP_NOTE_TYPE_QUEST].art_id;
             art_blit_info.src_rect = &vb_dst_rect;
-            art_blit_info.dst_video_buffer = dword_64E7F4;
+            art_blit_info.dst_video_buffer = wmap_ui_video_buffer;
             art_blit_info.dst_rect = &art_dst_rect;
             tig_window_blit_art(wmap_ui_window, &art_blit_info);
         }
     }
 
-    sub_566A80(&(wmap_ui_mode_info[WMAP_UI_MODE_TOWN]), &bounds, &dirty_rect);
+    wmap_ui_route_draw(&(wmap_ui_mode_info[WMAP_UI_MODE_TOWN]), &bounds, &dirty_rect);
     offset_x = wmap_ui_mode_info[WMAP_UI_MODE_TOWN].field_3C.x - wmap_note_type_info[WMAP_NOTE_TYPE_CROSS].width / 2 - wmap_ui_mode_info[WMAP_UI_MODE_TOWN].field_34;
     offset_y = wmap_ui_mode_info[WMAP_UI_MODE_TOWN].field_3C.y - wmap_note_type_info[WMAP_NOTE_TYPE_CROSS].height / 2 - wmap_ui_mode_info[WMAP_UI_MODE_TOWN].field_38;
 
@@ -4783,7 +5052,7 @@ void wmap_town_refresh_rect(TigRect* rect)
         art_blit_info.flags = 0;
         art_blit_info.art_id = wmap_note_type_info[WMAP_NOTE_TYPE_CROSS].art_id;
         art_blit_info.src_rect = &vb_dst_rect;
-        art_blit_info.dst_video_buffer = dword_64E7F4;
+        art_blit_info.dst_video_buffer = wmap_ui_video_buffer;
         art_blit_info.dst_rect = &art_dst_rect;
         tig_window_blit_art(wmap_ui_window, &art_blit_info);
     }
@@ -4809,7 +5078,7 @@ void wmap_town_refresh_rect(TigRect* rect)
             art_blit_info.flags = 0;
             art_blit_info.art_id = wmap_note_type_info[WMAP_NOTE_TYPE_CROSS].art_id;
             art_blit_info.src_rect = &vb_dst_rect;
-            art_blit_info.dst_video_buffer = dword_64E7F4;
+            art_blit_info.dst_video_buffer = wmap_ui_video_buffer;
             art_blit_info.dst_rect = &art_dst_rect;
             tig_window_blit_art(wmap_ui_window, &art_blit_info);
         }
@@ -4841,7 +5110,7 @@ void wmap_town_refresh_rect(TigRect* rect)
                     art_blit_info.flags = 0;
                     art_blit_info.art_id = wmap_note_type_info[WMAP_NOTE_TYPE_CROSS].art_id;
                     art_blit_info.src_rect = &vb_dst_rect;
-                    art_blit_info.dst_video_buffer = dword_64E7F4;
+                    art_blit_info.dst_video_buffer = wmap_ui_video_buffer;
                     art_blit_info.dst_rect = &art_dst_rect;
                     tig_window_blit_art(wmap_ui_window, &art_blit_info);
                 }
@@ -4866,7 +5135,7 @@ void wmap_town_refresh_rect(TigRect* rect)
 }
 
 // 0x566A80
-void sub_566A80(WmapInfo* a1, TigRect* a2, TigRect* a3)
+void wmap_ui_route_draw(WmapInfo* a1, TigRect* a2, TigRect* a3)
 {
     WmapRouteType route_type;
     TigArtBlitInfo art_blit_info;
@@ -4906,7 +5175,7 @@ void sub_566A80(WmapInfo* a1, TigRect* a2, TigRect* a3)
     art_blit_info.flags = 0;
     art_blit_info.art_id = wmap_note_type_info[WMAP_NOTE_TYPE_NOTE].art_id;
     art_blit_info.src_rect = &src_rect;
-    art_blit_info.dst_video_buffer = dword_64E7F4;
+    art_blit_info.dst_video_buffer = wmap_ui_video_buffer;
 
     for (index = 0; index < wmap_ui_routes[route_type].length; index++) {
         x2 = a2->x + wmap_ui_routes[route_type].waypoints[index].coords.x - a1->field_34;
@@ -4920,7 +5189,7 @@ void sub_566A80(WmapInfo* a1, TigRect* a2, TigRect* a3)
         if (tig_line_intersection(a3, &line) == TIG_OK) {
             tig_window_line(wmap_ui_window,
                 &line,
-                index == dword_5C9AD8 ? dword_64E034 : dword_65E974);
+                index == wmap_ui_selected_waypoint ? wmap_ui_route_selected_color : wmap_ui_route_color);
         }
 
         src_rect.x = x2 - wmap_note_type_info[WMAP_NOTE_TYPE_WAYPOINT].width / 2;
@@ -4948,14 +5217,14 @@ void sub_566A80(WmapInfo* a1, TigRect* a2, TigRect* a3)
 void wmap_ui_get_current_location(int64_t* loc_ptr)
 {
     if (wmap_ui_created && wmap_ui_state == WMAP_UI_STATE_MOVING) {
-        sub_561800(&wmap_ui_mode_info[wmap_ui_mode].field_3C, loc_ptr);
+        wmap_ui_coords_to_loc(&wmap_ui_mode_info[wmap_ui_mode].field_3C, loc_ptr);
     } else {
         *loc_ptr = obj_field_int64_get(player_get_local_pc_obj(), OBJ_F_LOCATION);
     }
 }
 
 // 0x566D10
-void sub_566D10(int type, WmapCoords* coords, TigRect* a3, TigRect* a4, WmapInfo* wmap_info)
+void wmap_note_icon_blit(int type, WmapCoords* coords, TigRect* a3, TigRect* a4, WmapInfo* wmap_info)
 {
     int dx;
     int dy;
@@ -4978,7 +5247,7 @@ void sub_566D10(int type, WmapCoords* coords, TigRect* a3, TigRect* a4, WmapInfo
 
         art_blit_info.flags = 0;
         art_blit_info.art_id = wmap_note_type_info[type].art_id;
-        art_blit_info.dst_video_buffer = dword_64E7F4;
+        art_blit_info.dst_video_buffer = wmap_ui_video_buffer;
         art_blit_info.src_rect = &src_rect;
         art_blit_info.dst_rect = &dst_rect;
         tig_window_blit_art(wmap_ui_window, &art_blit_info);

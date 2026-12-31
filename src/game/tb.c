@@ -1,12 +1,18 @@
 #include "game/tb.h"
 
 #include "game/gamelib.h"
+#include "game/highres_config.h"
 #include "game/object.h"
 
 /**
  * The maximum number of text bubbles that can be active simultaneously.
+ *
+ * CE (card HW1, zsogg 2026-11-11): 32, where the original has 8 (its array at
+ * 0x602930, 8 x 0x30). The ninth bubble replaced the oldest, so in a crowded
+ * town or a large fight lines went before they could be read. Each bubble's
+ * buffer is allocated at `tb_init`: about 5 MB at the stock size.
  */
-#define MAX_TEXT_BUBBLES 8
+#define MAX_TEXT_BUBBLES 32
 
 /**
  * The maximum width of the text bubble rectangle.
@@ -148,9 +154,9 @@ static int tb_text_duration;
  */
 static tig_window_handle_t tb_iso_window_handle;
 
-/**
- * 0x602AC0
- */
+// Write-only, in the original too: tb_init sets it to black and nothing reads it.
+//
+// 0x602AC0
 static int dword_602AC0;
 
 /**
@@ -206,8 +212,14 @@ bool tb_init(GameInitInfo* init_info)
 
     // Set up video buffer creation parameters.
     vb_create_info.flags = TIG_VIDEO_BUFFER_CREATE_SYSTEM_MEMORY | TIG_VIDEO_BUFFER_CREATE_COLOR_KEY;
-    vb_create_info.width = TEXT_BUBBLE_WIDTH;
-    vb_create_info.height = TEXT_BUBBLE_HEIGHT;
+    // DialogFont widens the bubble to fit the larger face. The content rect
+    // has to move with the buffer, or text gets laid out for a size the buffer
+    // does not have.
+    tb_content_rect.width = highres_dialog_metrics()->bubble_size;
+    tb_content_rect.height = highres_dialog_metrics()->bubble_size;
+
+    vb_create_info.width = tb_content_rect.width;
+    vb_create_info.height = tb_content_rect.height;
     vb_create_info.background_color = tb_background_color;
     vb_create_info.color_key = tb_background_color;
 
@@ -228,7 +240,8 @@ bool tb_init(GameInitInfo* init_info)
 
     // Set up font creation parameters.
     font.flags = TIG_FONT_NO_ALPHA_BLEND | TIG_FONT_CENTERED | TIG_FONT_SHADOW;
-    tig_art_interface_id_create(229, 0, 0, 0, &(font.art_id));
+    // DialogFont picks the face; art 229 is the stock size-12.
+    tig_art_interface_id_create(highres_dialog_metrics()->font_art, 0, 0, 0, &(font.art_id));
 
     // Create fonts for each text bubble type with appropriate colors.
     for (idx = 0; idx < TB_TYPE_COUNT; idx++) {

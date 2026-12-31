@@ -2,10 +2,17 @@
 
 #include "game/ai.h"
 #include "game/anim.h"
+#include "game/armor_rules.h"
 #include "game/background.h"
+#include "game/combat.h"
+#include "game/combat_observer.h"
+#include "game/crit_effects.h"
+#include "game/crit_guard.h"
 #include "game/critter.h"
+#include "game/dodge_rules.h"
 #include "game/effect.h"
 #include "game/fate.h"
+#include "game/feature.h"
 #include "game/gamelib.h"
 #include "game/item.h"
 #include "game/light.h"
@@ -13,8 +20,10 @@
 #include "game/mp_utils.h"
 #include "game/player.h"
 #include "game/random.h"
+#include "game/reload.h"
 #include "game/stat.h"
 #include "game/trap.h"
+#include "game/weapon_rules.h"
 
 #define FIRST_BASIC_SKILL_NAME_ID 0
 #define FIRST_TECH_SKILL_NAME_ID (FIRST_BASIC_SKILL_NAME_ID + BASIC_SKILL_COUNT)
@@ -23,10 +32,29 @@
 #define FIRST_TECH_SKILL_DESC_ID (FIRST_BASIC_SKILL_DESC_ID + BASIC_SKILL_COUNT)
 
 static int basic_skill_vs(int64_t obj, int skill, int64_t other_obj);
-static int max_skill_for_stat_level(int stat_level);
-static int skill_gambling_random_roll(void);
+int max_skill_for_stat_level(int stat_level);
+int skill_gambling_random_roll(void);
 static bool skill_invocation_check_crit_hit(int roll, int effectiveness, SkillInvocation* skill_invocation);
+static bool skill_is_attack(int skill);
+static bool skill_opening_shot(SkillInvocation* skill_invocation);
+
+// CE (criticals, milestone CR-2): a firearm's opening shot, under `opening
+// shot`: easier by this many difficulty points, and this many points more
+// likely to be critical (zsogg, 2026-10-10: from 20 and 10).
+#define SKILL_OPENING_SHOT_TO_HIT 35
+#define SKILL_OPENING_SHOT_CRITICAL 17
 static bool skill_invocation_check_crit_miss(int roll, int effectiveness, SkillInvocation* skill_invocation);
+
+// CE (criticals, milestone CR-0): the chance the last critical roll was
+// compared with, for `skill.roll`; -1 when neither check ran.
+static int skill_invocation_last_critical_chance = -1;
+
+// CE (IN-6, 2026-11-02): the terms the last `skill_invocation_difficulty`
+// added, for `skill.roll`. Recording only: nothing reads them back.
+static CombatObserverRollTerms skill_roll_terms;
+
+// Card DG1: the attacking weapon's DodgeShare, for the next Dodge roll only.
+static int skill_dodge_share = 100;
 static bool is_controlled_by_local_pc(int64_t obj);
 
 /**
@@ -79,7 +107,7 @@ static int skill_level_training_tbl[TRAINING_COUNT] = {
  *
  * 0x5B6F48
  */
-static int dword_5B6F48[TRAINING_COUNT - 1] = {
+static int skill_monstrous_melee_skill_reqs[TRAINING_COUNT - 1] = {
     /*       TRAINING_NONE */ 1,
     /* TRAINING_APPRENTICE */ 9,
     /*     TRAINING_EXPERT */ 18,
@@ -91,7 +119,7 @@ static int dword_5B6F48[TRAINING_COUNT - 1] = {
  *
  * 0x5B6F58
  */
-static int dword_5B6F58[TRAINING_COUNT - 1] = {
+static int skill_monstrous_melee_level_reqs[TRAINING_COUNT - 1] = {
     /*       TRAINING_NONE */ 10,
     /* TRAINING_APPRENTICE */ 20,
     /*     TRAINING_EXPERT */ 30,
@@ -220,7 +248,7 @@ const char* training_lookup_keys_tbl[TRAINING_COUNT] = {
  *
  * 0x5B7044
  */
-static int dword_5B7044[19] = {
+static int skill_contest_success_rates[19] = {
     /* -9 */ 55, // 13
     /* -8 */ 66, // 16
     /* -7 */ 78, // 19
@@ -281,7 +309,7 @@ static int skill_gambling_item_cost_tbl[21] = {
  *
  * 0x5B70E4
  */
-static int dword_5B70E4[9] = {
+static int skill_pickpocket_penalties[9] = {
     /*    HELMET */ 50,
     /*     RING1 */ 30,
     /*     RING2 */ 30,
@@ -659,11 +687,11 @@ int basic_skill_training_get(int64_t obj, int bs)
         // not stopped in the middle of the loop, `training` will reach the
         // value of 3 (which is `TRAINING_MASTER`).
         for (training = 0; training < TRAINING_COUNT - 1; training++) {
-            if (melee < dword_5B6F48[training]) {
+            if (melee < skill_monstrous_melee_skill_reqs[training]) {
                 break;
             }
 
-            if (level < dword_5B6F58[training]) {
+            if (level < skill_monstrous_melee_level_reqs[training]) {
                 break;
             }
         }
@@ -786,7 +814,11 @@ int basic_skill_effectiveness(int64_t obj, int bs, int64_t target_obj)
             value = 5 * level + 25;
             break;
         case BASIC_SKILL_DODGE:
-            value = 5 * level;
+            // FIX (porting bug #49): was `5 * level`. The original's jump
+            // table at 0x4C63DC sends Dodge (index 1) to 0x4C6333,
+            // `lea esi,[eax+eax]` - twice the level, 40 at Dodge 20 where CE
+            // gave 100, clamped to 95. The shipped UAP executable is the same.
+            value = 2 * level;
             break;
         case BASIC_SKILL_MELEE:
             value = 5 * level + 25;
@@ -802,7 +834,9 @@ int basic_skill_effectiveness(int64_t obj, int bs, int64_t target_obj)
             }
             break;
         case BASIC_SKILL_SPOT_TRAP:
-            value = 4 * level;
+            // CE (`trap spotting`; zsogg, 2026-10-22): the curve Melee and
+            // Bow have, 75% at 10 points where stock gives 40%.
+            value = feature_enabled(FEATURE_TRAP_SPOTTING) ? 5 * level + 25 : 4 * level;
             break;
         case BASIC_SKILL_HAGGLE:
             value = 4 * level + 10;
@@ -898,7 +932,7 @@ int basic_skill_vs(int64_t obj, int skill, int64_t other_obj)
     }
 
     // Otherwise, use the lookup table to determine success rate, scaled by 1/4.
-    return dword_5B7044[delta + 9] / 4;
+    return skill_contest_success_rates[delta + 9] / 4;
 }
 
 /**
@@ -958,9 +992,14 @@ int basic_skill_min_stat_level_required(int skill_level)
 }
 
 /**
+ * The percentage of the weapon damage range applied on a melee hit.
+ *
+ * NOTE: Constant 100 in both binaries (`mov eax, 0x64; ret` in the original),
+ * so the melee range scaling in item_weapon_damage is dead by construction.
+ *
  * 0x4C6510
  */
-int sub_4C6510(int64_t obj)
+int skill_melee_damage_percent_get(int64_t obj)
 {
     (void)obj;
 
@@ -1233,6 +1272,18 @@ char* tech_skill_description(int ts)
     return tech_skill_descriptions[ts];
 }
 
+// CE (`backstab rules`).
+int skill_backstab_crit_floor(int level)
+{
+    if (level >= 8) {
+        return 14;
+    }
+    if (level >= 4) {
+        return 8;
+    }
+    return 0;
+}
+
 /**
  * Retrieves the minimum skill level required for a training tier.
  *
@@ -1475,6 +1526,12 @@ bool skill_disarm_trap(int64_t obj, int a2, int64_t target_obj)
     return anim_goal_use_skill_on(obj, target_obj, OBJ_HANDLE_NULL, SKILL_DISARM_TRAPS, 2 << a2);
 }
 
+// CE (`dodge rules`, card DG1).
+void skill_dodge_share_set(int share)
+{
+    skill_dodge_share = share;
+}
+
 /**
  * Initializes a `SkillInvocation` structure to default values.
  *
@@ -1483,9 +1540,9 @@ bool skill_disarm_trap(int64_t obj, int a2, int64_t target_obj)
 void skill_invocation_init(SkillInvocation* skill_invocation)
 {
     skill_invocation->flags = 0;
-    sub_4440E0(OBJ_HANDLE_NULL, &(skill_invocation->item));
-    sub_4440E0(OBJ_HANDLE_NULL, &(skill_invocation->source));
-    sub_4440E0(OBJ_HANDLE_NULL, &(skill_invocation->target));
+    object_ref_init(OBJ_HANDLE_NULL, &(skill_invocation->item));
+    object_ref_init(OBJ_HANDLE_NULL, &(skill_invocation->source));
+    object_ref_init(OBJ_HANDLE_NULL, &(skill_invocation->target));
     skill_invocation->target_loc = 0;
     skill_invocation->modifier = 0;
     skill_invocation->skill = -1;
@@ -1498,9 +1555,9 @@ void skill_invocation_init(SkillInvocation* skill_invocation)
  */
 bool skill_invocation_recover(SkillInvocation* skill_invocation)
 {
-    return sub_444130(&(skill_invocation->source))
-        && sub_444130(&(skill_invocation->target))
-        && sub_444130(&(skill_invocation->item));
+    return object_ref_validate(&(skill_invocation->source))
+        && object_ref_validate(&(skill_invocation->target))
+        && object_ref_validate(&(skill_invocation->item));
 }
 
 /**
@@ -1555,6 +1612,23 @@ bool skill_invocation_run(SkillInvocation* skill_invocation)
     // Calculate the situational difficulty and add difficulty modifier from
     // invocation details.
     difficulty = skill_invocation_difficulty(skill_invocation) + skill_invocation->modifier;
+    CombatObserverRollTerms terms = skill_roll_terms;
+    terms.base += skill_invocation->modifier;
+
+    // CE (`dodge rules`, card DG1; zsogg, 2026-11-05): body armor and
+    // encumbrance hinder Dodge, and against a firearm it is a share of itself.
+    if (skill == SKILL_DODGE && feature_enabled(FEATURE_DODGE_RULES)) {
+        terms.dodge = true;
+        terms.dodge_stock = effectiveness;
+        terms.dodge_armor = armor_rules_dodge_penalty(item_wield_get(source_obj, ITEM_INV_LOC_ARMOR));
+        terms.dodge_encumbrance = critter_encumbrance_level_get(source_obj);
+        terms.dodge_share = skill_dodge_share;
+        effectiveness = dodge_rules_chance(effectiveness, terms.dodge_armor,
+            terms.dodge_encumbrance, terms.dodge_share);
+    }
+    if (skill == SKILL_DODGE) {
+        skill_dodge_share = 100;
+    }
 
     // Add some randomness for difficulty. Gambling is a special case - the roll
     // is still random, but it's saved as a part of the game to prevent retries
@@ -1571,6 +1645,7 @@ bool skill_invocation_run(SkillInvocation* skill_invocation)
 
     // Roll for critical hit/critical miss.
     crit_roll = random_between(1, 100);
+    skill_invocation_last_critical_chance = -1;
     if (is_success) {
         // Determine if a hit is critical.
         is_critical = skill_invocation_check_crit_hit(crit_roll, effectiveness, skill_invocation);
@@ -1578,6 +1653,17 @@ bool skill_invocation_run(SkillInvocation* skill_invocation)
         // Determine if a miss is critical. Special case - master of melee
         // combat cannot critically fail.
         if (basic_skill == BASIC_SKILL_MELEE && training >= TRAINING_MASTER) {
+            is_critical = false;
+        } else if (tech_skill == TECH_SKILL_FIREARMS && training >= TRAINING_MASTER
+            && reload_jams_apply(source_obj, skill_invocation->item.obj)) {
+            // CE (criticals, milestone CR-4.1): under `firearm fumbles` a
+            // master of firearms never fumbles either (zsogg, 2026-10-06).
+            is_critical = false;
+        } else if ((basic_skill == BASIC_SKILL_BOW || basic_skill == BASIC_SKILL_THROWING)
+            && training >= TRAINING_MASTER
+            && feature_enabled(FEATURE_WEAPON_FUMBLES)) {
+            // CE (`weapon fumbles`, card FU1): nor does a master of the bow
+            // or of throwing (zsogg, 2026-10-27).
             is_critical = false;
         } else {
             is_critical = skill_invocation_check_crit_miss(crit_roll, effectiveness, skill_invocation);
@@ -1614,6 +1700,26 @@ bool skill_invocation_run(SkillInvocation* skill_invocation)
         }
     }
 
+    // CE (criticals, milestone CR-4.0): a test instrument. Under `debug
+    // fumbles` an attack by or on the player, as its value says, misses
+    // critically, so what a fumble does can be measured. Dodge and other
+    // skills are untouched.
+    if (skill_is_attack(skill) && crit_guard_debug_fumbles(source_obj, target_obj)) {
+        is_success = false;
+        is_critical = true;
+    }
+
+    // CE (criticals, a CR-2 repair, 2026-10-10): an attack roll against a
+    // critter engages it for the rest of the fight, so its next shot is no
+    // opening shot (`crit_guard_engage`). After both the difficulty and the
+    // critical chance have read `skill_opening_shot`.
+    if (feature_enabled(FEATURE_OPENING_SHOT)
+        && skill_is_attack(skill)
+        && target_obj != OBJ_HANDLE_NULL
+        && obj_type_is_critter(obj_field_int32_get(target_obj, OBJ_F_TYPE))) {
+        crit_guard_engage(target_obj);
+    }
+
     // Process skill-specific mechanics.
     switch (skill) {
     case SKILL_DODGE:
@@ -1621,6 +1727,12 @@ bool skill_invocation_run(SkillInvocation* skill_invocation)
         if (critter_is_unconscious(source_obj)
             || (obj_field_int32_get(source_obj, OBJ_F_SPELL_FLAGS) & OSF_STONED) != 0
             || (obj_field_int32_get(source_obj, OBJ_F_CRITTER_FLAGS) & (OCF_PARALYZED | OCF_STUNNED)) != 0) {
+            is_success = false;
+            is_critical = false;
+        }
+        // CE (`dodge rules`, card DG1): nor can one asleep or knocked down.
+        if (feature_enabled(FEATURE_DODGE_RULES)
+            && (critter_is_sleeping(source_obj) || critter_is_prone(source_obj))) {
             is_success = false;
             is_critical = false;
         }
@@ -1664,7 +1776,7 @@ bool skill_invocation_run(SkillInvocation* skill_invocation)
 
                     if (moved) {
                         // Adjust alignment.
-                        sub_45DC90(source_obj, target_obj, false);
+                        critter_alignment_adjust(source_obj, target_obj, false);
 
                         // Mark item as stolen.
                         unsigned int critter_flags2 = obj_field_int32_get(target_obj, OBJ_F_CRITTER_FLAGS2);
@@ -1791,7 +1903,7 @@ bool skill_invocation_run(SkillInvocation* skill_invocation)
         CombatContext combat;
 
         // Initialize combat invocation for healing.
-        sub_4B2210(source_obj, target_obj, &combat);
+        combat_context_init(source_obj, target_obj, &combat);
 
         if (is_success) {
             int heal;
@@ -1869,6 +1981,15 @@ bool skill_invocation_run(SkillInvocation* skill_invocation)
     }
     case SKILL_REPAIR: {
         int durability_dam_by_training[3];
+
+        // FIX (porting bug #89): a repair succeeds unless it repairs nothing.
+        // The original stores 1 into `is_success` on entering the case
+        // (0x4C7BCE `mov $1,%eax`, 0x4C7BDC `mov %eax,0x10(%esp)`), and only
+        // the no-repair test below clears it; the skill roll sets how much is
+        // repaired, through `effectiveness`. CE kept the roll's result, so a
+        // failed roll repaired but reported failure, and a Master's critical
+        // failure cost durability the original never charges.
+        is_success = true;
 
         // Initialize durability damage table. Master of repair is a special
         // case and is handled differently (see below).
@@ -2052,6 +2173,17 @@ bool skill_invocation_run(SkillInvocation* skill_invocation)
         skill_invocation->flags &= ~SKILL_INVOCATION_CRITICAL;
     }
 
+    if (combat_observer_is_enabled()) {
+        char source[COMBAT_OBSERVER_IDENTITY_SIZE];
+        char target[COMBAT_OBSERVER_IDENTITY_SIZE];
+
+        combat_observer_object_id(source_obj, source);
+        combat_observer_object_id(target_obj, target);
+        combat_observer_skill_roll(source, target, skill, effectiveness,
+            difficulty, rnd_difficulty_roll, crit_roll,
+            skill_invocation_last_critical_chance, is_success, is_critical, &terms);
+    }
+
     return true;
 }
 
@@ -2102,8 +2234,19 @@ bool skill_invocation_check_crit_hit(int roll, int effectiveness, SkillInvocatio
         // backstab effective level (range 0-40) and target level (1-51). This
         // effectively means that even with the maxed backstab you'll get a
         // penalty trying to backstab high-level critters.
-        chance += 2 * basic_skill_level(skill_invocation->source.obj, BASIC_SKILL_BACKSTAB);
-        chance -= stat_level_get(skill_invocation->target.obj, STAT_LEVEL);
+        // CE (`backstab rules`; zsogg, 2026-10-28): never less than the floor
+        // for the attacker's level, so a backstab at one or two points is not
+        // less critical than an ordinary blow.
+        if (feature_enabled(FEATURE_BACKSTAB_RULES)) {
+            int level = basic_skill_level(skill_invocation->source.obj, BASIC_SKILL_BACKSTAB);
+            int bonus = 2 * level - stat_level_get(skill_invocation->target.obj, STAT_LEVEL);
+            int floor = skill_backstab_crit_floor(level);
+
+            chance += bonus > floor ? bonus : floor;
+        } else {
+            chance += 2 * basic_skill_level(skill_invocation->source.obj, BASIC_SKILL_BACKSTAB);
+            chance -= stat_level_get(skill_invocation->target.obj, STAT_LEVEL);
+        }
 
         // The master of backstabbing "gains enourmous increase to his chance of
         // scoring a critical success" (from the manual).
@@ -2115,9 +2258,87 @@ bool skill_invocation_check_crit_hit(int roll, int effectiveness, SkillInvocatio
     // Apply effects.
     chance = effect_adjust_crit_hit_chance(skill_invocation->source.obj, chance);
 
+    // CE (criticals, milestone CR-2): under `more criticals`, every attack is
+    // more critical-prone, and a firearm most of all at low skill (zsogg,
+    // 2026-10-05): a firearm's chance is at least 8 before the +5, so a
+    // beginner's 2% becomes 13%. Dodge is not an attack and is unchanged.
+    if (feature_enabled(FEATURE_MORE_CRITICALS)) {
+        chance = skill_more_criticals(skill_invocation->skill, chance);
+    }
+
+    // CE (criticals, milestone CR-3): under `firearm criticals` a firearm
+    // adds its weapon table `CritChance`, as written (zsogg, 2026-10-10:
+    // pistols +11, muzzle-loaders +7, some specials); under `firearm
+    // expertise` also its points for the shooter's training tier (zsogg,
+    // 2026-11-12: 5, 13, 23 for all but pistols).
+    if (skill_invocation->skill == SKILL_FIREARMS && skill_invocation->item.obj != OBJ_HANDLE_NULL) {
+        chance += weapon_rules_crit_chance(skill_invocation->item.obj, skill_invocation->source.obj);
+    }
+
+    // CE (criticals, milestone CR-2): a firearm's opening shot is also more
+    // likely to be critical, under `opening shot`.
+    if (skill_opening_shot(skill_invocation)) {
+        chance += SKILL_OPENING_SHOT_CRITICAL;
+    }
+
+    // CE (criticals, milestone CR-1): a test instrument. Under `debug
+    // criticals` an attack that lands, by or on the player as its value
+    // says, is critical, so the effects that follow can be measured; Dodge
+    // and other skills are untouched. `combat_process_crit_hit` raises their
+    // effect rolls too.
+    if (skill_invocation->skill != SKILL_DODGE
+        && crit_guard_debug_forces(skill_invocation->source.obj,
+            skill_invocation->target.obj)) {
+        chance = 100;
+    }
+
+    // CE (criticals, milestone CR-0): kept for `skill.roll`.
+    skill_invocation_last_critical_chance = chance;
+
     // Compare the roll (1-100) to the final critical hit chance to determine if
     // a critical hit occurs.
     return roll <= chance;
+}
+
+// CE (criticals, milestone CR-2): the attack skills - Dodge and the rest are
+// not attacks.
+static bool skill_is_attack(int skill)
+{
+    return skill == SKILL_BOW
+        || skill == SKILL_MELEE
+        || skill == SKILL_THROWING
+        || skill == SKILL_FIREARMS;
+}
+
+// CE (criticals, milestone CR-2): under `opening shot`, a firearm's shot at a
+// critter not yet in combat is easier and more likely critical (zsogg,
+// 2026-10-05: ambushes favour gunners). Once shot at, it is in combat.
+static bool skill_opening_shot(SkillInvocation* skill_invocation)
+{
+    int64_t target_obj = skill_invocation->target.obj;
+
+    return feature_enabled(FEATURE_OPENING_SHOT)
+        && skill_invocation->skill == SKILL_FIREARMS
+        && target_obj != OBJ_HANDLE_NULL
+        && obj_type_is_critter(obj_field_int32_get(target_obj, OBJ_F_TYPE))
+        && !combat_critter_is_combat_mode_active(target_obj)
+        && !crit_guard_is_engaged(target_obj);
+}
+
+// CE (criticals, milestone CR-2): the critical chance of an attack under
+// `more criticals`, from its stock chance. Pure, for the suite.
+int skill_more_criticals(int skill, int chance)
+{
+    switch (skill) {
+    case SKILL_FIREARMS:
+        return (chance > 8 ? chance : 8) + 5;
+    case SKILL_BOW:
+    case SKILL_MELEE:
+    case SKILL_THROWING:
+        return chance + 5;
+    default:
+        return chance;
+    }
 }
 
 /**
@@ -2173,6 +2394,9 @@ bool skill_invocation_check_crit_miss(int roll, int effectiveness, SkillInvocati
         chance = 2;
     }
 
+    // CE (criticals, milestone CR-0): kept for `skill.roll`.
+    skill_invocation_last_critical_chance = chance;
+
     // Compare the roll (1-100) to the final critical miss chance to determine
     // if a critical miss occurs.
     return roll <= chance;
@@ -2200,6 +2424,36 @@ bool is_controlled_by_local_pc(int64_t obj)
     }
 
     return false;
+}
+
+// CE (`prowl darkness helps`; zsogg, 2026-10-12): how much darkness hides a
+// prowler from an observer - 30 in full darkness, scaled down by the light on
+// the prowler and by a light it carries, as stock's lighting branch scales its
+// penalty; nothing against an observer with dark sight.
+static int skill_prowl_darkness_bonus(int64_t prowler_obj, int64_t observer_obj)
+{
+    unsigned int critter_flags = obj_field_int32_get(prowler_obj, OBJ_F_CRITTER_FLAGS);
+    int lum;
+    int bonus;
+
+    if (observer_obj != OBJ_HANDLE_NULL && critter_has_dark_sight(observer_obj)) {
+        return 0;
+    }
+
+    lum = light_obj_grayscale_get(prowler_obj) & 0xFF;
+    bonus = 30 * (255 - lum) / 255;
+
+    if ((critter_flags & OCF_LIGHT_XLARGE) != 0) {
+        bonus /= 4;
+    } else if ((critter_flags & OCF_LIGHT_LARGE) != 0) {
+        bonus /= 3;
+    } else if ((critter_flags & OCF_LIGHT_MEDIUM) != 0) {
+        bonus /= 2;
+    } else if ((critter_flags & OCF_LIGHT_SMALL) != 0) {
+        bonus = 3 * bonus / 4;
+    }
+
+    return bonus;
 }
 
 /**
@@ -2240,6 +2494,8 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
 
     // Initialize difficulty with the base modifier from the skill invocation.
     difficulty = skill_invocation->modifier;
+    memset(&skill_roll_terms, 0, sizeof(skill_roll_terms));
+    skill_roll_terms.base = difficulty;
 
     // Set the target location if a target object is provided.
     if (target_obj != OBJ_HANDLE_NULL) {
@@ -2263,12 +2519,14 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
 
         // Reduce difficulty by the weapon's to-hit bonus.
         difficulty -= to_hit;
+        skill_roll_terms.weapon = -to_hit;
 
         // Apply a penalty if the source's strength is below the weapon's
         // minimum requirement.
         strength_difference = stat_level_get(source_obj, STAT_STRENGTH) - item_weapon_min_strength(item_obj, source_obj);
         if (strength_difference < 0) {
             difficulty += -strength_difference * 5;
+            skill_roll_terms.strength = -strength_difference * 5;
             skill_invocation->flags |= SKILL_INVOCATION_PENALTY_MSR;
         }
     }
@@ -2284,6 +2542,7 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
         && target_obj != OBJ_HANDLE_NULL
         && obj_type_is_critter(target_type)) {
         unsigned int critter_flags = obj_field_int32_get(target_obj, OBJ_F_CRITTER_FLAGS);
+        int before = difficulty;
 
         // Reduce the difficulty for incapacitated targets.
         if ((critter_flags & OCF_PARALYZED) != 0) {
@@ -2302,6 +2561,7 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
             // Target is not in combat mode and does not hear or see source.
             difficulty -= 30;
         }
+        skill_roll_terms.awareness = difficulty - before;
     }
 
     // Apply hit location modifiers for skills that involve targeting specific
@@ -2319,13 +2579,15 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
             // Penalty is already negative, so subtracting penalty actually
             // increases difficulty.
             difficulty -= penalty;
+            skill_roll_terms.aim = -penalty;
         }
 
         // Increase difficulty by target's armor class (a backstab apprentice
         // bypasses).
         if ((skill_invocation->flags & SKILL_INVOCATION_BACKSTAB) == 0
             || basic_skill_training_get(source_obj, BASIC_SKILL_BACKSTAB) == TRAINING_NONE) {
-            difficulty += effectiveness * (object_get_ac(target_obj, false) / 2) / 100;
+            skill_roll_terms.armor = effectiveness * (object_get_ac(target_obj, false) / 2) / 100;
+            difficulty += skill_roll_terms.armor;
         }
     }
 
@@ -2367,16 +2629,21 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
                 && basic_skill != BASIC_SKILL_THROWING
                 && tech_skill != TECH_SKILL_FIREARMS)
             || training < TRAINING_MASTER) {
-            int extra_dist = (int)dist - stat_level_get(source_obj, STAT_PERCEPTION) / 2;
+            // CE (zsogg, 2026-10-13): under `weapon rules` a weapon's table
+            // entry may move where the penalty starts and what a tile costs -
+            // a rifle's +4 tiles at 3, a pistol's 6.
+            int extra_dist = (int)dist - stat_level_get(source_obj, STAT_PERCEPTION) / 2
+                - weapon_rules_accurate_tiles(item_obj, 0);
             if (extra_dist > 0) {
-                difficulty += 5 * extra_dist;
+                skill_roll_terms.range = weapon_rules_range_penalty(item_obj, 5) * extra_dist;
+                difficulty += skill_roll_terms.range;
                 skill_invocation->flags |= SKILL_INVOCATION_PENALTY_PERCEPTION;
             }
         }
 
         // Check for obstructions between source and target.
         int64_t blocking_obj;
-        int v2 = sub_4ADE00(source_obj, skill_invocation->target_loc, &blocking_obj);
+        int v2 = ai_line_of_fire_cost(source_obj, skill_invocation->target_loc, &blocking_obj);
         if (blocking_obj != OBJ_HANDLE_NULL) {
             // Target is blocked.
             difficulty += 1000000;
@@ -2384,6 +2651,7 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
         } else if (v2 > 0) {
             // TODO: Unclear.
             difficulty += v2;
+            skill_roll_terms.cover = v2;
             skill_invocation->flags |= SKILL_INVOCATION_PENALTY_COVER;
         }
     }
@@ -2411,13 +2679,13 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
             int lum;
             if ((skill_invocation->flags & SKILL_INVOCATION_CHECK_SEEING) != 0) {
                 // Take light level of the source object.
-                lum = sub_4DCE10(source_obj) & 0xFF;
+                lum = light_obj_grayscale_get(source_obj) & 0xFF;
             } else if (target_obj != OBJ_HANDLE_NULL) {
                 // Take light level of the target object.
-                lum = sub_4DCE10(target_obj) & 0xFF;
+                lum = light_obj_grayscale_get(target_obj) & 0xFF;
             } else {
                 // Take luminance of a target location.
-                lum = sub_4D9240(skill_invocation->target_loc, 0, 0) & 0xFF;
+                lum = light_level_at(skill_invocation->target_loc, 0, 0) & 0xFF;
             }
 
             // Calculate lighting penalty based on darkness (where 255 being
@@ -2432,7 +2700,10 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
             } else if ((critter_flags & OCF_LIGHT_MEDIUM) != 0) {
                 penalty /= 2;
             } else if ((critter_flags & OCF_LIGHT_SMALL) != 0) {
-                penalty = 2 * penalty / 3;
+                // FIX (porting bug #50): was `2 * penalty / 3`. The original
+                // takes three quarters: `lea eax,[edi+edi*2]` then the signed
+                // shift by 2 at 0x4C8A70-0x4C8A79.
+                penalty = 3 * penalty / 4;
             }
 
             // Adjust for dark sight.
@@ -2448,6 +2719,7 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
 
             if (penalty > 0) {
                 difficulty += penalty;
+                skill_roll_terms.light = penalty;
                 skill_invocation->flags |= SKILL_INVOCATION_PENALTY_LIGHT;
             }
         }
@@ -2457,6 +2729,7 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
     if ((skill_flags[skill] & SKILL_USE_EYES) != 0
         && (critter_flags & OCF_BLINDED) != 0) {
         difficulty += 30;
+        skill_roll_terms.injury += 30;
         skill_invocation->flags |= SKILL_INVOCATION_PENALTY_INJURY;
     }
 
@@ -2464,9 +2737,11 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
     if ((skill_flags[skill] & SKILL_USE_ARMS) != 0) {
         if ((critter_flags & OCF_CRIPPLED_ARMS_BOTH) != 0) {
             difficulty += 50;
+            skill_roll_terms.injury += 50;
             skill_invocation->flags |= SKILL_INVOCATION_PENALTY_INJURY;
         } else if ((critter_flags & OCF_CRIPPLED_ARMS_ONE) != 0) {
             difficulty += 20;
+            skill_roll_terms.injury += 20;
             skill_invocation->flags |= SKILL_INVOCATION_PENALTY_INJURY;
         }
     }
@@ -2475,6 +2750,7 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
     if ((skill_flags[skill] & SKILL_USE_LEGS) != 0) {
         if ((critter_flags & OCF_CRIPPLED_LEGS_BOTH) != 0) {
             difficulty += 30;
+            skill_roll_terms.injury += 30;
             skill_invocation->flags |= SKILL_INVOCATION_PENALTY_INJURY;
         }
     }
@@ -2491,7 +2767,7 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
         // are harder to steal)
         inventory_location = item_inventory_location_get(item_obj);
         if (IS_WEAR_INV_LOC(inventory_location)) {
-            difficulty += dword_5B70E4[inventory_location - FIRST_WEAR_INV_LOC];
+            difficulty += skill_pickpocket_penalties[inventory_location - FIRST_WEAR_INV_LOC];
         }
 
         // Apply penalty based on the item's size (larger items are harder to
@@ -2513,7 +2789,7 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
         if ((skill_invocation->flags & SKILL_INVOCATION_CHECK_SEEING) != 0) {
             // Check for blocking objects when hiding from a target.
             int64_t blocking_obj;
-            int v6 = sub_4ADE00(target_obj,
+            int v6 = ai_line_of_fire_cost(target_obj,
                 obj_field_int64_get(source_obj, OBJ_F_LOCATION),
                 &blocking_obj);
             if (blocking_obj != OBJ_HANDLE_NULL) {
@@ -2526,9 +2802,25 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
             // TODO: Unclear.
             if (training < TRAINING_EXPERT && v6 == 0) {
                 v6 = -50;
+                // CE (`prowl open ground halves`; zsogg, 2026-10-12): in the open
+                // a prowler below Expert counts half its effectiveness, rather
+                // than losing 50 points of it - so effectiveness under 50 still
+                // helps. At 100 it is stock's.
+                if (feature_enabled(FEATURE_PROWL_OPEN_GROUND_HALVES)) {
+                    v6 = -(basic_skill_effectiveness(source_obj, BASIC_SKILL_PROWLING, target_obj) / 2);
+                }
             }
 
             difficulty -= v6;
+
+            // CE (`prowl darkness helps`; zsogg, 2026-10-12): darkness hides any
+            // prowler, trained or not - up to 30 easier in full darkness, less
+            // for a light the prowler carries, nothing against an observer
+            // with dark sight. Stock only charged the untrained up to 30 in
+            // bright light (the lighting branch below), which stays.
+            if (feature_enabled(FEATURE_PROWL_DARKNESS_HELPS)) {
+                difficulty -= skill_prowl_darkness_bonus(source_obj, target_obj);
+            }
         } else if ((skill_invocation->flags & SKILL_INVOCATION_CHECK_HEARING) != 0) {
             // Apply armor-based modifier for silent movement.
             for (int inventory_location = FIRST_WEAR_INV_LOC; inventory_location <= LAST_WEAR_INV_LOC; inventory_location++) {
@@ -2557,6 +2849,12 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
             && obj_field_int32_get(item_obj, OBJ_F_TYPE) == OBJ_TYPE_GENERIC
             && (obj_field_int32_get(item_obj, OBJ_F_GENERIC_FLAGS) & OGF_IS_HEALING_ITEM) != 0) {
             difficulty -= obj_field_int32_get(item_obj, OBJ_F_GENERIC_USAGE_BONUS);
+        } else {
+            // FIX (porting bug #90): Heal needs a healing item. Every miss of
+            // the original's test - no item, not generic, no healing flag -
+            // jumps to `add $0xf4240` (0x4C8D20/0x4C8D34/0x4C8D47 ->
+            // 0x4C8D72); CE let Heal be used without a kit.
+            difficulty += 1000000;
         }
         break;
     case SKILL_PICK_LOCKS:
@@ -2595,6 +2893,48 @@ int skill_invocation_difficulty(SkillInvocation* skill_invocation)
             difficulty += obj_field_int32_get(target_obj, OBJ_F_TRAP_DIFFICULTY);
         }
         break;
+    case SKILL_SPOT_TRAP:
+        // CE (`trap spotting`; zsogg, 2026-10-22): a trap object's difficulty
+        // counts against spotting it too; stock, only against disarming.
+        if (feature_enabled(FEATURE_TRAP_SPOTTING)
+            && target_obj != OBJ_HANDLE_NULL
+            && target_type == OBJ_TYPE_TRAP) {
+            difficulty += obj_field_int32_get(target_obj, OBJ_F_TRAP_DIFFICULTY);
+        }
+        break;
+    }
+
+    // CE (turn-based rebalance): a weapon's `rules/weapons.mes` Accuracy, under
+    // `weapon rules`, scales the chance to hit - effectiveness less difficulty -
+    // to that percentage, by raising the difficulty. Here rather than at the
+    // roll so the chance the combat display shows is the one rolled.
+    if (item_obj != OBJ_HANDLE_NULL
+        && obj_field_int32_get(item_obj, OBJ_F_TYPE) == OBJ_TYPE_WEAPON) {
+        int accuracy = weapon_rules_accuracy(item_obj);
+        int chance = effectiveness - difficulty;
+        if (accuracy != 100 && chance > 0) {
+            difficulty += chance - chance * accuracy / 100;
+            skill_roll_terms.accuracy = chance - chance * accuracy / 100;
+        }
+    }
+
+    // CE (criticals, milestone CR-2): an attack by a Numbed or Dazzled
+    // critter is harder, under `critical effects`; a firearm's opening shot
+    // easier, under `opening shot`.
+    if (skill_is_attack(skill)) {
+        int before = difficulty;
+
+        difficulty += crit_effects_to_hit_penalty(source_obj);
+        // CE (magic, milestone MG-2): an attack on an Exposed critter is
+        // easier, under `spell criticals`.
+        if (target_obj != OBJ_HANDLE_NULL) {
+            difficulty -= crit_effects_to_be_hit_bonus(target_obj);
+        }
+        skill_roll_terms.effects = difficulty - before;
+        if (skill_opening_shot(skill_invocation)) {
+            difficulty -= SKILL_OPENING_SHOT_TO_HIT;
+            skill_roll_terms.opening = -SKILL_OPENING_SHOT_TO_HIT;
+        }
     }
 
     return difficulty;
@@ -2614,8 +2954,8 @@ void skill_perform_repair_service(int64_t item_obj, int64_t npc_obj, int64_t pc_
     skill_invocation_init(&skill_invocation);
     skill_invocation.flags |= SKILL_INVOCATION_FORCED;
     skill_invocation.skill = SKILL_REPAIR;
-    sub_4440E0(npc_obj, &(skill_invocation.source));
-    sub_4440E0(item_obj, &(skill_invocation.target));
+    object_ref_init(npc_obj, &(skill_invocation.source));
+    object_ref_init(item_obj, &(skill_invocation.target));
     skill_invocation_run(&skill_invocation);
 
     // Transfer the specified amount of money from the PC to the NPC as payment
@@ -2623,7 +2963,7 @@ void skill_perform_repair_service(int64_t item_obj, int64_t npc_obj, int64_t pc_
     item_gold_transfer(pc_obj, npc_obj, cost, OBJ_HANDLE_NULL);
 
     // Update examine item UI.
-    sub_4EE3A0(pc_obj, item_obj);
+    mp_ui_examine_object(pc_obj, item_obj);
 }
 
 /**
@@ -2690,7 +3030,7 @@ void skill_pick_best_follower(SkillInvocation* skill_invocation)
         while (node != NULL) {
             // Temporarily set the follower to be the source object of the
             // invocation. This is needed to calculate invocation's difficulty.
-            sub_4440E0(node->obj, &(skill_invocation->source));
+            object_ref_init(node->obj, &(skill_invocation->source));
             effectiveness = tech_skill_effectiveness(skill_invocation->source.obj, GET_TECH_SKILL(skill_invocation->skill), skill_invocation->target.obj) - skill_invocation_difficulty(skill_invocation);
 
             // Update the best follower if this one has higher effectiveness.
@@ -2716,7 +3056,7 @@ void skill_pick_best_follower(SkillInvocation* skill_invocation)
         while (node != NULL) {
             // Temporarily set the follower to be the source object of the
             // invocation. This is needed to calculate invocation's difficulty.
-            sub_4440E0(node->obj, &(skill_invocation->source));
+            object_ref_init(node->obj, &(skill_invocation->source));
             effectiveness = basic_skill_effectiveness(skill_invocation->source.obj, GET_BASIC_SKILL(skill_invocation->skill), skill_invocation->target.obj) - skill_invocation_difficulty(skill_invocation);
 
             // Update the best follower if this one has higher effectiveness.
@@ -2733,7 +3073,7 @@ void skill_pick_best_follower(SkillInvocation* skill_invocation)
     }
 
     // Update the skill invocation's source to the best follower.
-    sub_4440E0(best_follower_obj, &(skill_invocation->source));
+    object_ref_init(best_follower_obj, &(skill_invocation->source));
 }
 
 /**

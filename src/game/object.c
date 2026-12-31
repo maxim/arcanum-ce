@@ -1,13 +1,16 @@
 #include "game/object.h"
 
 #include <inttypes.h>
+#include <math.h>
 
 #include "game/ai.h"
 #include "game/anim.h"
+#include "game/combat_observer.h"
 #include "game/critter.h"
 #include "game/description.h"
 #include "game/descriptions.h"
 #include "game/effect.h"
+#include "game/feature.h"
 #include "game/gamelib.h"
 #include "game/gsound.h"
 #include "game/item.h"
@@ -37,6 +40,7 @@
 #include "game/timeevent.h"
 #include "game/townmap.h"
 #include "game/trap.h"
+#include "game/uap.h"
 #include "game/ui.h"
 #include "game/wall.h"
 #include "game/wallcheck.h"
@@ -66,18 +70,18 @@ typedef struct ObjectRenderColorsNode {
     struct ObjectRenderColorsNode* next;
 } ObjectRenderColorsNode;
 
-static void sub_43C5C0(GameDrawInfo* draw_info);
-static void sub_43CEA0(int64_t obj, unsigned int flags, const char* path);
-static int sub_43D690(int64_t obj);
-static int sub_43D630(int64_t obj);
+static void object_hover_underlay_draw(GameDrawInfo* draw_info);
+static void object_destroy_internal(int64_t obj, unsigned int flags, const char* path);
+static int object_hp_from_pts(int64_t obj);
+static int object_hp_from_stats(int64_t obj);
 static int object_calc_traversal_cost_func(int64_t obj, int64_t loc, int rot, int orig_rot, unsigned int flags, int64_t* block_obj_ptr, int* block_obj_type_ptr, bool* is_window_ptr);
 static void object_list_vicinity_loc(int64_t loc, unsigned int flags, ObjectList* objects);
 static bool object_create_func(int64_t proto_obj, int64_t loc, int64_t* obj_ptr, ObjectID oid);
 static bool object_duplicate_func(int64_t proto_obj, int64_t loc, ObjectID* oids, int64_t* obj_ptr);
-static bool sub_442260(int64_t obj, int64_t loc);
-static void sub_4423E0(int64_t obj, int offset_x, int offset_y);
+static bool object_place_in_world(int64_t obj, int64_t loc);
+static void object_set_offset_internal(int64_t obj, int offset_x, int offset_y);
 static void object_render_palette_clear(int64_t obj);
-static void sub_442D90(int64_t obj, ObjectRenderColors* colors);
+static void object_render_colors_calc(int64_t obj, ObjectRenderColors* colors);
 static TigPalette* object_render_palette_get(int64_t obj);
 static void object_render_colors_set(int64_t obj, ObjectRenderColors* colors);
 static void object_render_colors_clear(int64_t obj);
@@ -90,15 +94,15 @@ static void object_setup_blit(int64_t obj, TigArtBlitInfo* blit_info);
 static void object_enqueue_blit(TigArtBlitInfo* blit_info, int order);
 static void object_flush_pending_blits(void);
 static int object_compare_blits(const void* va, const void* vb);
-static void sub_443620(unsigned int flags, int scale, int x, int y, tig_art_id_t art_id, TigRect* rect);
-static void sub_4437C0(int64_t obj);
-static bool sub_443880(TigRect* rect, tig_art_id_t art_id);
+static void object_calc_art_rect(unsigned int flags, int scale, int x, int y, tig_art_id_t art_id, TigRect* rect);
+static void object_shadow_clear(int64_t obj);
+static bool object_hover_art_rect(TigRect* rect, tig_art_id_t art_id);
 static bool load_reaction_colors(void);
-static void sub_444270(int64_t obj, int a2);
+static void object_location_changed(int64_t obj, int a2);
 static void object_lighting_changed(void);
 
 // 0x5A548C
-static int dword_5A548C[8] = {
+static int object_scale_percents[8] = {
     50,
     63,
     75,
@@ -112,14 +116,20 @@ static int dword_5A548C[8] = {
 // 0x5A54AC
 static unsigned int object_blit_flags = TIG_ART_BLT_BLEND_ALPHA_CONST;
 
+// NOTE: Write-only, so both keep placeholder names. object_init and
+// object_resize compute them from the iso window - half its span in 40x20 tiles
+// plus a two-tile margin - and nothing ever reads them back, in CE or in the
+// original (`qword_5E2E60` and `qword_5E2F50` have writes and no reads). The expression
+// says what they hold; nothing says what they were for.
+//
 // 0x5E2E60
 static int64_t qword_5E2E60;
 
 // 0x5E2E68
-int dword_5E2E68;
+int object_hover_overlay_frame;
 
 // 0x5E2E6C
-int dword_5E2E6C;
+int object_hover_underlay_frame;
 
 // 0x5E2E70
 static TigRectListNode* object_dirty_rects_head;
@@ -131,7 +141,7 @@ static ObjectBlitInfo* object_pending_blits;
 static tig_color_t object_reaction_colors[REACTION_COUNT];
 
 // 0x5E2E94
-bool dword_5E2E94;
+bool object_hover_animating;
 
 // 0x5E2E98
 static TigRect object_iso_content_rect;
@@ -158,7 +168,7 @@ static int object_hover_overlay_fps;
 static int object_hover_underlay_fps;
 
 // 0x5E2EC8
-static unsigned int dword_5E2EC8;
+static unsigned int object_nodraw_flags;
 
 // 0x5E2ECC
 tig_art_id_t object_hover_overlay_art_id;
@@ -176,7 +186,7 @@ static int object_blit_queue_capacity;
 static tig_window_handle_t object_iso_window_handle;
 
 // 0x5E2F28
-static bool dword_5E2F28;
+static bool object_hide_inactive;
 
 // 0x5E2F2C
 static bool object_lighting;
@@ -197,10 +207,14 @@ static int64_t qword_5E2F50;
 static bool object_editor;
 
 // 0x5E2F60
-Ryan stru_5E2F60;
+ObjectLocator object_hover_locator;
 
+// Object-flag masks that exclude objects from the two filter tests below. Both
+// are set only by `object_hide_inactive_toggle`, which nothing calls, so both
+// stay zero and both tests always pass - see the NOTE on that function.
+//
 // 0x5E2F88
-static unsigned int dword_5E2F88;
+static unsigned int object_skip_flags;
 
 // 0x5E2F8C
 static ObjectBlitRectInfo* object_pending_rects;
@@ -209,7 +223,7 @@ static ObjectBlitRectInfo* object_pending_rects;
 int64_t object_hover_obj;
 
 // 0x5E2F98
-static int dword_5E2F98;
+static int object_list_outstanding_count;
 
 /**
  * Flag indicating whether the "highlight interactive objects" mode is on.
@@ -253,8 +267,8 @@ bool object_init(GameInitInfo* init_info)
         return false;
     }
 
-    tig_art_interface_id_create(467, dword_5E2E6C, 1, 0, &object_hover_underlay_art_id);
-    tig_art_interface_id_create(468, dword_5E2E68, 1, 0, &object_hover_overlay_art_id);
+    tig_art_interface_id_create(467, object_hover_underlay_frame, 1, 0, &object_hover_underlay_art_id);
+    tig_art_interface_id_create(468, object_hover_overlay_frame, 1, 0, &object_hover_overlay_art_id);
 
     tig_art_anim_data(object_hover_underlay_art_id, &art_anim_data);
     object_hover_underlay_fps = 1000 / art_anim_data.fps;
@@ -263,18 +277,16 @@ bool object_init(GameInitInfo* init_info)
     object_hover_overlay_fps = 1000 / art_anim_data.fps;
 
     if (object_editor) {
-        dword_5E2F88 = 0;
-        dword_5E2EC8 = 0;
-        dword_5E2F28 = 0;
+        object_skip_flags = 0;
+        object_nodraw_flags = 0;
+        object_hide_inactive = 0;
     } else {
-        dword_5E2F88 = OF_DESTROYED | OF_OFF;
-        dword_5E2EC8 = OF_DONTDRAW;
+        object_skip_flags = OF_DESTROYED | OF_OFF;
+        object_nodraw_flags = OF_DONTDRAW;
     }
 
     object_hardware_accelerated = tig_video_3d_check_initialized() == TIG_OK;
-    if (!object_hardware_accelerated) {
-        object_blit_flags = TIG_ART_BLT_BLEND_ALPHA_STIPPLE_D;
-    }
+    object_transparency_update();
 
     settings_register(&settings, OBJECT_LIGHTING_KEY, "1", object_lighting_changed);
     object_lighting_changed();
@@ -331,10 +343,10 @@ void object_exit(void)
 void object_ping(tig_timestamp_t timestamp)
 {
     // 0x5E2F40
-    static tig_timestamp_t dword_5E2F40;
+    static tig_timestamp_t object_hover_underlay_last_time;
 
     // 0x5E2E58
-    static tig_timestamp_t dword_5E2E58;
+    static tig_timestamp_t object_hover_overlay_last_time;
 
     TigRect rect;
     TigRect bounds;
@@ -344,30 +356,30 @@ void object_ping(tig_timestamp_t timestamp)
     int col;
     int row;
     SectorRectRow* v2;
-    int indexes[3];
-    int widths[3];
-    bool locks[3];
-    Sector* sectors[3];
+    int indexes[SECTOR_RECT_MAX];
+    int widths[SECTOR_RECT_MAX];
+    bool locks[SECTOR_RECT_MAX];
+    Sector* sectors[SECTOR_RECT_MAX];
     int v4;
     int v3;
     ObjectNode* obj_node;
     unsigned int render_flags;
     TigRect obj_rect;
 
-    if (tig_timer_between(dword_5E2F40, timestamp) >= object_hover_underlay_fps) {
+    if (tig_timer_between(object_hover_underlay_last_time, timestamp) >= object_hover_underlay_fps) {
         object_hover_underlay_art_id = tig_art_id_frame_inc(object_hover_underlay_art_id);
-        dword_5E2F40 = timestamp;
-        if (dword_5E2E94) {
-            sub_443880(&rect, object_hover_underlay_art_id);
+        object_hover_underlay_last_time = timestamp;
+        if (object_hover_animating) {
+            object_hover_art_rect(&rect, object_hover_underlay_art_id);
             object_iso_invalidate_rect(&rect);
         }
     }
 
-    if (tig_timer_between(dword_5E2E58, timestamp) >= object_hover_overlay_fps) {
+    if (tig_timer_between(object_hover_overlay_last_time, timestamp) >= object_hover_overlay_fps) {
         object_hover_overlay_art_id = tig_art_id_frame_inc(object_hover_overlay_art_id);
-        dword_5E2E58 = timestamp;
-        if (dword_5E2E94) {
-            sub_443880(&rect, object_hover_overlay_art_id);
+        object_hover_overlay_last_time = timestamp;
+        if (object_hover_animating) {
+            object_hover_art_rect(&rect, object_hover_overlay_art_id);
             object_iso_invalidate_rect(&rect);
         }
     }
@@ -461,22 +473,29 @@ void object_type_toggle(int obj_type)
     object_type_visibility[obj_type] = !object_type_visibility[obj_type];
 }
 
+// NOTE: This flag and its two accessors are unreachable in the shipped game -
+// nothing calls either function, in CE or in the original (0x43AAA0 and
+// 0x43AAB0 have no references). It therefore stays false, which leaves
+// `object_skip_flags` and `object_nodraw_flags` at zero, which in turn makes
+// both of the filter tests that read them always pass. Faithful, not a bug, but
+// worth knowing before treating either mask as live.
+//
 // 0x43AAA0
-bool sub_43AAA0(void)
+bool object_hide_inactive_get(void)
 {
-    return dword_5E2F28;
+    return object_hide_inactive;
 }
 
 // 0x43AAB0
-void sub_43AAB0(void)
+void object_hide_inactive_toggle(void)
 {
-    dword_5E2F28 = !dword_5E2F28;
-    if (dword_5E2F28) {
-        dword_5E2F88 = OF_DESTROYED | OF_OFF;
-        dword_5E2EC8 = OF_DONTDRAW;
+    object_hide_inactive = !object_hide_inactive;
+    if (object_hide_inactive) {
+        object_skip_flags = OF_DESTROYED | OF_OFF;
+        object_nodraw_flags = OF_DONTDRAW;
     } else {
-        dword_5E2F88 = 0;
-        dword_5E2EC8 = 0;
+        object_skip_flags = 0;
+        object_nodraw_flags = 0;
     }
 }
 
@@ -491,6 +510,23 @@ static inline bool object_render_check_rotation(int64_t obj)
         && rot != 7;
 }
 
+// FIX (porting bug #385): the original scales by a float factor,
+// `scale * 0.01f` (0x596040), and rounds the result to the nearest
+// (`frndint` before `fistp`: object_draw 0x43B902, 0x43BC8A, 0x43BECA,
+// 0x43C07D; object_at_screen_pos 0x43DC9E, 0x43DDBA; object_get_rect
+// 0x43E289, 0x43E41D, 0x43E63E; object_calc_art_rect 0x4436CF). CE
+// computed `v / scale * 100` or `v * scale / 100` and truncated, so a scaled
+// rect or hit test could be a pixel off.
+static int object_scale_up(int value, int scale)
+{
+    return (int)lrintf((float)value * ((float)scale * 0.01f));
+}
+
+static int object_scale_down(int value, int scale)
+{
+    return (int)lrintf((float)value / ((float)scale * 0.01f));
+}
+
 // 0x43B390
 void object_draw(GameDrawInfo* draw_info)
 {
@@ -499,12 +535,12 @@ void object_draw(GameDrawInfo* draw_info)
     bool is_detecting_invisible;
     int col;
     int row;
-    int64_t locations[3];
-    int indexes[3];
-    int widths[3];
-    bool locks[3];
-    Sector* sectors[3];
-    int v5[3];
+    int64_t locations[SECTOR_RECT_MAX];
+    int indexes[SECTOR_RECT_MAX];
+    int widths[SECTOR_RECT_MAX];
+    bool locks[SECTOR_RECT_MAX];
+    Sector* sectors[SECTOR_RECT_MAX];
+    int v5[SECTOR_RECT_MAX];
     int v3;
     int v4;
     ObjectNode* obj_node;
@@ -562,7 +598,7 @@ void object_draw(GameDrawInfo* draw_info)
                                     obj_type = obj_field_int32_get(obj_node->obj, OBJ_F_TYPE);
                                     if (object_type_visibility[obj_type]) {
                                         obj_flags = obj_field_int32_get(obj_node->obj, OBJ_F_FLAGS);
-                                        if ((dword_5E2F88 & obj_flags) == 0) {
+                                        if ((object_skip_flags & obj_flags) == 0) {
                                             if (obj_type != OBJ_TYPE_WALL
                                                 || (obj_field_int32_get(obj_node->obj, OBJ_F_WALL_FLAGS) & (OWAF_TRANS_LEFT | OWAF_TRANS_RIGHT)) == 0
                                                 || object_render_check_rotation(obj_node->obj)
@@ -583,7 +619,7 @@ void object_draw(GameDrawInfo* draw_info)
                                                             // FIX: Ignore shrunk objects so they match 100% scale. This makes the reaction
                                                             // underlay perfectly match the hover underlay size (the hover underlay is not
                                                             // scaled and is unaffected by shrinking).
-                                                            sub_443620(obj_flags & ~OF_SHRUNK, 100, (int)loc_x, (int)loc_y, art_id, &eye_candy_rect);
+                                                            object_calc_art_rect(obj_flags & ~OF_SHRUNK, 100, (int)loc_x, (int)loc_y, art_id, &eye_candy_rect);
 
                                                             rect_node = *draw_info->rects;
                                                             while (rect_node != NULL) {
@@ -640,7 +676,7 @@ void object_draw(GameDrawInfo* draw_info)
                                                         for (int fld = OBJ_F_OVERLAY_FORE; fld <= OBJ_F_OVERLAY_BACK; fld++) {
                                                             art_id = obj_arrayfield_uint32_get(obj_node->obj, fld, idx);
                                                             if (art_id != TIG_ART_ID_INVALID) {
-                                                                sub_443620(obj_flags, scale, (int)loc_x, (int)loc_y, art_id, &eye_candy_rect);
+                                                                object_calc_art_rect(obj_flags, scale, (int)loc_x, (int)loc_y, art_id, &eye_candy_rect);
 
                                                                 rect_node = *draw_info->rects;
                                                                 while (rect_node != NULL) {
@@ -661,14 +697,19 @@ void object_draw(GameDrawInfo* draw_info)
 
                                                                         int scale_type = tig_art_eye_candy_id_scale_get(art_id);
                                                                         int overlay_scale = scale_type != 4
-                                                                            ? scale * dword_5A548C[scale_type] / 100
+                                                                            ? scale * object_scale_percents[scale_type] / 100
                                                                             : scale;
 
-                                                                        if (scale_type != 100) {
-                                                                            src_rect.x = (int)((float)src_rect.x / (float)overlay_scale * 100.0f);
-                                                                            src_rect.y = (int)((float)src_rect.y / (float)overlay_scale * 100.0f);
-                                                                            src_rect.width = (int)((float)src_rect.width / (float)overlay_scale * 100.0f);
-                                                                            src_rect.height = (int)((float)src_rect.height / (float)overlay_scale * 100.0f);
+                                                                        // FIX (porting bug #179): the rescale is skipped when the
+                                                                        // overlay's own scale is 100 (0x43B8D3 compares the computed
+                                                                        // scale), as the second site below has it; CE tested the
+                                                                        // scale TYPE, which is never 100, so every overlay went
+                                                                        // through the float division.
+                                                                        if (overlay_scale != 100) {
+                                                                            src_rect.x = object_scale_down(src_rect.x, overlay_scale);
+                                                                            src_rect.y = object_scale_down(src_rect.y, overlay_scale);
+                                                                            src_rect.width = object_scale_down(src_rect.width, overlay_scale);
+                                                                            src_rect.height = object_scale_down(src_rect.height, overlay_scale);
                                                                         }
 
                                                                         if ((obj_flags & OF_SHRUNK) != 0) {
@@ -681,10 +722,16 @@ void object_draw(GameDrawInfo* draw_info)
                                                                         // CE: The thing being perceived as a ghost is actually an overlay eye candy
                                                                         // on top of the dead, non-decaying critter's body. These "ghosts" must be placed
                                                                         // in the same z-order group as other normal objects.
-                                                                        if (obj_type == OBJ_TYPE_ARMOR
+                                                                        bool in_object_group = obj_type == OBJ_TYPE_ARMOR
                                                                             || (obj_type == OBJ_TYPE_NPC
                                                                                 && critter_is_dead(obj_node->obj)
-                                                                                && tig_art_num_get(art_id) == 243)) {
+                                                                                && tig_art_num_get(art_id) == 243);
+
+                                                                        // FIX (porting bug #326): a back overlay is drawn in the object's own
+                                                                        // group, behind it and among its neighbours (0x43b999 tests the field
+                                                                        // and takes the non-flat counter); CE drew it over everything, with the
+                                                                        // fore overlays, so the back half of a two-part effect covered the body.
+                                                                        if (fld == OBJ_F_OVERLAY_BACK || in_object_group) {
                                                                             order = non_flat_order++;
                                                                         } else {
                                                                             order = overlay_order++;
@@ -701,7 +748,7 @@ void object_draw(GameDrawInfo* draw_info)
 
                                                 // 0x43B9FD
                                                 if (((obj_flags & OF_INVISIBLE) == 0 || is_detecting_invisible)
-                                                    && (dword_5E2EC8 & obj_flags) == 0) {
+                                                    && (object_nodraw_flags & obj_flags) == 0) {
                                                     art_blit_info.flags = TIG_ART_BLT_BLEND_COLOR_CONST | TIG_ART_BLT_BLEND_SUB;
                                                     art_blit_info.src_rect = &src_rect;
                                                     art_blit_info.dst_rect = &dst_rect;
@@ -723,7 +770,7 @@ void object_draw(GameDrawInfo* draw_info)
                                                                     break;
                                                                 }
 
-                                                                sub_443620(obj_flags, scale, (int)loc_x, (int)loc_y, shadow->art_id, &eye_candy_rect);
+                                                                object_calc_art_rect(obj_flags, scale, (int)loc_x, (int)loc_y, shadow->art_id, &eye_candy_rect);
                                                                 art_blit_info.art_id = shadow->art_id;
                                                                 art_blit_info.color = shadow->color;
 
@@ -740,10 +787,10 @@ void object_draw(GameDrawInfo* draw_info)
                                                                         src_rect.height = dst_rect.height;
 
                                                                         if (scale != 100) {
-                                                                            src_rect.x = (int)((float)src_rect.x / (float)scale * 100.0f);
-                                                                            src_rect.y = (int)((float)src_rect.y / (float)scale * 100.0f);
-                                                                            src_rect.width = (int)((float)src_rect.width / (float)scale * 100.0f);
-                                                                            src_rect.height = (int)((float)src_rect.height / (float)scale * 100.0f);
+                                                                            src_rect.x = object_scale_down(src_rect.x, scale);
+                                                                            src_rect.y = object_scale_down(src_rect.y, scale);
+                                                                            src_rect.width = object_scale_down(src_rect.width, scale);
+                                                                            src_rect.height = object_scale_down(src_rect.height, scale);
                                                                         }
 
                                                                         if ((obj_flags & OF_SHRUNK) != 0) {
@@ -801,10 +848,14 @@ void object_draw(GameDrawInfo* draw_info)
                                                                 src_rect.height = dst_rect.height;
 
                                                                 if (scale != 100) {
-                                                                    src_rect.x = (int)((float)src_rect.x / (float)scale * 100.0f);
-                                                                    src_rect.y = (int)((float)src_rect.y / (float)scale * 100.0f);
-                                                                    src_rect.width = (int)((float)src_rect.width / (float)scale * 100.0f);
-                                                                    src_rect.height = (int)((float)src_rect.height / (float)scale * 100.0f);
+                                                                    // FIX (porting bug #182): the scaled wading band invalidates its
+                                                                    // rect first, as the full sprite below does (0x43BE91 `cmp eax,0x64`,
+                                                                    // 0x43BE9E the call); CE had dropped the call here.
+                                                                    object_iso_invalidate_rect(&eye_candy_rect);
+                                                                    src_rect.x = object_scale_down(src_rect.x, scale);
+                                                                    src_rect.y = object_scale_down(src_rect.y, scale);
+                                                                    src_rect.width = object_scale_down(src_rect.width, scale);
+                                                                    src_rect.height = object_scale_down(src_rect.height, scale);
                                                                 }
 
                                                                 if ((obj_flags & OF_SHRUNK) != 0) {
@@ -896,10 +947,10 @@ void object_draw(GameDrawInfo* draw_info)
                                                                     // problems of its own, but at least they won't last more than one frame.
                                                                     tig_rect_intersection(&eye_candy_rect, &object_iso_content_rect, &dst_rect);
 
-                                                                    src_rect.x = (int)((float)(dst_rect.x - eye_candy_rect.x) / (float)scale * 100.0f);
-                                                                    src_rect.y = (int)((float)(dst_rect.y - eye_candy_rect.y) / (float)scale * 100.0f);
-                                                                    src_rect.width = (int)((float)dst_rect.width / (float)scale * 100.0f);
-                                                                    src_rect.height = (int)((float)dst_rect.height / (float)scale * 100.0f);
+                                                                    src_rect.x = object_scale_down(dst_rect.x - eye_candy_rect.x, scale);
+                                                                    src_rect.y = object_scale_down(dst_rect.y - eye_candy_rect.y, scale);
+                                                                    src_rect.width = object_scale_down(dst_rect.width, scale);
+                                                                    src_rect.height = object_scale_down(dst_rect.height, scale);
                                                                 }
 
                                                                 if ((obj_flags & OF_SHRUNK) != 0) {
@@ -954,7 +1005,7 @@ void object_draw(GameDrawInfo* draw_info)
         }
     }
 
-    sub_43C5C0(draw_info);
+    object_hover_underlay_draw(draw_info);
     object_flush_pending_blits();
 }
 
@@ -968,16 +1019,16 @@ void object_hover_obj_set(int64_t obj)
     int reaction_type;
 
     if (object_hover_obj != obj) {
-        if (sub_4437E0(&rect)) {
+        if (object_hover_get_rect(&rect)) {
             object_iso_invalidate_rect(&rect);
         }
 
-        dword_5E2E94 = false;
+        object_hover_animating = false;
         object_hover_obj = obj;
         object_hover_color = tig_color_make(255, 255, 255);
 
-        tig_art_interface_id_create(467, dword_5E2E6C, 1, 0, &object_hover_underlay_art_id);
-        tig_art_interface_id_create(468, dword_5E2E68, 1, 0, &object_hover_overlay_art_id);
+        tig_art_interface_id_create(467, object_hover_underlay_frame, 1, 0, &object_hover_underlay_art_id);
+        tig_art_interface_id_create(468, object_hover_overlay_frame, 1, 0, &object_hover_overlay_art_id);
 
         if (object_hover_obj != OBJ_HANDLE_NULL) {
             type = obj_field_int32_get(object_hover_obj, OBJ_F_TYPE);
@@ -986,11 +1037,11 @@ void object_hover_obj_set(int64_t obj)
                     pc_obj = player_get_local_pc_obj();
                     if (pc_obj == OBJ_HANDLE_NULL) {
                         object_hover_obj = OBJ_HANDLE_NULL;
-                        sub_443EB0(OBJ_HANDLE_NULL, &stru_5E2F60);
+                        object_locator_init(OBJ_HANDLE_NULL, &object_hover_locator);
                         return;
                     }
 
-                    dword_5E2E94 = true;
+                    object_hover_animating = true;
 
                     if (type == OBJ_TYPE_NPC) {
                         reaction_level = reaction_get(object_hover_obj, pc_obj);
@@ -998,19 +1049,19 @@ void object_hover_obj_set(int64_t obj)
                         object_hover_color = object_reaction_colors[reaction_type];
 
                         if (combat_critter_is_combat_mode_active(pc_obj)) {
-                            tig_art_interface_id_create(555, dword_5E2E6C, 1, 0, &object_hover_underlay_art_id);
-                            tig_art_interface_id_create(555, dword_5E2E68, 1, 0, &object_hover_overlay_art_id);
+                            tig_art_interface_id_create(555, object_hover_underlay_frame, 1, 0, &object_hover_underlay_art_id);
+                            tig_art_interface_id_create(555, object_hover_overlay_frame, 1, 0, &object_hover_overlay_art_id);
                         }
                     }
                 }
 
-                if (sub_4437E0(&rect)) {
+                if (object_hover_get_rect(&rect)) {
                     object_iso_invalidate_rect(&rect);
                 }
             }
         }
 
-        sub_443EB0(object_hover_obj, &stru_5E2F60);
+        object_locator_init(object_hover_obj, &object_hover_locator);
     }
 }
 
@@ -1021,7 +1072,7 @@ int64_t object_hover_obj_get(void)
         return OBJ_HANDLE_NULL;
     }
 
-    if (!sub_444020(&object_hover_obj, &stru_5E2F60)) {
+    if (!object_locator_validate(&object_hover_obj, &object_hover_locator)) {
         object_hover_obj_set(OBJ_HANDLE_NULL);
         return OBJ_HANDLE_NULL;
     }
@@ -1029,8 +1080,21 @@ int64_t object_hover_obj_get(void)
     return object_hover_obj;
 }
 
+// Draws the hover highlight that ends up *on top* of the object pass.
+//
+// It is enqueued at order 99999999, and `object_compare_blits` sorts ascending
+// with the queue drawn in that order, so this lands above every object blit.
+//
+// NOTE: named for the art id it uses, which is upstream's
+// `object_hover_underlay_art_id` (interface art 467) - but the layering is the
+// opposite way round from what that name suggests. This one draws over the
+// objects, and `object_hover_overlay_draw` draws under them, before
+// `object_draw` is even called. The two upstream globals appear to be swapped;
+// they are left alone here because renaming another project's public symbols
+// on inference is worse than documenting the discrepancy.
+//
 // 0x43C5C0
-void sub_43C5C0(GameDrawInfo* draw_info)
+void object_hover_underlay_draw(GameDrawInfo* draw_info)
 {
     TigRect rect;
     TigArtBlitInfo art_blit_info;
@@ -1038,8 +1102,8 @@ void sub_43C5C0(GameDrawInfo* draw_info)
     TigRect dst_rect;
     TigRectListNode* node;
 
-    if (dword_5E2E94) {
-        if (sub_443880(&rect, object_hover_underlay_art_id)) {
+    if (object_hover_animating) {
+        if (object_hover_art_rect(&rect, object_hover_underlay_art_id)) {
             art_blit_info.flags = TIG_ART_BLT_BLEND_ADD | TIG_ART_BLT_BLEND_COLOR_CONST;
             art_blit_info.art_id = object_hover_underlay_art_id;
             art_blit_info.src_rect = &src_rect;
@@ -1061,8 +1125,15 @@ void sub_43C5C0(GameDrawInfo* draw_info)
     }
 }
 
+// Draws the hover highlight that ends up *beneath* the objects.
+//
+// `gamelib` calls it between `tile_draw` and `object_draw`, so it is painted
+// before any object is. See `object_hover_underlay_draw` for why the name
+// reads backwards - it follows upstream's art-id globals, which appear to be
+// swapped.
+//
 // 0x43C690
-void sub_43C690(GameDrawInfo* draw_info)
+void object_hover_overlay_draw(GameDrawInfo* draw_info)
 {
     TigRectListNode* rect_node;
     TigArtBlitInfo art_blit_info;
@@ -1076,10 +1147,10 @@ void sub_43C690(GameDrawInfo* draw_info)
         return;
     }
 
-    if (dword_5E2E94) {
+    if (object_hover_animating) {
         TigRect rect;
 
-        if (sub_443880(&rect, object_hover_overlay_art_id)) {
+        if (object_hover_art_rect(&rect, object_hover_overlay_art_id)) {
             art_blit_info.flags = TIG_ART_BLT_BLEND_COLOR_CONST | TIG_ART_BLT_BLEND_ADD;
             art_blit_info.art_id = object_hover_overlay_art_id;
             art_blit_info.src_rect = &src_rect;
@@ -1217,7 +1288,7 @@ void object_invalidate_rect(TigRect* rect)
     }
 
     if (object_dirty_rects_head != NULL) {
-        sub_52D480(&object_dirty_rects_head, rect);
+        tig_rect_list_add_disjoint(&object_dirty_rects_head, rect);
     } else {
         object_dirty_rects_head = tig_rect_node_create();
         object_dirty_rects_head->rect = *rect;
@@ -1283,7 +1354,7 @@ void object_destroy(int64_t obj)
     if (object_editor) {
         char* save_path;
         map_paths(NULL, &save_path);
-        sub_43CEA0(obj, -1, save_path);
+        object_destroy_internal(obj, -1, save_path);
         return;
     }
 
@@ -1300,17 +1371,17 @@ void object_destroy(int64_t obj)
 
     obj_type = obj_field_int32_get(obj, OBJ_F_TYPE);
     if (obj_type_is_critter(obj_type)) {
-        sub_45E180(obj);
+        critter_remove_from_group(obj);
         ai_timeevent_clear(obj);
 
         if (obj_type == OBJ_TYPE_NPC) {
-            pc_obj = sub_4C1110(obj);
+            pc_obj = reaction_current_pc_get(obj);
             if (pc_obj != OBJ_HANDLE_NULL) {
                 ui_end_dialog(pc_obj, 0);
             }
         }
 
-        sub_4639E0(obj, true);
+        item_inventory_drop_invulnerable(obj, true);
     } else if (obj_type_is_item(obj_type)) {
         if (item_parent(obj, &parent_obj)) {
             loc = obj_field_int64_get(parent_obj, OBJ_F_LOCATION);
@@ -1318,13 +1389,13 @@ void object_destroy(int64_t obj)
             object_drop(obj, loc);
         }
     } else if (obj_type == OBJ_TYPE_CONTAINER) {
-        sub_4639E0(obj, true);
+        item_inventory_drop_invulnerable(obj, true);
     }
 
-    sub_423FF0(obj);
-    sub_459740(obj);
-    sub_4601D0(obj);
-    sub_443770(obj);
+    anim_force_interrupt_all_goals_of_obj(obj);
+    magictech_interrupt_runs_for_obj(obj);
+    ui_notify_object_destroyed(obj);
+    object_render_clear(obj);
 
     if (obj_type == OBJ_TYPE_WALL) {
         loc = obj_field_int64_get(obj, OBJ_F_LOCATION);
@@ -1342,8 +1413,15 @@ void object_destroy(int64_t obj)
     obj_field_int32_set(obj, OBJ_F_FLAGS, flags);
 }
 
+// The body of `object_destroy`: invalidates the object's screen rect, throws
+// away anything it was carrying, removes its `.mob` file if it had one, and
+// then hands off to the per-type teardown.
+//
+// Only the mobile types get a `.mob` deleted - the static ones live in their
+// sector's data rather than in a file of their own.
+//
 // 0x43CEA0
-void sub_43CEA0(int64_t obj, unsigned int flags, const char* path)
+void object_destroy_internal(int64_t obj, unsigned int flags, const char* path)
 {
     TigRect rect;
     int type;
@@ -1351,7 +1429,7 @@ void sub_43CEA0(int64_t obj, unsigned int flags, const char* path)
     object_get_rect(obj, 0x7, &rect);
     object_iso_invalidate_rect(&rect);
 
-    sub_463B30(obj, false);
+    item_inventory_destroy_all(obj, false);
 
     type = obj_field_int32_get(obj, OBJ_F_TYPE);
     if (type == OBJ_TYPE_PROJECTILE
@@ -1369,26 +1447,34 @@ void sub_43CEA0(int64_t obj, unsigned int flags, const char* path)
         portal_delete(obj, (flags & 0x1) != 0);
         break;
     default:
-        sub_43CF70(obj);
+        object_remove_from_sector(obj);
         object_delete(obj);
         break;
     }
 }
 
-// 0x43CF70
-void sub_43CF70(int64_t obj)
+/**
+ * Removes `obj` from the object list of the sector it is standing in.
+ *
+ * Only touches the sector when the object is static or its sector is already
+ * loaded, so it is safe to call for objects in unloaded sectors.
+ *
+ * 0x43CF70
+ */
+void object_remove_from_sector(int64_t obj)
 {
     int64_t sector_id;
     Sector* sector;
 
-    sub_443770(obj);
+    object_render_clear(obj);
 
     sector_id = sector_id_from_loc(obj_field_int64_get(obj, OBJ_F_LOCATION));
     if (object_is_static(obj) || sector_loaded(sector_id)) {
         sector_lock(sector_id, &sector);
         objlist_remove(&(sector->objects), obj);
 
-        // FIXME: Unused.
+        // NOTE: Verified against 0x43CFD1 - the original also fetches
+        // OBJ_F_FLAGS and discards the result.
         obj_field_int32_get(obj, OBJ_F_FLAGS);
 
         sector_unlock(sector_id);
@@ -1407,11 +1493,11 @@ void object_delete(int64_t obj)
     if ((flags & OF_TEXT_FLOATER) != 0) {
         tf_remove(obj);
     }
-    sub_423FF0(obj);
-    sub_459740(obj);
+    anim_force_interrupt_all_goals_of_obj(obj);
+    magictech_interrupt_runs_for_obj(obj);
     ai_timeevent_clear(obj);
-    sub_4601D0(obj);
-    sub_443770(obj);
+    ui_notify_object_destroyed(obj);
+    object_render_clear(obj);
     obj_deallocate(obj);
 }
 
@@ -1434,7 +1520,8 @@ void object_flags_set(int64_t obj, unsigned int flags)
 
     cur_flags = obj_field_int32_get(obj, OBJ_F_FLAGS);
 
-    // FIXME: Unused.
+    // NOTE: Verified against 0x43D12F - the original also fetches
+    // OBJ_F_RENDER_FLAGS and discards the result.
     cur_render_flags = obj_field_int32_get(obj, OBJ_F_RENDER_FLAGS);
 
     if ((flags & OF_OFF) != 0) {
@@ -1510,7 +1597,8 @@ void object_flags_unset(int64_t obj, unsigned int flags)
 
     cur_flags = obj_field_int32_get(obj, OBJ_F_FLAGS);
 
-    // FIXME: Unused.
+    // NOTE: Verified against 0x43D2D6 - the original also fetches
+    // OBJ_F_RENDER_FLAGS and discards the result.
     cur_render_flags = obj_field_int32_get(obj, OBJ_F_RENDER_FLAGS);
 
     if ((flags & OF_OFF) != 0) {
@@ -1561,7 +1649,7 @@ void object_flags_unset(int64_t obj, unsigned int flags)
 
     if (visibility_changed) {
         if (!object_editor) {
-            sub_43F710(obj);
+            object_scenery_animation_refresh(obj);
         }
     }
 }
@@ -1634,10 +1722,10 @@ int object_hp_max(int64_t obj)
     int value;
     int obj_type;
 
-    value = object_hp_adj_get(obj) + sub_43D690(obj);
+    value = object_hp_adj_get(obj) + object_hp_from_pts(obj);
     obj_type = obj_field_int32_get(obj, OBJ_F_TYPE);
     if (obj_type_is_critter(obj_type)) {
-        value = effect_adjust_max_hit_points(obj, sub_43D630(obj) + value);
+        value = effect_adjust_max_hit_points(obj, object_hp_from_stats(obj) + value);
     }
     return value;
 }
@@ -1648,8 +1736,11 @@ int object_hp_current(int64_t obj)
     return object_hp_max(obj) - object_hp_damage_get(obj);
 }
 
+// The stat-derived half of a critter's maximum hit points:
+// willpower + 2 * (strength + level) + 4. Non-critters contribute nothing.
+//
 // 0x43D630
-int sub_43D630(int64_t obj)
+int object_hp_from_stats(int64_t obj)
 {
     int obj_type;
 
@@ -1663,8 +1754,12 @@ int sub_43D630(int64_t obj)
     return 0;
 }
 
+// The half of maximum hit points that comes from the object's own hit-point
+// field, weighted by kind: a critter gets four hit points per stored point,
+// everything else exactly one.
+//
 // 0x43D690
-int sub_43D690(int64_t obj)
+int object_hp_from_pts(int64_t obj)
 {
     int obj_type;
 
@@ -1713,10 +1808,15 @@ int object_get_resistance(int64_t obj, int resistance_type, bool a2)
         }
 
         value = effect_adjust_resistance(obj, resistance_type, value);
-        if (obj_type == OBJ_TYPE_NPC) {
-            if (critter_is_monstrous(obj)) {
-                return value;
-            }
+
+        // UAP (0x43D80E): "Monsters, animals, undead and mechanical critters now
+        // have their resistances capped at 95%, like all other critters."
+        // Monstrous NPCs returned here early, skipping the 0..95 clamp below;
+        // the patch NOPs the branch so every critter reaches it.
+        if (!uap_fixes_enabled()
+            && obj_type == OBJ_TYPE_NPC
+            && critter_is_monstrous(obj)) {
+            return value;
         }
     }
 
@@ -1741,6 +1841,12 @@ int object_get_ac(int64_t obj, bool a2)
     obj_type = obj_field_int32_get(obj, OBJ_F_TYPE);
     if (obj_type_is_critter(obj_type)) {
         for (index = FIRST_WEAR_INV_LOC; index <= LAST_WEAR_INV_LOC; index++) {
+            // CE (armor milestone 3): under `armor penetration` a shield
+            // blocks on its own chance instead, and its armor class is
+            // dropped (zsogg, 2026-09-24).
+            if (index == ITEM_INV_LOC_SHIELD && feature_enabled(FEATURE_ARMOR_PENETRATION)) {
+                continue;
+            }
             item_obj = item_wield_get(obj, index);
             if (item_obj != OBJ_HANDLE_NULL) {
                 ac += item_armor_ac_adj(item_obj, obj, a2);
@@ -1762,8 +1868,16 @@ int object_get_ac(int64_t obj, bool a2)
     return ac;
 }
 
+// Whether an object's *type* is one of the static kinds - walls, portals,
+// scenery and the like, as opposed to projectiles, containers, critters and
+// items.
+//
+// This is `object_is_static` without its `OF_DYNAMIC` check, so it answers
+// "could this ever be static" where the other answers "is it static now".
+// An object of a static type that was spawned at runtime is dynamic.
+//
 // 0x43D940
-bool sub_43D940(int64_t obj)
+bool object_is_static_type(int64_t obj)
 {
     int obj_type = obj_field_int32_get(obj, OBJ_F_TYPE);
     if (obj_type == OBJ_TYPE_PROJECTILE
@@ -1788,8 +1902,11 @@ bool object_is_static(int64_t obj)
     return (obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_DYNAMIC) == 0;
 }
 
+// Finds the topmost object under a screen position, which is what mouse
+// targeting is built on.
+//
 // 0x43D9F0
-bool sub_43D9F0(int x, int y, int64_t* obj_ptr, unsigned int flags)
+bool object_at_screen_pos(int x, int y, int64_t* obj_ptr, unsigned int flags)
 {
     TigRect rect;
     LocRect loc_rect;
@@ -1797,10 +1914,10 @@ bool sub_43D9F0(int x, int y, int64_t* obj_ptr, unsigned int flags)
     SectorRectRow* v3;
     int row;
     int col;
-    int indexes[3];
-    int widths[3];
-    bool locks[3];
-    Sector* sectors[3];
+    int indexes[SECTOR_RECT_MAX];
+    int widths[SECTOR_RECT_MAX];
+    bool locks[SECTOR_RECT_MAX];
+    Sector* sectors[SECTOR_RECT_MAX];
     int64_t v65;
     int64_t v67;
     int64_t v69;
@@ -1863,7 +1980,7 @@ bool sub_43D9F0(int x, int y, int64_t* obj_ptr, unsigned int flags)
                             // FIX: Original code writes obj flags into `flags`
                             // parameter, which probably leads to wrong results.
                             obj_flags = obj_field_int32_get(obj_node->obj, OBJ_F_FLAGS);
-                            if ((dword_5E2F88 & obj_flags) != 0) {
+                            if ((object_skip_flags & obj_flags) != 0) {
                                 continue;
                             }
 
@@ -1894,11 +2011,11 @@ bool sub_43D9F0(int x, int y, int64_t* obj_ptr, unsigned int flags)
                                 test_y = y - obj_rect.y;
 
                                 if (scale != 100) {
-                                    test_x = (int)((float)test_x / (float)scale * 100.0f);
-                                    test_y = (int)((float)test_y / (float)scale * 100.0f);
+                                    test_x = object_scale_down(test_x, scale);
+                                    test_y = object_scale_down(test_y, scale);
                                 }
 
-                                if (!sub_502FD0(aid, test_x, test_y)) {
+                                if (!tig_art_hit_test(aid, test_x, test_y)) {
                                     v67 = obj_node->obj;
 
                                     if (obj_type == OBJ_TYPE_WALL
@@ -1922,11 +2039,11 @@ bool sub_43D9F0(int x, int y, int64_t* obj_ptr, unsigned int flags)
                                             test_y = ext_y - obj_rect.y;
 
                                             if (scale != 100) {
-                                                test_x = (int)((float)test_x / (float)scale * 100.0f);
-                                                test_y = (int)((float)test_y / (float)scale * 100.0f);
+                                                test_x = object_scale_down(test_x, scale);
+                                                test_y = object_scale_down(test_y, scale);
                                             }
 
-                                            if (!sub_502FD0(aid, test_x, test_y)) {
+                                            if (!tig_art_hit_test(aid, test_x, test_y)) {
                                                 v69 = obj_node->obj;
                                                 if (obj_type == OBJ_TYPE_WALL
                                                     && (obj_field_int32_get(obj_node->obj, OBJ_F_WALL_FLAGS) & (OWAF_TRANS_LEFT | OWAF_TRANS_RIGHT)) != 0) {
@@ -2005,7 +2122,7 @@ void object_get_rect(int64_t obj, unsigned int flags, TigRect* rect)
     TigRect extra_rect;
 
     obj_flags = obj_field_int32_get(obj, OBJ_F_FLAGS);
-    if ((flags & 0x8) == 0 && (obj_flags & dword_5E2F88) != 0) {
+    if ((flags & 0x8) == 0 && (obj_flags & object_skip_flags) != 0) {
         rect->x = 0;
         rect->y = 0;
         rect->width = 0;
@@ -2029,11 +2146,11 @@ void object_get_rect(int64_t obj, unsigned int flags, TigRect* rect)
         }
     } else {
         tig_debug_println("Error:  object_get_rect found object with location outside the limits for the current map");
-        tig_debug_printf("        x: 0x%I64x  y: 0x%I64x\n        limit_x: 0x%I64x  limit_y: 0x%I64x\n",
-            LOCATION_GET_X(loc),
-            LOCATION_GET_Y(loc),
-            limit_x,
-            limit_y);
+        tig_debug_printf("        x: 0x%llx  y: 0x%llx\n        limit_x: 0x%llx  limit_y: 0x%llx\n",
+            (unsigned long long)LOCATION_GET_X(loc),
+            (unsigned long long)LOCATION_GET_Y(loc),
+            (unsigned long long)limit_x,
+            (unsigned long long)limit_y);
 
         loc_x = 0;
         loc_y = 0;
@@ -2079,10 +2196,10 @@ void object_get_rect(int64_t obj, unsigned int flags, TigRect* rect)
     scale = obj_field_int32_get(obj, OBJ_F_BLIT_SCALE);
 
     if (scale != 100) {
-        hot_x = (int)((float)hot_x * (float)scale / 100.0f);
-        hot_y = (int)((float)hot_y * (float)scale / 100.0f);
-        width = (int)((float)width * (float)scale / 100.0f);
-        height = (int)((float)height * (float)scale / 100.0f);
+        hot_x = object_scale_up(hot_x, scale);
+        hot_y = object_scale_up(hot_y, scale);
+        width = object_scale_up(width, scale);
+        height = object_scale_up(height, scale);
     }
 
     if ((obj_flags & OF_SHRUNK) != 0) {
@@ -2109,7 +2226,7 @@ void object_get_rect(int64_t obj, unsigned int flags, TigRect* rect)
                         && tig_art_frame_data(art_id, &art_frame_data) == TIG_OK) {
                         int scale_type = tig_art_eye_candy_id_scale_get(art_id);
                         int overlay_scale = scale_type != 4
-                            ? scale * dword_5A548C[scale_type] / 100
+                            ? scale * object_scale_percents[scale_type] / 100
                             : scale;
 
                         hot_x = art_frame_data.hot_x;
@@ -2118,10 +2235,10 @@ void object_get_rect(int64_t obj, unsigned int flags, TigRect* rect)
                         width = art_frame_data.width;
 
                         if (overlay_scale != 100) {
-                            hot_x = (int)((float)hot_x * (float)overlay_scale / 100.0f);
-                            hot_y = (int)((float)hot_y * (float)overlay_scale / 100.0f);
-                            width = (int)((float)width * (float)overlay_scale / 100.0f);
-                            height = (int)((float)height * (float)overlay_scale / 100.0f);
+                            hot_x = object_scale_up(hot_x, overlay_scale);
+                            hot_y = object_scale_up(hot_y, overlay_scale);
+                            width = object_scale_up(width, overlay_scale);
+                            height = object_scale_up(height, overlay_scale);
                         }
 
                         if ((obj_flags & OF_SHRUNK) != 0) {
@@ -2186,10 +2303,10 @@ void object_get_rect(int64_t obj, unsigned int flags, TigRect* rect)
                         width = art_frame_data.width;
 
                         if (scale != 100) {
-                            hot_x = (int)((float)hot_x * (float)scale / 100.0f);
-                            hot_y = (int)((float)hot_y * (float)scale / 100.0f);
-                            width = (int)((float)width * (float)scale / 100.0f);
-                            height = (int)((float)height * (float)scale / 100.0f);
+                            hot_x = object_scale_up(hot_x, scale);
+                            hot_y = object_scale_up(hot_y, scale);
+                            width = object_scale_up(width, scale);
+                            height = object_scale_up(height, scale);
                         }
 
                         if ((obj_flags & OF_SHRUNK) != 0) {
@@ -2210,7 +2327,7 @@ void object_get_rect(int64_t obj, unsigned int flags, TigRect* rect)
         }
 
         if (obj == object_hover_obj) {
-            sub_4437E0(&extra_rect);
+            object_hover_get_rect(&extra_rect);
             tig_rect_union(rect, &extra_rect, rect);
         }
     }
@@ -2220,8 +2337,20 @@ void object_get_rect(int64_t obj, unsigned int flags, TigRect* rect)
     }
 }
 
-// 0x43E770
-void sub_43E770(int64_t obj, int64_t loc, int offset_x, int offset_y)
+/**
+ * Instantly places `obj` at `loc` with the given pixel offsets - the
+ * low-level positioning primitive under teleports, spawns, straight-line
+ * movement updates and multiplayer position resets. Handles the sector
+ * object-list bookkeeping (move within, or remove/insert across sector
+ * boundaries), text/floater follow, and screen rect invalidation, then
+ * moves the object's lights (`light_move_for_obj`) and runs the arrival bookkeeping
+ * in `object_location_changed` (wading, tile scripts, and - for the local PC - town map,
+ * roof, wall check, scroll centering and jump points). Same-location calls
+ * reduce to `object_set_offset_internal`.
+ *
+ * 0x43E770
+ */
+void object_move_to(int64_t obj, int64_t loc, int offset_x, int offset_y)
 {
     unsigned int flags;
     int64_t cur_loc;
@@ -2238,8 +2367,18 @@ void sub_43E770(int64_t obj, int64_t loc, int offset_x, int offset_y)
 
     cur_loc = obj_field_int64_get(obj, OBJ_F_LOCATION);
     if (cur_loc == loc) {
-        sub_4423E0(obj, offset_x, offset_y);
+        object_set_offset_internal(obj, offset_x, offset_y);
         return;
+    }
+
+    // CE (real-time session A): every tile a critter changes, by whatever route
+    // - this is the one function they all pass through. What rule 12's "time
+    // spent moving" is measured from.
+    if (combat_observer_is_enabled()
+        && obj_type_is_critter(obj_field_int32_get(obj, OBJ_F_TYPE))) {
+        char actor[COMBAT_OBSERVER_IDENTITY_SIZE];
+        combat_observer_object_id(obj, actor);
+        combat_observer_actor_moved(actor, cur_loc, loc);
     }
 
     if ((flags & OF_TEXT) != 0) {
@@ -2285,12 +2424,12 @@ void sub_43E770(int64_t obj, int64_t loc, int offset_x, int offset_y)
         }
     }
 
-    sub_4DD020(obj, loc, offset_x, offset_y);
+    light_move_for_obj(obj, loc, offset_x, offset_y);
 
     if (cur_sector_id == sector_id) {
-        sub_444270(obj, 1);
+        object_location_changed(obj, 1);
     } else {
-        sub_444270(obj, 2);
+        object_location_changed(obj, 2);
     }
 }
 
@@ -2301,7 +2440,7 @@ bool object_teleported_timeevent_process(TimeEvent* timeevent)
         return false;
     }
 
-    sub_444270(timeevent->params[0].object_value, 2);
+    object_location_changed(timeevent->params[0].object_value, 2);
 
     return true;
 }
@@ -2310,7 +2449,7 @@ bool object_teleported_timeevent_process(TimeEvent* timeevent)
 void object_set_offset(int64_t obj, int offset_x, int offset_y)
 {
     if ((obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_DESTROYED) == 0) {
-        sub_4423E0(obj, offset_x, offset_y);
+        object_set_offset_internal(obj, offset_x, offset_y);
     }
 }
 
@@ -2319,17 +2458,36 @@ void object_set_current_aid(int64_t obj, tig_art_id_t aid)
 {
     TigRect dirty_rect;
     TigRect update_rect;
+    tig_art_id_t old_aid;
+    unsigned int render_flags;
+    ObjectRenderColors colors;
 
     if ((obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_DESTROYED) == 0) {
         object_get_rect(obj, 0x7, &dirty_rect);
+        old_aid = obj_field_int32_get(obj, OBJ_F_CURRENT_AID);
         obj_field_int32_set(obj, OBJ_F_CURRENT_AID, aid);
-        obj_field_int32_set(obj,
-            OBJ_F_RENDER_FLAGS,
-            obj_field_int32_get(obj, OBJ_F_RENDER_FLAGS) & ~ORF_08000000);
+        render_flags = obj_field_int32_get(obj, OBJ_F_RENDER_FLAGS) & ~ORF_08000000;
+        obj_field_int32_set(obj, OBJ_F_RENDER_FLAGS, render_flags);
+
+        // FIX: a tinted palette is built from the art's own palette
+        // (`object_render_colors_calc`) and kept until the light changes.
+        // The original swaps the art here (0x43eb69-0x43eb82) and keeps the
+        // palette, so a corpse stripped of its jacket in a lit room drew the
+        // underwear art through the jacket art's palette, in a few wrong
+        // colours (card PG1, zsogg, Shrouded Hills). Rebuilt for the new art
+        // file from the colour already worked out: nothing is re-lit, so
+        // the colour a to-hit roll reads stays as it was. Frames and
+        // rotations share a file and keep theirs.
+        if ((render_flags & TIG_ART_BLT_PALETTE_OVERRIDE) != 0
+            && (render_flags & ORF_40000000) == 0
+            && tig_art_id_frame_set(tig_art_id_rotation_set(old_aid, 0), 0)
+                != tig_art_id_frame_set(tig_art_id_rotation_set(aid, 0), 0)) {
+            object_render_colors_calc(obj, &colors);
+        }
         object_get_rect(obj, 0x7, &update_rect);
         tig_rect_union(&dirty_rect, &update_rect, &dirty_rect);
         object_iso_invalidate_rect(&dirty_rect);
-        sub_43F710(obj);
+        object_scenery_animation_refresh(obj);
     }
 }
 
@@ -2351,7 +2509,7 @@ void object_set_light(int64_t obj, unsigned int flags, tig_art_id_t aid, tig_col
     obj_field_int32_set(obj,
         OBJ_F_RENDER_FLAGS,
         obj_field_int32_get(obj, OBJ_F_RENDER_FLAGS) & ~ORF_80000000);
-    sub_4D9590(obj, true);
+    light_create_for_obj(obj, true);
 }
 
 // 0x43ECF0
@@ -2424,7 +2582,7 @@ void object_set_overlay_light(int64_t obj, int index, unsigned int flags, tig_ar
     obj_field_int32_set(obj,
         OBJ_F_RENDER_FLAGS,
         obj_field_int32_get(obj, OBJ_F_RENDER_FLAGS) & ~ORF_80000000);
-    sub_4D9590(obj, true);
+    light_create_for_obj(obj, true);
 }
 
 // 0x43EEB0
@@ -2476,8 +2634,14 @@ void object_remove_flags(int64_t obj, unsigned int flags)
     }
 }
 
+// Tells the renderer an object's art id has been replaced: invalidates the
+// screen rect and drops the cached render state that belonged to the old art.
+//
+// Skipped entirely for a destroyed object, which has no rect worth
+// invalidating.
+//
 // 0x43F030
-void sub_43F030(int64_t obj)
+void object_art_changed(int64_t obj)
 {
     TigRect rect;
 
@@ -2499,7 +2663,7 @@ void object_cycle_palette(int64_t obj)
     if ((obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_DESTROYED) == 0) {
         aid = obj_field_int32_get(obj, OBJ_F_CURRENT_AID);
         aid = tig_art_id_palette_set(aid, tig_art_id_palette_get(aid) + 1);
-        if (sub_502E00(aid) == TIG_OK) {
+        if (tig_art_palette_check(aid) == TIG_OK) {
             aid = tig_art_id_palette_set(aid, 0);
         }
         obj_field_int32_set(obj, OBJ_F_CURRENT_AID, aid);
@@ -2511,8 +2675,11 @@ void object_cycle_palette(int64_t obj)
     }
 }
 
+// Switches an object to a specific palette, where `object_cycle_palette`
+// advances to the next one.
+//
 // 0x43F130
-void sub_43F130(int64_t obj, int palette)
+void object_set_palette(int64_t obj, int palette)
 {
     tig_art_id_t aid;
     TigRect rect;
@@ -2520,8 +2687,12 @@ void sub_43F130(int64_t obj, int palette)
     if ((obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_DESTROYED) == 0) {
         aid = obj_field_int32_get(obj, OBJ_F_CURRENT_AID);
         aid = tig_art_id_palette_set(aid, palette);
-        // NOTE: Looks wrong.
-        if (sub_502E00(aid) != TIG_OK) {
+        // The palette is applied only when the art *fails* to resolve, which
+        // is backwards from `object_cycle_palette` next door and reads like a
+        // porting slip. It is not: 0x43F130 does `test eax, eax; je` past the
+        // whole block, and TIG_OK is 0, so the original applies on non-zero
+        // exactly as this does. Troika's oddity, transcribed faithfully.
+        if (tig_art_palette_check(aid) != TIG_OK) {
             obj_field_int32_set(obj, OBJ_F_CURRENT_AID, aid);
             object_get_rect(obj, 0, &rect);
             object_iso_invalidate_rect(&rect);
@@ -2548,20 +2719,20 @@ void object_bust(int64_t obj, int64_t triggerer_obj)
         return;
     }
 
-    sub_424070(obj, 5, 0, 1);
+    anim_interrupt_all_goals_of_obj(obj, 5, 0, 1);
 
     switch (obj_field_int32_get(obj, OBJ_F_TYPE)) {
     case OBJ_TYPE_WALL:
-        sub_4E1490(obj, triggerer_obj);
+        wall_bust(obj, triggerer_obj);
         break;
     case OBJ_TYPE_PORTAL:
         portal_bust(obj, triggerer_obj);
         break;
     case OBJ_TYPE_CONTAINER:
-        if (sub_49B290(obj) == BP_JUNK_PILE) {
+        if (proto_get_description(obj) == BP_JUNK_PILE) {
             object_hp_damage_set(obj, 0);
         } else {
-            sub_463730(obj, true);
+            item_inventory_drop_all(obj, true);
 
             loc = obj_field_int64_get(obj, OBJ_F_LOCATION);
             object_destroy(obj);
@@ -2590,12 +2761,12 @@ void object_bust(int64_t obj, int64_t triggerer_obj)
 
             scenery_respawn_delay = obj_field_int32_get(obj, OBJ_F_SCENERY_RESPAWN_DELAY);
             if (scenery_respawn_delay == 0) {
-                sub_45A950(&datetime, 0);
+                datetime_from_milliseconds(&datetime, 0);
                 datetime.days = 1;
             } else if (scenery_respawn_delay > 0) {
-                sub_45A950(&datetime, 8000 * scenery_respawn_delay);
+                datetime_from_milliseconds(&datetime, 8000 * scenery_respawn_delay);
             } else {
-                sub_45A950(&datetime, -60000 * scenery_respawn_delay);
+                datetime_from_milliseconds(&datetime, -60000 * scenery_respawn_delay);
             }
 
             timeevent_add_delay(&timeevent, &datetime);
@@ -2643,7 +2814,7 @@ void object_bust(int64_t obj, int64_t triggerer_obj)
 
             object_hp_damage_set(obj, 0);
 
-            if (item_parent(obj, NULL) && !sub_464C80(obj)) {
+            if (item_parent(obj, NULL) && !item_unequip(obj)) {
                 item_drop(obj);
             }
 
@@ -2726,14 +2897,25 @@ bool object_is_busted(int64_t obj)
     case OBJ_TYPE_GENERIC:
         return tig_art_item_id_destroyed_get(obj_field_int32_get(obj, OBJ_F_CURRENT_AID)) != 0;
     case OBJ_TYPE_TRAP:
-        return (obj_field_int32_get(obj, OBJ_F_TRAP_FLAGS) & OTF_BUSTED) != 0;
+        // FIX (porting bug #118): bit 0x2, the bit `object_bust` sets for a
+        // trap above. The original tests it (0x43F6BD `and $0x2`); CE tested
+        // OTF_BUSTED (0x1), which nothing sets.
+        return (obj_field_int32_get(obj, OBJ_F_TRAP_FLAGS) & 0x2) != 0;
     }
 
     return false;
 }
 
+// Starts or stops a scenery object's idle animation loop after something
+// changed that might affect it.
+//
+// Scenery animates by default; it is stopped when the object opts out with
+// OSCF_NO_AUTO_ANIMATE, or when there is nothing to play - a single-frame art
+// with no accompanying sound. The `anim_is_processing_run` guard keeps it from
+// interrupting goals while the animation system is mid-pass.
+//
 // 0x43F710
-void sub_43F710(int64_t obj)
+void object_scenery_animation_refresh(int64_t obj)
 {
     TigArtAnimData art_anim_data;
 
@@ -2743,14 +2925,14 @@ void sub_43F710(int64_t obj)
     }
 
     if ((obj_field_int32_get(obj, OBJ_F_SCENERY_FLAGS) & OSCF_NO_AUTO_ANIMATE) != 0) {
-        if (!sub_44CB60()) {
-            sub_423FF0(obj);
+        if (!anim_is_processing_run()) {
+            anim_force_interrupt_all_goals_of_obj(obj);
         }
     } else {
         if (tig_art_anim_data(obj_field_int32_get(obj, OBJ_F_CURRENT_AID), &art_anim_data) == TIG_OK) {
             if (art_anim_data.num_frames <= 1 && sfx_misc_sound(obj, MISC_SOUND_ANIMATING) == -1) {
-                if (!sub_44CB60()) {
-                    sub_423FF0(obj);
+                if (!anim_is_processing_run()) {
+                    anim_force_interrupt_all_goals_of_obj(obj);
                 }
             } else {
                 anim_goal_animate_loop(obj);
@@ -2776,7 +2958,7 @@ void object_inc_current_aid(int64_t obj)
             obj_field_int32_set(obj, OBJ_F_CURRENT_AID, next_aid);
             if (tig_art_frame_data(next_aid, &art_frame_data) == TIG_OK) {
                 if (art_frame_data.offset_x != 0 || art_frame_data.offset_y != 0) {
-                    sub_4423E0(obj,
+                    object_set_offset_internal(obj,
                         art_frame_data.offset_x + obj_field_int32_get(obj, OBJ_F_OFFSET_X),
                         art_frame_data.offset_y + obj_field_int32_get(obj, OBJ_F_OFFSET_Y));
                 }
@@ -2808,7 +2990,7 @@ void object_dec_current_aid(int64_t obj)
             obj_field_int32_set(obj, OBJ_F_CURRENT_AID, prev_aid);
             if (tig_art_frame_data(prev_aid, &art_frame_data) == TIG_OK) {
                 if (art_frame_data.offset_x != 0 || art_frame_data.offset_y != 0) {
-                    sub_4423E0(obj,
+                    object_set_offset_internal(obj,
                         art_frame_data.offset_x + obj_field_int32_get(obj, OBJ_F_OFFSET_X),
                         art_frame_data.offset_y + obj_field_int32_get(obj, OBJ_F_OFFSET_Y));
                 }
@@ -2858,6 +3040,10 @@ void object_eye_candy_aid_dec(int64_t obj, int fld, int index)
     if ((obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_DESTROYED) == 0) {
         object_get_rect(obj, 0x7, &dirty_rect);
         current_aid = obj_arrayfield_uint32_get(obj, fld, index);
+        // FIX: at frame 0 the original writes the FIELD ID into the overlay
+        // array as the "previous" art (0x43FB0C loads the third argument,
+        // stored by 0x43FB1E) and invalidates; CE leaves the art alone, so a
+        // frame-0 overlay is a no-op rather than a corrupt id.
         prev_aid = tig_art_id_frame_get(current_aid) > 0
             ? tig_art_id_frame_dec(current_aid)
             : current_aid;
@@ -2888,7 +3074,7 @@ void object_overlay_light_frame_set_first(int64_t obj, int index)
     obj_field_int32_set(obj,
         OBJ_F_RENDER_FLAGS,
         obj_field_int32_get(obj, OBJ_F_RENDER_FLAGS) & ~ORF_80000000);
-    sub_4D9590(obj, true);
+    light_create_for_obj(obj, true);
 }
 
 // 0x43FBF0
@@ -2911,7 +3097,7 @@ void object_overlay_light_frame_set_last(int64_t obj, int index)
     obj_field_int32_set(obj,
         OBJ_F_RENDER_FLAGS,
         obj_field_int32_get(obj, OBJ_F_RENDER_FLAGS) & ~ORF_80000000);
-    sub_4D9590(obj, true);
+    light_create_for_obj(obj, true);
 }
 
 // 0x43FC80
@@ -2953,7 +3139,7 @@ void object_cycle_rotation(int64_t obj)
             obj_field_int32_set(obj,
                 OBJ_F_RENDER_FLAGS,
                 obj_field_int32_get(obj, OBJ_F_RENDER_FLAGS) & ~ORF_08000000);
-            sub_4423E0(obj, 0, 0);
+            object_set_offset_internal(obj, 0, 0);
         }
     }
 }
@@ -3355,7 +3541,7 @@ void object_list_location(int64_t loc, unsigned int flags, ObjectList* objects)
 
             node = sector->objects.heads[tile_id_from_loc(loc)];
             while (node != NULL) {
-                if ((dword_5E2F88 & obj_field_int32_get(node->obj, OBJ_F_FLAGS)) == 0
+                if ((object_skip_flags & obj_field_int32_get(node->obj, OBJ_F_FLAGS)) == 0
                     && types[obj_field_int32_get(node->obj, OBJ_F_TYPE)]) {
                     new_node = object_node_create();
                     new_node->obj = node->obj;
@@ -3373,10 +3559,10 @@ void object_list_location(int64_t loc, unsigned int flags, ObjectList* objects)
 
         if (obj_find_walk_first(sector_id, &obj, &iter)) {
             do {
-                if (!sub_43D940(obj)
+                if (!object_is_static_type(obj)
                     && (obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_INVENTORY) == 0
                     && obj_field_int64_get(obj, OBJ_F_LOCATION) == loc
-                    && (dword_5E2F88 & obj_field_int32_get(obj, OBJ_F_FLAGS)) == 0
+                    && (object_skip_flags & obj_field_int32_get(obj, OBJ_F_FLAGS)) == 0
                     && types[obj_field_int32_get(obj, OBJ_F_TYPE)]) {
                     new_node = object_node_create();
                     new_node->obj = obj;
@@ -3389,7 +3575,7 @@ void object_list_location(int64_t loc, unsigned int flags, ObjectList* objects)
         }
     }
 
-    dword_5E2F98++;
+    object_list_outstanding_count++;
     return;
 }
 
@@ -3407,10 +3593,10 @@ void object_list_rect(LocRect* loc_rect, unsigned int flags, ObjectList* objects
     ObjectNode** prev_ptr;
     ObjectNode* new_node;
     ObjectNode* obj_node;
-    int indexes[3];
-    int widths[3];
-    bool locks[3];
-    Sector* sectors[3];
+    int indexes[SECTOR_RECT_MAX];
+    int widths[SECTOR_RECT_MAX];
+    bool locks[SECTOR_RECT_MAX];
+    Sector* sectors[SECTOR_RECT_MAX];
     int v3;
     int v4;
 
@@ -3450,9 +3636,9 @@ void object_list_rect(LocRect* loc_rect, unsigned int flags, ObjectList* objects
             for (row = 0; row < v2->num_cols; row++) {
                 if (obj_find_walk_first(v2->sector_ids[row], &obj, &iter)) {
                     do {
-                        if (!sub_43D940(obj)
+                        if (!object_is_static_type(obj)
                             && (obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_INVENTORY) == 0
-                            && (dword_5E2F88 & obj_field_int32_get(obj, OBJ_F_FLAGS)) == 0
+                            && (object_skip_flags & obj_field_int32_get(obj, OBJ_F_FLAGS)) == 0
                             && types[obj_field_int32_get(obj, OBJ_F_TYPE)]) {
                             loc = obj_field_int64_get(obj, OBJ_F_LOCATION);
                             if (LOCATION_GET_X(loc) >= loc_rect->x1
@@ -3490,7 +3676,7 @@ void object_list_rect(LocRect* loc_rect, unsigned int flags, ObjectList* objects
                         for (v4 = 0; v4 < v2->num_hor_tiles[row]; v4++) {
                             obj_node = sectors[row]->objects.heads[indexes[row]];
                             while (obj_node != NULL) {
-                                if ((dword_5E2F88 & obj_field_int32_get(obj_node->obj, OBJ_F_FLAGS)) == 0
+                                if ((object_skip_flags & obj_field_int32_get(obj_node->obj, OBJ_F_FLAGS)) == 0
                                     && types[obj_field_int32_get(obj_node->obj, OBJ_F_TYPE)]) {
                                     new_node = object_node_create();
                                     new_node->obj = obj_node->obj;
@@ -3511,7 +3697,7 @@ void object_list_rect(LocRect* loc_rect, unsigned int flags, ObjectList* objects
         }
     }
 
-    dword_5E2F98++;
+    object_list_outstanding_count++;
 }
 
 // 0x440FC0
@@ -3568,7 +3754,7 @@ void object_list_destroy(ObjectList* objects)
         sector_unlock(objects->sectors[index]);
     }
 
-    --dword_5E2F98;
+    --object_list_outstanding_count;
 }
 
 // 0x441140
@@ -3639,7 +3825,7 @@ void object_list_followers(int64_t obj, ObjectList* objects)
         parent_ptr = &((*parent_ptr)->next);
     }
 
-    ++dword_5E2F98;
+    ++object_list_outstanding_count;
 }
 
 // 0x441260
@@ -3678,6 +3864,11 @@ void object_list_all_followers(int64_t obj, ObjectList* objects)
 
             *parent_ptr = new_node;
             parent_ptr = &((*parent_ptr)->next);
+            // FIX (porting bug #177): the copy walks the follower's own list
+            // (0x441260's inner `for` steps to the next node), as object_list_team
+            // does; CE never advanced it and looped forever on a follower with
+            // followers of its own.
+            tmp_node = tmp_node->next;
         }
 
         object_list_destroy(&tmp_list);
@@ -3701,7 +3892,7 @@ void object_list_party(int64_t obj, ObjectList* objects)
 
     objects->head = node;
 
-    ++dword_5E2F98;
+    ++object_list_outstanding_count;
 }
 
 // 0x4413E0
@@ -3784,8 +3975,14 @@ void object_list_copy(ObjectList* dst, ObjectList* src)
     }
 }
 
+// Counts the members of an object's party.
+//
+// NOTE: no callers, in CE or the original. Note also that the loop is a
+// do/while, so an object with no party still counts as one - which may be why
+// nobody uses it. Left as transcribed.
+//
 // 0x441540
-int sub_441540(int64_t obj)
+int object_party_size(int64_t obj)
 {
     int cnt = 0;
     int party_member_index;
@@ -3825,8 +4022,8 @@ void object_drop(int64_t obj, int64_t loc)
     }
 
     obj_field_int32_set(obj, OBJ_F_RENDER_FLAGS, 0);
-    sub_4D9590(obj, true);
-    sub_444270(obj, 2);
+    light_create_for_obj(obj, true);
+    object_location_changed(obj, 2);
     object_get_rect(obj, 0x07, &rect);
     object_iso_invalidate_rect(&rect);
 }
@@ -3845,8 +4042,8 @@ void object_pickup(int64_t item_obj, int64_t parent_obj)
         return;
     }
 
-    sub_4D9990(item_obj);
-    sub_4D9A90(item_obj);
+    light_obj_fields_sync(item_obj);
+    light_destroy_for_obj(item_obj);
     object_get_rect(item_obj, 0x07, &rect);
     loc = obj_field_int64_get(item_obj, OBJ_F_LOCATION);
     sec = sector_id_from_loc(loc);
@@ -3874,9 +4071,11 @@ bool object_script_execute(int64_t triggerer_obj, int64_t attachee_obj, int64_t 
         return true;
     }
 
+    // CE (`trap spotting`; zsogg, 2026-10-22): the party's best spotter
+    // checks a trapped object for a party member; off, the user itself.
     if (attachment_point == SAP_USE
         && !trap_is_spotted(triggerer_obj, attachee_obj)
-        && trap_attempt_spot(triggerer_obj, attachee_obj)) {
+        && trap_attempt_spot(trap_party_spotter(triggerer_obj, attachee_obj), attachee_obj)) {
         return false;
     }
 
@@ -4012,7 +4211,7 @@ bool object_is_lockable(int64_t obj)
 {
     int type;
 
-    if (sub_49B290(obj) == BP_JUNK_PILE) {
+    if (proto_get_description(obj) == BP_JUNK_PILE) {
         return false;
     }
 
@@ -4056,8 +4255,13 @@ bool object_locked_get(int64_t obj)
     return (flags & (type == OBJ_TYPE_PORTAL ? OPF_LOCKED : OCOF_LOCKED)) != 0;
 }
 
+// FIX (porting bug #376): `locked` is the script's number, not a bool. The
+// original locks only on 1 (0x441E5E `cmp eax,1`) and queues the hour's
+// relock only on 0 (0x441E22 `test eax,eax`), so scripts pass 2 to unlock for
+// good - the Bates mansion gate's captain does. CE took a bool, and 2 locked.
+//
 // 0x441DD0
-bool object_locked_set(int64_t obj, bool locked)
+bool object_locked_set(int64_t obj, int locked)
 {
     int type;
     unsigned int flags;
@@ -4070,17 +4274,16 @@ bool object_locked_set(int64_t obj, bool locked)
 
     type = obj_field_int32_get(obj, OBJ_F_TYPE);
     flags = obj_field_int32_get(obj, type == OBJ_TYPE_PORTAL ? OBJ_F_PORTAL_FLAGS : OBJ_F_CONTAINER_FLAGS);
-    if ((flags & (type == OBJ_TYPE_PORTAL ? OPF_LOCKED : OCOF_LOCKED)) != 0 && !locked) {
+    if ((flags & (type == OBJ_TYPE_PORTAL ? OPF_LOCKED : OCOF_LOCKED)) != 0 && locked == 0) {
         timeevent.type = TIMEEVENT_TYPE_LOCK;
         timeevent.params[0].object_value = obj;
-        sub_45A950(&datetime, 3600000);
+        datetime_from_milliseconds(&datetime, 3600000);
         timeevent_add_delay(&timeevent, &datetime);
     }
 
-    if (locked) {
+    flags &= ~(type == OBJ_TYPE_PORTAL ? OPF_LOCKED : OCOF_LOCKED);
+    if (locked == 1) {
         flags |= (type == OBJ_TYPE_PORTAL ? OPF_LOCKED : OCOF_LOCKED);
-    } else {
-        flags &= ~(type == OBJ_TYPE_PORTAL ? OPF_LOCKED : OCOF_LOCKED);
     }
 
     obj_field_int32_set(obj,
@@ -4130,7 +4333,7 @@ bool object_jammed_set(int64_t obj, bool jammed)
     if ((flags & (type == OBJ_TYPE_PORTAL ? OPF_JAMMED : OCOF_JAMMED)) == 0 && jammed) {
         timeevent.type = TIMEEVENT_TYPE_LOCK;
         timeevent.params[0].object_value = obj;
-        sub_45A950(&datetime, 86400000);
+        datetime_from_milliseconds(&datetime, 86400000);
         timeevent_add_delay(&timeevent, &datetime);
     }
 
@@ -4148,13 +4351,28 @@ bool object_jammed_set(int64_t obj, bool jammed)
 }
 
 // 0x441FC0
-void sub_441FC0(int64_t obj, int a2)
+void object_npc_ai_start(int64_t obj, int first_heartbeat)
 {
     if (!object_editor) {
         if (obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_NPC
             && (obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_DESTROYED) == 0) {
-            sub_4AD790(obj, a2);
+            ai_timeevent_add_immediate(obj, first_heartbeat);
         }
+    }
+}
+
+// UAP (0x40107D, `-no3d` restored): A see-through wall, and an invisible or translucent critter, is blended with
+// real alpha, as under UAP's Direct3D path, while `uap fixes` is on. The
+// shipped 1.0.7.4 executable never takes that path (Troika NOPped the jump),
+// so without 3D, which CE never reports, it draws the checkerboard of the
+// software renderer; that is what `uap fixes` off keeps (card HW1). Called
+// at init and when `uap fixes` changes (`uap_fixes_changed`).
+void object_transparency_update(void)
+{
+    if (!object_hardware_accelerated) {
+        object_blit_flags = feature_enabled(FEATURE_UAP_FIXES)
+            ? TIG_ART_BLT_BLEND_ALPHA_CONST
+            : TIG_ART_BLT_BLEND_ALPHA_STIPPLE_D;
     }
 }
 
@@ -4164,7 +4382,7 @@ void object_blit_flags_set(unsigned int flags)
     object_blit_flags = flags;
     if (object_iso_invalidate_rect != NULL) {
         object_iso_invalidate_rect(NULL);
-        sub_438530(player_get_local_pc_obj());
+        wallcheck_pc_moved(player_get_local_pc_obj());
     }
 }
 
@@ -4174,16 +4392,27 @@ int object_blit_flags_get(void)
     return object_blit_flags;
 }
 
+// Serializes an object into a freshly allocated buffer.
+//
+// The save/load bracket around the write is the point: `obj_save_preprocess`
+// converts live handles into persistent IDs, and the *load* postprocess is
+// what converts them back, so the object is left usable rather than full of
+// dangling IDs. Reusing the load half to undo the save half looks like a slip
+// and is the original's own arrangement.
+//
 // 0x442050
-void sub_442050(uint8_t** data_ptr, int* size_ptr, int64_t obj)
+void object_write_mem(uint8_t** data_ptr, int* size_ptr, int64_t obj)
 {
     obj_save_preprocess(obj);
     obj_write_mem(data_ptr, size_ptr, obj);
     obj_load_postprocess(obj);
 }
 
+// Rebuilds an object from a buffer written by `object_write_mem` and brings
+// it into the world at `loc`.
+//
 // 0x4420D0
-bool sub_4420D0(uint8_t* data, int64_t* obj_ptr, int64_t loc)
+bool object_read_mem(uint8_t* data, int64_t* obj_ptr, int64_t loc)
 {
     if (!obj_read_mem(data, obj_ptr)) {
         return false;
@@ -4191,7 +4420,7 @@ bool sub_4420D0(uint8_t* data, int64_t* obj_ptr, int64_t loc)
 
     obj_load_postprocess(*obj_ptr);
     obj_field_int64_set(*obj_ptr, OBJ_F_LOCATION, loc);
-    if (!sub_442260(*obj_ptr, loc)) {
+    if (!object_place_in_world(*obj_ptr, loc)) {
         return false;
     }
 
@@ -4207,7 +4436,7 @@ bool object_create_func(int64_t proto_obj, int64_t loc, int64_t* obj_ptr, Object
         obj_create_inst_with_oid(proto_obj, loc, oid, obj_ptr);
     }
 
-    return sub_442260(*obj_ptr, loc);
+    return object_place_in_world(*obj_ptr, loc);
 }
 
 // 0x4421A0
@@ -4219,11 +4448,11 @@ bool object_duplicate_func(int64_t proto_obj, int64_t loc, ObjectID* oids, int64
         obj_inst_dup(obj_ptr, proto_obj, oids);
     }
 
-    if (!sub_442260(*obj_ptr, loc)) {
+    if (!object_place_in_world(*obj_ptr, loc)) {
         return false;
     }
 
-    sub_43E770(*obj_ptr, loc, 0, 0);
+    object_move_to(*obj_ptr, loc, 0, 0);
 
     if (obj_field_int32_get(*obj_ptr, OBJ_F_TYPE) == OBJ_TYPE_NPC) {
         obj_field_int64_set(*obj_ptr, OBJ_F_NPC_STANDPOINT_DAY, loc);
@@ -4233,8 +4462,21 @@ bool object_duplicate_func(int64_t proto_obj, int64_t loc, ObjectID* oids, int64
     return true;
 }
 
+// The common tail of every path that produces a new live object -
+// `object_create_func`, `object_duplicate_func` and `object_read_mem` all end
+// here.
+//
+// It does the things that make an object *exist* rather than merely be
+// allocated: marks it dynamic so it is saved with the sector (and its carried
+// inventory too, which is why the loop walks the container or critter
+// inventory list), inserts it into its sector's object list, gives it a light,
+// starts the AI heartbeat if it is an NPC, and invalidates its screen rect.
+//
+// The `object_editor` guard on the dynamic marking is deliberate: objects the
+// editor places are authored content, not runtime spawns.
+//
 // 0x442260
-bool sub_442260(int64_t obj, int64_t loc)
+bool object_place_in_world(int64_t obj, int64_t loc)
 {
     int type;
     unsigned int flags;
@@ -4280,16 +4522,16 @@ bool sub_442260(int64_t obj, int64_t loc)
         sector_unlock(sector_id);
     }
 
-    sub_4D9590(obj, true);
+    light_create_for_obj(obj, true);
 
     if (!object_editor) {
         if (type == OBJ_TYPE_NPC) {
-            sub_4AD6E0(obj);
+            ai_timeevent_schedule(obj);
         }
     }
 
-    sub_463C60(obj);
-    sub_444270(obj, 2);
+    item_inventory_restock(obj);
+    object_location_changed(obj, 2);
 
     object_get_rect(obj, 0x7, &rect);
     object_iso_invalidate_rect(&rect);
@@ -4297,8 +4539,18 @@ bool sub_442260(int64_t obj, int64_t loc)
     return true;
 }
 
-// 0x4423E0
-void sub_4423E0(int64_t obj, int offset_x, int offset_y)
+/**
+ * Updates only `obj`'s pixel offsets within its current tile, doing the same
+ * text/floater follow as `object_move_to`. Unlike `object_move_to` it does no
+ * sector list bookkeeping beyond `objlist_move`, and the screen rect is
+ * invalidated by `object_location_changed(obj, 0)` rather than here.
+ *
+ * Unlike the public `object_set_offset`, this does *not* check `OF_DESTROYED`
+ * - callers are responsible for that.
+ *
+ * 0x4423E0
+ */
+void object_set_offset_internal(int64_t obj, int offset_x, int offset_y)
 {
     TigRect rect;
     int64_t loc;
@@ -4306,6 +4558,9 @@ void sub_4423E0(int64_t obj, int offset_x, int offset_y)
     int64_t sector_id;
     Sector* sector;
 
+    // NOTE: The result is unused - `object_location_changed(obj, 0)` below recomputes the
+    // rect it invalidates. Faithful to the original, which also discards it
+    // (`push 0x7; call 0x43dfd0` at 0x4423F4).
     object_get_rect(obj, 0x7, &rect);
     loc = obj_field_int64_get(obj, OBJ_F_LOCATION);
     flags = obj_field_int32_get(obj, OBJ_F_FLAGS);
@@ -4328,12 +4583,15 @@ void sub_4423E0(int64_t obj, int offset_x, int offset_y)
         obj_field_int32_set(obj, OBJ_F_OFFSET_Y, offset_y);
     }
 
-    sub_444270(obj, 0);
-    sub_4DD0A0(obj, offset_x, offset_y);
+    object_location_changed(obj, 0);
+    light_offset_for_obj(obj, offset_x, offset_y);
 }
 
+// Recomputes an object's render flags from its blit flags and lighting, and
+// invalidates its rect if they changed.
+//
 // 0x442520
-void sub_442520(int64_t obj)
+void object_render_flags_update(int64_t obj)
 {
     unsigned int render_flags;
     unsigned int new_render_flags;
@@ -4392,7 +4650,11 @@ void sub_442520(int64_t obj)
             }
         }
 
-        if ((new_render_flags & (TIG_ART_BLT_BLEND_ALPHA_STIPPLE_D | TIG_ART_BLT_BLEND_ALPHA_STIPPLE_S | TIG_ART_BLT_BLEND_ALPHA_LERP_BOTH | TIG_ART_BLT_BLEND_ALPHA_LERP_Y | TIG_ART_BLT_BLEND_ALPHA_LERP_X | TIG_ART_BLT_BLEND_ALPHA_SRC | TIG_ART_BLT_BLEND_ALPHA_CONST | TIG_ART_BLT_BLEND_ALPHA_AVG)) != 0
+        if ((new_render_flags & (TIG_ART_BLT_BLEND_ALPHA_STIPPLE_D | TIG_ART_BLT_BLEND_ALPHA_STIPPLE_S | TIG_ART_BLT_BLEND_ALPHA_LERP_BOTH | TIG_ART_BLT_BLEND_ALPHA_LERP_Y | TIG_ART_BLT_BLEND_ALPHA_LERP_X | TIG_ART_BLT_BLEND_ALPHA_SRC | TIG_ART_BLT_BLEND_ALPHA_CONST | TIG_ART_BLT_BLEND_ALPHA_AVG)) == 0
+            // FIX (porting bug #181): the invisible/translucent alpha applies only
+            // when NO alpha blend is set yet (0x4425E8 `test esi,0x19F80; jne`
+            // past it, 0x4425F0 `test ebp,0x240; je` past it); CE had the
+            // first test inverted.
             && (flags & (OF_INVISIBLE | OF_TRANSLUCENT)) != 0) {
             obj_arrayfield_int32_set(obj, OBJ_F_RENDER_ALPHA, 0, 128);
             new_render_flags |= object_blit_flags;
@@ -4414,7 +4676,7 @@ void sub_442520(int64_t obj)
             | TIG_ART_BLT_BLEND_COLOR_CONST
             | TIG_ART_BLT_PALETTE_OVERRIDE
             | TIG_ART_BLT_PALETTE_ORIGINAL);
-        sub_4DC210(obj, colors.colors, &cnt);
+        light_colors_for_obj(obj, colors.colors, &cnt);
 
         if (cnt == 1) {
             color = colors.colors[0];
@@ -4438,7 +4700,7 @@ void sub_442520(int64_t obj)
 
         obj_field_int32_set(obj, OBJ_F_COLOR, color);
         obj_field_int32_set(obj, OBJ_F_RENDER_FLAGS, new_render_flags | ORF_02000000);
-        sub_442D90(obj, &colors);
+        object_render_colors_calc(obj, &colors);
     }
 
     object_get_rect(obj, 0x07, &obj_rect);
@@ -4457,8 +4719,12 @@ void object_render_palette_clear(int64_t obj)
     }
 }
 
+// Works out the palette and colour treatment an object should be drawn with -
+// grayscale when stoned, unlit when OF_DONTLIGHT or an additive/multiplicative
+// blend is in play, and so on.
+//
 // 0x442D90
-void sub_442D90(int64_t obj, ObjectRenderColors* colors)
+void object_render_colors_calc(int64_t obj, ObjectRenderColors* colors)
 {
     unsigned int obj_flags;
     unsigned int render_flags;
@@ -4669,7 +4935,7 @@ void object_setup_blit(int64_t obj, TigArtBlitInfo* blit_info)
 
     render_flags = obj_field_int32_get(obj, OBJ_F_RENDER_FLAGS);
     if ((render_flags & (ORF_02000000 | ORF_01000000)) != (ORF_02000000 | ORF_01000000)) {
-        sub_442520(obj);
+        object_render_flags_update(obj);
         render_flags = obj_field_int32_get(obj, OBJ_F_RENDER_FLAGS);
     }
 
@@ -4782,7 +5048,7 @@ void object_flush_pending_blits(void)
         return;
     }
 
-    qsort(object_pending_blits, object_blit_queue_size, sizeof(*object_pending_blits), object_compare_blits);
+    tig_qsort(object_pending_blits, object_blit_queue_size, sizeof(*object_pending_blits), object_compare_blits);
 
     for (index = 0; index < object_blit_queue_size; index++) {
         object_pending_blits[index].blit_info.src_rect = &(object_pending_rects[object_pending_blits[index].rect_index].src_rect);
@@ -4808,8 +5074,17 @@ int object_compare_blits(const void* va, const void* vb)
     }
 }
 
+// Screen rect for one art frame at a given scale and position, accounting for
+// the frame's hot spot.
+//
+// Eye-candy art carries its own scale class, which is folded into the caller's
+// scale unless the class is 4 - the identity. An art id whose frame data
+// cannot be read yields an empty rect rather than a failure, because every
+// caller is computing a region to invalidate and an empty region is the safe
+// answer.
+//
 // 0x443620
-void sub_443620(unsigned int flags, int scale, int x, int y, tig_art_id_t art_id, TigRect* rect)
+void object_calc_art_rect(unsigned int flags, int scale, int x, int y, tig_art_id_t art_id, TigRect* rect)
 {
     TigArtFrameData art_frame_data;
     int scale_type;
@@ -4829,7 +5104,7 @@ void sub_443620(unsigned int flags, int scale, int x, int y, tig_art_id_t art_id
     if (tig_art_type(art_id) == TIG_ART_TYPE_EYE_CANDY) {
         scale_type = tig_art_eye_candy_id_scale_get(art_id);
         if (scale_type != 4) {
-            scale = scale * dword_5A548C[scale_type] / 100;
+            scale = scale * object_scale_percents[scale_type] / 100;
         }
     }
 
@@ -4839,10 +5114,10 @@ void sub_443620(unsigned int flags, int scale, int x, int y, tig_art_id_t art_id
     height = art_frame_data.height;
 
     if (scale != 100) {
-        hot_x = (int)((float)hot_x * (float)scale / 100.0f);
-        hot_y = (int)((float)hot_y * (float)scale / 100.0f);
-        width = (int)((float)width * (float)scale / 100.0f);
-        height = (int)((float)height * (float)scale / 100.0f);
+        hot_x = object_scale_up(hot_x, scale);
+        hot_y = object_scale_up(hot_y, scale);
+        width = object_scale_up(width, scale);
+        height = object_scale_up(height, scale);
     }
 
     if ((flags & OF_SHRUNK) != 0) {
@@ -4863,11 +5138,14 @@ void sub_443620(unsigned int flags, int scale, int x, int y, tig_art_id_t art_id
     }
 }
 
+// Strips everything the renderer has hung on an object - shadow, palette,
+// colour overrides and the render flags that switch them on.
+//
 // 0x443770
-void sub_443770(int64_t obj)
+void object_render_clear(int64_t obj)
 {
-    sub_4D9A90(obj);
-    sub_4437C0(obj);
+    light_destroy_for_obj(obj);
+    object_shadow_clear(obj);
     object_render_palette_clear(obj);
     object_render_colors_clear(obj);
     obj_field_int32_set(obj,
@@ -4876,13 +5154,19 @@ void sub_443770(int64_t obj)
 }
 
 // 0x4437C0
-void sub_4437C0(int64_t obj)
+void object_shadow_clear(int64_t obj)
 {
     shadow_clear(obj);
 }
 
+// Screen rect of the hover highlight, if anything is hovered.
+//
+// A still highlight is just the object's own rect. An animating one is drawn
+// from two art layers, so the rect is the union of both - and each layer is
+// optional, hence the fallback to whichever one resolves.
+//
 // 0x4437E0
-bool sub_4437E0(TigRect* rect)
+bool object_hover_get_rect(TigRect* rect)
 {
     TigRect tmp_rect;
 
@@ -4891,24 +5175,27 @@ bool sub_4437E0(TigRect* rect)
         return false;
     }
 
-    if (!dword_5E2E94) {
+    if (!object_hover_animating) {
         object_get_rect(object_hover_obj, 0, rect);
         return true;
     }
 
-    if (!sub_443880(rect, object_hover_underlay_art_id)) {
-        return sub_443880(rect, object_hover_overlay_art_id);
+    if (!object_hover_art_rect(rect, object_hover_underlay_art_id)) {
+        return object_hover_art_rect(rect, object_hover_overlay_art_id);
     }
 
-    if (sub_443880(&tmp_rect, object_hover_overlay_art_id)) {
+    if (object_hover_art_rect(&tmp_rect, object_hover_overlay_art_id)) {
         tig_rect_union(rect, &tmp_rect, rect);
     }
 
     return true;
 }
 
+// Screen rect for one layer of the hover highlight, positioned on the hovered
+// object's tile plus its pixel offsets.
+//
 // 0x443880
-bool sub_443880(TigRect* rect, tig_art_id_t art_id)
+bool object_hover_art_rect(TigRect* rect, tig_art_id_t art_id)
 {
     TigArtFrameData art_frame_data;
     int64_t loc;
@@ -4952,7 +5239,7 @@ bool sub_443880(TigRect* rect, tig_art_id_t art_id)
 }
 
 // 0x4439D0
-bool object_save_obj_handle_safe(int64_t* obj_ptr, Ryan* a2, TigFile* stream)
+bool object_save_obj_handle_safe(int64_t* obj_ptr, ObjectLocator* a2, TigFile* stream)
 {
     ObjectID oid;
     int64_t loc;
@@ -4984,7 +5271,7 @@ bool object_save_obj_handle_safe(int64_t* obj_ptr, Ryan* a2, TigFile* stream)
 }
 
 // 0x443AD0
-bool object_load_obj_handle_safe(int64_t* obj_ptr, Ryan* a2, TigFile* stream)
+bool object_load_obj_handle_safe(int64_t* obj_ptr, ObjectLocator* a2, TigFile* stream)
 {
     ObjectID oid;
     int64_t loc;
@@ -5046,71 +5333,100 @@ bool object_load_obj_handle_safe(int64_t* obj_ptr, Ryan* a2, TigFile* stream)
     return true;
 }
 
-// 0x443EB0
-void sub_443EB0(int64_t obj, Ryan* a2)
+/**
+ * Captures the durable identity of `obj` into `locator`.
+ *
+ * Destroyed objects and `OBJ_HANDLE_NULL` are recorded as a null id, so a
+ * locator can always be taken. Location and map are only kept for static
+ * objects - dynamic ones are found by id alone.
+ *
+ * 0x443EB0
+ */
+void object_locator_init(int64_t obj, ObjectLocator* locator)
 {
     if (obj != OBJ_HANDLE_NULL) {
         if ((obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_DESTROYED) != 0) {
-            a2->objid.type = OID_TYPE_NULL;
-            a2->objid.d.a = 0xBEEFBEEF;
-            a2->location = 0;
-            a2->map = 0;
+            locator->objid.type = OID_TYPE_NULL;
+            locator->objid.d.a = 0xBEEFBEEF;
+            locator->location = 0;
+            locator->map = 0;
         } else {
-            a2->objid = obj_get_id(obj);
+            locator->objid = obj_get_id(obj);
             if (object_is_static(obj)) {
-                a2->location = obj_field_int64_get(obj, OBJ_F_LOCATION);
+                locator->location = obj_field_int64_get(obj, OBJ_F_LOCATION);
             } else {
-                a2->location = 0;
+                locator->location = 0;
             }
-            a2->map = map_current_map();
+            locator->map = map_current_map();
         }
     } else {
-        a2->objid.type = OID_TYPE_NULL;
-        a2->location = 0;
-        a2->map = 0;
+        locator->objid.type = OID_TYPE_NULL;
+        locator->location = 0;
+        locator->map = 0;
     }
 }
 
-// 0x443F80
-bool sub_443F80(int64_t* obj_ptr, Ryan* a2)
+/**
+ * Looks the object described by `locator` back up, returning it in `obj_ptr`.
+ *
+ * For a static object this first touches its location, which pulls the
+ * containing sector back into memory. Returns `false` if the object cannot be
+ * found, or if it lives on a map other than the current one. A null locator
+ * resolves to `OBJ_HANDLE_NULL` and still succeeds.
+ *
+ * 0x443F80
+ */
+bool object_locator_resolve(int64_t* obj_ptr, ObjectLocator* locator)
 {
     ObjectList objects;
 
-    if (a2->objid.type == OID_TYPE_NULL) {
+    if (locator->objid.type == OID_TYPE_NULL) {
         *obj_ptr = OBJ_HANDLE_NULL;
         return true;
     }
 
-    if (a2->location != 0) {
-        if (a2->map != map_current_map()) {
+    if (locator->location != 0) {
+        if (locator->map != map_current_map()) {
             *obj_ptr = OBJ_HANDLE_NULL;
             return false;
         }
 
-        object_list_location(a2->location, 0x3FFFF, &objects);
+        object_list_location(locator->location, 0x3FFFF, &objects);
         object_list_destroy(&objects);
     }
 
-    *obj_ptr = obj_pool_perm_lookup(a2->objid);
+    *obj_ptr = obj_pool_perm_lookup(locator->objid);
 
     return *obj_ptr != OBJ_HANDLE_NULL;
 }
 
-// 0x444020
-bool sub_444020(int64_t* obj_ptr, Ryan* a2)
+/**
+ * Ensures `obj_ptr` still refers to a live object, recovering it through
+ * `locator` if the handle has gone stale.
+ *
+ * This is the entry point callers should use before dereferencing a stored
+ * handle; a handle can be invalidated at any time by its sector unloading.
+ *
+ * 0x444020
+ */
+bool object_locator_validate(int64_t* obj_ptr, ObjectLocator* locator)
 {
     int64_t obj;
 
-    if (obj_ptr == NULL || a2 == NULL) {
-        // FIXME: Crash!
-        *obj_ptr = OBJ_HANDLE_NULL;
+    if (obj_ptr == NULL || locator == NULL) {
+        // NOTE: The original writes through the null obj_ptr on this path
+        // (0x44402B -> 0x44407B); CE guards the store. Deliberately not
+        // numbered: callers never pass NULL.
+        if (obj_ptr != NULL) {
+            *obj_ptr = OBJ_HANDLE_NULL;
+        }
         return false;
     }
 
-    if (a2->objid.type != OID_TYPE_NULL
+    if (locator->objid.type != OID_TYPE_NULL
         && *obj_ptr != OBJ_HANDLE_NULL
         && !obj_handle_is_valid(*obj_ptr)) {
-        if (!sub_443F80(&obj, a2)) {
+        if (!object_locator_resolve(&obj, locator)) {
             tig_debug_printf("Object: ERROR: Object validate recovery FAILED!\n");
             *obj_ptr = OBJ_HANDLE_NULL;
             return false;
@@ -5127,30 +5443,44 @@ bool sub_444020(int64_t* obj_ptr, Ryan* a2)
     return true;
 }
 
-// 0x4440E0
-void sub_4440E0(int64_t obj, FollowerInfo* a2)
+/**
+ * Initializes `ref` to point at `obj`, recording both the handle and the
+ * locator needed to recover it later.
+ *
+ * 0x4440E0
+ */
+void object_ref_init(int64_t obj, ObjectRef* ref)
 {
-    if (a2 != NULL) {
-        a2->obj = obj;
-        sub_443EB0(obj, &(a2->field_8));
+    if (ref != NULL) {
+        ref->obj = obj;
+        object_locator_init(obj, &(ref->locator));
     }
 }
 
-// 0x444110
-bool sub_444110(FollowerInfo* a1)
+/**
+ * Refreshes `ref`'s handle from its locator, whether or not the current handle
+ * is still valid.
+ *
+ * 0x444110
+ */
+bool object_ref_resolve(ObjectRef* ref)
 {
-    if (a1 != NULL) {
-        return sub_443F80(&(a1->obj), &(a1->field_8));
+    if (ref != NULL) {
+        return object_locator_resolve(&(ref->obj), &(ref->locator));
     } else {
         return false;
     }
 }
 
-// 0x444130
-bool sub_444130(FollowerInfo* a1)
+/**
+ * Ensures `ref`'s handle is live, recovering it from the locator if not.
+ *
+ * 0x444130
+ */
+bool object_ref_validate(ObjectRef* ref)
 {
-    if (a1 != NULL) {
-        return sub_444020(&(a1->obj), &(a1->field_8));
+    if (ref != NULL) {
+        return object_locator_validate(&(ref->obj), &(ref->locator));
     } else {
         return false;
     }
@@ -5191,7 +5521,7 @@ bool load_reaction_colors(void)
 }
 
 // 0x444270
-void sub_444270(int64_t obj, int a2)
+void object_location_changed(int64_t obj, int a2)
 {
     unsigned int flags;
     unsigned int render_flags;
@@ -5253,7 +5583,7 @@ void sub_444270(int64_t obj, int a2)
     v1 = object_hover_obj_get();
     if (v1 != OBJ_HANDLE_NULL) {
         if (v1 == obj || player_is_local_pc_obj(obj)) {
-            sub_4604F0(player_get_local_pc_obj(), v1);
+            ui_examine_object(player_get_local_pc_obj(), v1);
         }
     }
 
@@ -5261,7 +5591,7 @@ void sub_444270(int64_t obj, int a2)
         if (player_is_pc_obj(obj) && player_is_local_pc_obj(obj)) {
             objlist_notify_sector_changed(sector_id_from_loc(loc), obj);
         }
-        sub_4D9590(obj, true);
+        light_create_for_obj(obj, true);
     }
 
     obj_field_int32_set(obj, OBJ_F_RENDER_FLAGS, render_flags);
@@ -5293,22 +5623,34 @@ int64_t get_fire_at_location(int64_t loc)
     return node != NULL ? obj : OBJ_HANDLE_NULL;
 }
 
+// Drags an object onto the actor's own tile - the Alt+click shortcut, per
+// `intgame`'s use of it on items and on dead critters.
+//
+// Refuses at any distance greater than one tile, and says so only when the
+// actor is the local PC. Items already inside an inventory are skipped, which
+// is what the OF_INVENTORY test is for.
+//
 // 0x4445A0
-void sub_4445A0(int64_t a1, int64_t a2)
+void object_pull_to_actor(int64_t actor_obj, int64_t obj)
 {
     int type;
     int64_t loc;
 
-    type = obj_field_int32_get(a2, OBJ_F_TYPE);
+    type = obj_field_int32_get(obj, OBJ_F_TYPE);
+    // FIX (porting bug #37): Was reading `OBJ_F_TYPE` and masking it with
+    // `OF_INVENTORY` (0x1000), which no object type can ever have, so the
+    // "skip items held in an inventory" guard was always true. The original
+    // reads field 0x13 (`OBJ_F_FLAGS`) here - see `push 0x13; call 0x406ca0;
+    // test ah, 0x10` at 0x4445DB.
     if (obj_type_is_critter(type)
-        || (obj_type_is_item(type) && (obj_field_int32_get(a2, OBJ_F_TYPE) & OF_INVENTORY) == 0)) {
-        if (object_dist(a1, a2) > 1) {
-            if (player_is_local_pc_obj(a1)) {
-                sub_4606C0(0);
+        || (obj_type_is_item(type) && (obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_INVENTORY) == 0)) {
+        if (object_dist(actor_obj, obj) > 1) {
+            if (player_is_local_pc_obj(actor_obj)) {
+                ui_feedback_msg(0);
             }
         } else {
-            loc = obj_field_int64_get(a1, OBJ_F_LOCATION);
-            sub_43E770(a2, loc, 0, 0);
+            loc = obj_field_int64_get(actor_obj, OBJ_F_LOCATION);
+            object_move_to(obj, loc, 0, 0);
         }
     }
 }
@@ -5318,12 +5660,11 @@ void object_lighting_changed(void)
 {
     int value;
 
+    // FIX (porting bug #178): the setting is stored and clamped to 0..1
+    // (0x444690); CE stored it only when it was out of range, so the flag
+    // stayed at its initial false whatever the setting said.
     value = settings_get_value(&settings, OBJECT_LIGHTING_KEY);
-    if (value < 0) {
-        object_lighting = false;
-    } else if (value > 1) {
-        object_lighting = true;
-    }
+    object_lighting = value > 0;
 
     object_iso_invalidate_rect(NULL);
 }

@@ -1,7 +1,10 @@
 #include "tig/art.h"
 
 #include <limits.h>
+#include <math.h>
+#include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "tig/bmp.h"
 #include "tig/color.h"
@@ -10,9 +13,18 @@
 #include "tig/file.h"
 #include "tig/memory.h"
 #include "tig/palette.h"
+#include "tig/qsort.h"
 #include "tig/timer.h"
 #include "tig/video.h"
 
+// The art type occupies the top four bits, so every `TIG_ART_TYPE_*` constant
+// from 8 upward (MISC, LIGHT, ROOF, FACADE, MONSTER, UNIQUE_NPC, EYE_CANDY)
+// shifts into bit 31. Enum constants are `int`, and `8 << 28` overflows a
+// signed int - undefined behaviour, which UBSan flags at the first art id the
+// game builds. `tig_art_id_t` is `unsigned int`, so the *result* was always the
+// intended bit pattern; the cast at each site makes the shift itself defined
+// without changing a single bit. All fifteen id_create sites carry it, so they
+// stay uniform rather than only the seven that strictly need it.
 #define ART_ID_TYPE_SHIFT 28
 #define ART_ID_PALETTE_SHIFT 4
 #define ART_ID_ROTATION_SHIFT 11
@@ -157,11 +169,50 @@ typedef struct TigArtCacheEntry {
     /* 0268 */ art_size_t video_memory_usage;
 } TigArtCacheEntry;
 
+// NOTE: these are not style. They pin this struct to the ORIGINAL's own
+// instructions, and they exist because of what the blit differential needs
+// to be worth anything.
+//
+// `arcanum-work/harness/emudiff` builds a cache entry in emulator memory and
+// the CE oracle builds one here, then the two blits are compared. If both
+// sides were laid out from *this* struct, a wrong layout would be invisible -
+// both would agree, which is the `database.c` failure mode the project has a
+// rule about. So the emulator side uses offsets read out of `Arcanum.exe`,
+// and these assertions require CE to match them. Derived 2026-08-25 from
+// `tig_art_cache_entry_blit` (0x5059F0):
+//
+//   0x505A61-0x505A68  index*32 - index, then *5 -> entry stride 155*4 = 0x26C
+//   0x505A6E           [ebp + (index*155 + rot)*4 + 0x134]  -> frames_tbl
+//   0x505A75           [ebp + (index*155 + rot)*4 + 0x234]  -> pixels_tbl
+//   0x505AA3           [ecx + (index*155 + pal)*4 + 0x11C]  -> hdr.palette_tbl
+//   0x505A5A/0x505A66  frame*8 - frame -> frame stride 28 = sizeof frame data
+//
+// A change here that breaks one of these breaks the save/art format too; the
+// point is that it says so at compile time rather than as a mismatched blit.
+// The offsets in the comments above are the ORIGINAL's, and on any 64-bit
+// build this struct does not have them: every pointer is 8 bytes rather than
+// 4, so the same fields land at 0x128 / 0x150 / 0x310 in a 0x378-byte entry.
+// Measured 2026-08-25 — asserting the 32-bit numbers here fails to compile,
+// which is how this note came to be written.
+//
+// That difference is load-bearing for the differential rather than a problem
+// for it. The two sides *cannot* share a layout, so the emulator half is
+// forced to take its offsets from `Arcanum.exe` while this half takes them
+// from this struct. Two independent derivations is exactly what stops the
+// `database.c` failure mode, where both sides agree because both were told
+// the same wrong thing: if the oracle's copy of this layout were wrong, the
+// two blits would *disagree*, which is the safe direction to fail in.
+//
+// `TigArtFileFrameData` is the one part that is identical on both, because it
+// is all `int` - and the original's own frame stride confirms it: 0x505A5A
+// and 0x505A66 compute `frame*8 - frame`, i.e. 28 = 0x1C.
+
 static int art_get_video_buffer(int cache_entry_index, tig_art_id_t art_id, TigVideoBuffer** video_buffer_ptr);
-static int sub_505940(unsigned int art_blt_flags, unsigned int* vb_blt_flags_ptr);
-static int sub_5059F0(int cache_entry_index, TigArtBlitInfo* blit_info);
+static int tig_art_blt_flags_convert(unsigned int art_blt_flags, unsigned int* vb_blt_flags_ptr);
+static int tig_art_cache_entry_blit(int cache_entry_index, TigArtBlitInfo* blit_info);
 static int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info);
-static int sub_51AA90(tig_art_id_t art_id);
+static inline int art_blit_gray_level(tig_color_t color);
+static int tig_art_cache_entry_index_get(tig_art_id_t art_id);
 static void tig_art_cache_check_fullness(void);
 static int tig_art_cache_entry_compare_time(const void* va, const void* vb);
 static int tig_art_cache_entry_compare_name(const void* va, const void* vb);
@@ -170,15 +221,67 @@ static bool tig_art_cache_find(const char* path, int* index);
 static bool tig_art_cache_entry_load(tig_art_id_t art_id, const char* path, int index);
 static void tig_art_cache_entry_unload(int cache_entry_index);
 static void art_invalidate(int cache_entry_index);
-static void sub_51B650(int cache_entry_index);
-static int sub_51B710(tig_art_id_t art_id, const char* filename, TigArtHeader* hdr, TigPalette** palettes, int a5, art_size_t* size_ptr);
-static int sub_51BE30(TigArtHeader* hdr);
-static void sub_51BE50(TigFile* stream, TigArtHeader* hdr, TigPalette** palette_tbl);
-static void sub_51BF20(TigArtHeader* hdr);
+static void tig_art_cache_entry_video_buffers_free(int cache_entry_index);
+static int tig_art_file_read(tig_art_id_t art_id, const char* filename, TigArtHeader* hdr, TigPalette** palettes, int a5, art_size_t* size_ptr);
+static int tig_art_header_num_rotations(TigArtHeader* hdr);
+static void tig_art_load_cleanup(TigFile* stream, TigArtHeader* hdr, TigPalette** palette_tbl);
+static void tig_art_exists_cache_clear(void);
+static void tig_art_header_pixels_free(TigArtHeader* hdr);
 static bool art_read_header(TigArtHeader* hdr, TigFile* stream);
 
+// The two flip-canonicalisation maps for the TILE **corner mask** at bits
+// 12-15. Structure established mechanically 2026-08-23; what the bits MEAN
+// established 2026-08-25 from the shipped art (roadmap P5.2).
+//
+// A tile is a square in world space drawn as a diamond, and the corner mask
+// says which of its four corners take `num1` rather than `num2`:
+//
+//   bit 0 (0x1) -> BOTTOM vertex      bit 2 (0x4) -> TOP vertex
+//   bit 1 (0x2) -> LEFT vertex        bit 3 (0x8) -> RIGHT vertex
+//
+// so mask 15 is all `num1` and mask 0 is all `num2` - which is exactly what
+// `build_tile_file_name` (`a_name.c`) does with it, falling back to the
+// single-tile `%sbse0%c.art` name at both ends and using `tile_corners_file_code[15 - a3]`
+// - the complement - when it swaps the two names round.
+//
+// **How the bit-to-corner map was established.** A single-bit mask isolates
+// one corner, so the corner that looks like `num1` names the bit. Scoring the
+// four vertex regions of every shipped single-bit transition tile against its
+// own two pure endpoints, over every tile pair with enough contrast to tell
+// them apart:
+//
+//   mask 1 (bit 0) -> BOTTOM  9/9   mask 4 (bit 2) -> TOP    12/13
+//   mask 2 (bit 1) -> LEFT    1/1   mask 8 (bit 3) -> RIGHT  15/17
+//
+// A bijection, and it agrees with a completely independent constraint: the
+// flip is a horizontal mirror (`tig_art_cache_entry_blit` reverses each source
+// row), which must swap two corners and fix two. The tables below swap bits 1
+// and 3 and fix 0 and 2 - left with right, top and bottom fixed. Two
+// unrelated lines of evidence, same answer.
+//
+// Three properties of the tables themselves, each verified over all 16 entries:
+//
+//   1. `{tile_corners_unflipped[i], tile_corners_flipped[i]}` is always the pair
+//      `{i, swap_bit1_bit3(i)}` - the two representatives of `i` under
+//      exchanging bit 1 (0x2) with bit 3 (0x8).
+//   2. The tables AGREE exactly when `i` is symmetric under that swap.
+//      This is what `tig_art_tile_id_variant_get` tests: it is asking "is this
+//      corner mask unchanged by mirroring?", because only then is the +8
+//      mirrored variant a distinct picture.
+//   3. Both are constant across a pair, so each is a canonical map.
+//
+//   flip pairs      {2,8} {3,9} {6,12} {7,13}
+//   flip-symmetric  0 1 4 5 10 11 14 15
+//
+// **Only one representative of each pair ships as art**, and it is the one
+// `tile_corners_unflipped` selects - {8,3,6,7}. Verified against the corpus:
+// for `rck`/`snw`, exactly `rcksnw{b,e,d,c}*.art` - masks 2, 9, 12 and 13 -
+// are absent, and they are precisely the four `tile_corners_flipped` side.
+// That is the whole mechanism: store the mask that has a file, set the flip
+// flag, and mirror it at blit time.
+//
 // 0x5BE880
-static int dword_5BE880[16] = {
+static int tile_corners_unflipped[16] = {
     0,
     1,
     8,
@@ -198,7 +301,7 @@ static int dword_5BE880[16] = {
 };
 
 // 0x5BE8C0
-static int dword_5BE8C0[16] = {
+static int tile_corners_flipped[16] = {
     0,
     1,
     2,
@@ -301,6 +404,21 @@ static TigArtCritterSize monster_specie_to_size_tbl[TIG_ART_MONSTER_SPECIE_COUNT
 // 0x5BEA14
 static bool tig_art_mirroring_enabled = true;
 
+/**
+ * Art changes from the Unofficial Arcanum Patch, off unless the game turns
+ * them on with `tig_art_uap_fixes_set`.
+ *
+ * TIG is the original engine layer and knows nothing about the patch, so the
+ * switch lives here as plain state and `uap_init` flips it.
+ */
+static bool tig_art_uap_fixes;
+
+/**
+ * UAP's optional Race Mod (card RM1), off unless the game turns it on with
+ * `tig_art_uap_race_mod_set`. It changes the body-type and gender setters.
+ */
+static bool tig_art_uap_race_mod;
+
 // 0x5BEA18
 static int dword_5BEA18[4] = {
     6,
@@ -353,6 +471,11 @@ static int tig_art_bytes_per_pixel;
 // 0x60473C
 static bool tig_art_initialized;
 
+// CE (card HW1): the encoded bytes of the frame `tig_art_file_read` is
+// decoding, reused across loads; it grows to the largest frame met.
+static uint8_t* tig_art_rle_buffer;
+static int tig_art_rle_capacity;
+
 // 0x604740
 static art_size_t tig_art_available_system_memory;
 
@@ -392,6 +515,12 @@ int tig_art_init(TigInitInfo* init_info)
     tig_art_available_system_memory = (art_size_t)(total_memory >> 2);
     tig_art_total_system_memory = (art_size_t)(total_memory >> 2);
 
+    // CE: the video budget is the same quarter of system memory, not half of
+    // it. The original sized it from DirectDraw's free video memory, a 2001
+    // card's 16-64 MB, halved (0x5005f2, 0x50061c), and fell back to this
+    // quarter only when the query failed; CE has no such query, the budget
+    // decides only when the cache reloads art (no mechanic reads it), and a
+    // larger one serves mods that add art (zsogg, 2026-10-24).
     tig_art_available_video_memory = tig_art_available_system_memory;
     tig_art_total_video_memory = tig_art_total_system_memory;
     tig_debug_printf("Art mem vid avail is %d\n", tig_art_available_video_memory);
@@ -421,6 +550,14 @@ void tig_art_exit(void)
             tig_art_cache_entries_capacity = 0;
         }
 
+        tig_art_exists_cache_clear();
+
+        if (tig_art_rle_buffer != NULL) {
+            FREE(tig_art_rle_buffer);
+            tig_art_rle_buffer = NULL;
+            tig_art_rle_capacity = 0;
+        }
+
         tig_art_initialized = false;
     }
 }
@@ -438,11 +575,47 @@ int tig_art_misc_id_create(unsigned int num, unsigned int palette, tig_art_id_t*
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_MISC << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_MISC << ART_ID_TYPE_SHIFT)
         | ((num & (ART_ID_MAX_NUM - 1)) << ART_ID_NUM_SHIFT)
         | ((palette & (MAX_PALETTES - 1)) << ART_ID_PALETTE_SHIFT);
 
     return TIG_OK;
+}
+
+/**
+ * Turns the Unofficial Arcanum Patch's art behaviour on or off: mirroring is
+ * dropped, since the patch ships the frames the engine used to mirror, and
+ * monster armor 4 is remapped. Not part of the original engine.
+ */
+void tig_art_uap_fixes_set(bool enabled)
+{
+    tig_art_uap_fixes = enabled;
+    tig_art_mirroring_enabled = !enabled;
+}
+
+/**
+ * Turns UAP's Race Mod art behaviour on or off (card RM1). The game decides
+ * when it is in effect (`uap_race_mod_enabled`). Not part of the original
+ * engine.
+ */
+void tig_art_uap_race_mod_set(bool enabled)
+{
+    tig_art_uap_race_mod = enabled;
+}
+
+/**
+ * Turn sprite mirroring on or off directly.
+ *
+ * The engine mirrors left-facing critter frames rather than storing them, which
+ * the high resolution patch lets you switch off through `SpriteMirroring` - it
+ * writes this very flag, at 0x5BEA14. Callers must apply this *after*
+ * `tig_art_uap_fixes_set`, which also writes the flag and has to win: the patch
+ * ships the frames the engine used to mirror, so leaving mirroring on there
+ * would double-flip them.
+ */
+void tig_art_mirroring_set(bool enabled)
+{
+    tig_art_mirroring_enabled = enabled;
 }
 
 // 0x5021E0
@@ -461,15 +634,90 @@ void tig_art_flush(void)
     tig_art_cache_entries_length = 0;
 }
 
+// CE: `tig_art_exists` remembers each path's answer. Asking the file layer
+// lists whole directories, once per directory repository (SDL's glob, and on
+// Linux `compat_resolve_path` for every path component), and the game asks
+// many times a frame - eye candy, wieldable weapons, weapon effects: 16% of
+// the demonstration battle's busiest seconds (card PG1). Only a change to
+// the repositories or ignore rules can change an answer, and
+// `tig_file_repository_changes` counts those.
+// shortcut: art copied into a mounted directory while the game runs is not
+// seen until a repository changes; restart the game after adding art.
+// Card HW1: 32,768 slots (24,576 answers before it empties itself), where
+// PG1 sized it at 4,096; the game has 15,655 art files, and a long session
+// across many areas asks after more paths than that, existing or not.
+#define TIG_ART_EXISTS_CACHE_SIZE 32768 // slots, a power of two
+
+typedef struct TigArtExistsEntry {
+    char* path;
+    bool exists;
+} TigArtExistsEntry;
+
+static TigArtExistsEntry tig_art_exists_cache[TIG_ART_EXISTS_CACHE_SIZE];
+static int tig_art_exists_cache_count;
+static unsigned int tig_art_exists_cache_changes;
+
+static void tig_art_exists_cache_clear(void)
+{
+    int index;
+
+    for (index = 0; index < TIG_ART_EXISTS_CACHE_SIZE; index++) {
+        if (tig_art_exists_cache[index].path != NULL) {
+            FREE(tig_art_exists_cache[index].path);
+            tig_art_exists_cache[index].path = NULL;
+        }
+    }
+    tig_art_exists_cache_count = 0;
+}
+
+// The slot holding `path`, or the empty slot where it belongs.
+static TigArtExistsEntry* tig_art_exists_cache_slot(const char* path)
+{
+    unsigned int hash = 2166136261u;
+    const char* pch;
+
+    for (pch = path; *pch != '\0'; pch++) {
+        hash = (hash ^ (unsigned char)*pch) * 16777619u;
+    }
+
+    while (tig_art_exists_cache[hash & (TIG_ART_EXISTS_CACHE_SIZE - 1)].path != NULL
+        && strcmp(tig_art_exists_cache[hash & (TIG_ART_EXISTS_CACHE_SIZE - 1)].path, path) != 0) {
+        hash++;
+    }
+
+    return &(tig_art_exists_cache[hash & (TIG_ART_EXISTS_CACHE_SIZE - 1)]);
+}
+
 // 0x502220
 int tig_art_exists(tig_art_id_t art_id)
 {
     char path[TIG_MAX_PATH];
+    TigArtExistsEntry* entry;
+
     if (tig_art_build_path(art_id, path, sizeof(path)) != TIG_OK) {
         return TIG_ERR_GENERIC;
     }
 
-    if (!tig_file_exists(path, NULL)) {
+    if (tig_art_exists_cache_changes != tig_file_repository_changes()) {
+        tig_art_exists_cache_clear();
+        tig_art_exists_cache_changes = tig_file_repository_changes();
+    }
+
+    entry = tig_art_exists_cache_slot(path);
+    if (entry->path == NULL) {
+        // Kept under three quarters full, so a probe always ends.
+        if (tig_art_exists_cache_count >= TIG_ART_EXISTS_CACHE_SIZE / 4 * 3) {
+            tig_debug_printf("TIG Art: the existence cache is full at %d paths; emptied\n", tig_art_exists_cache_count);
+            tig_art_exists_cache_clear();
+            entry = tig_art_exists_cache_slot(path);
+        }
+
+        entry->path = STRDUP(path);
+        entry->exists = tig_file_exists(path, NULL);
+        tig_art_exists_cache_count++;
+    }
+
+    if (!entry->exists) {
         return TIG_ERR_GENERIC;
     }
 
@@ -481,7 +729,7 @@ int tig_art_touch(tig_art_id_t art_id)
 {
     int cache_entry_index;
 
-    cache_entry_index = sub_51AA90(art_id);
+    cache_entry_index = tig_art_cache_entry_index_get(art_id);
     if (cache_entry_index == -1) {
         return TIG_ERR_IO;
     }
@@ -490,19 +738,19 @@ int tig_art_touch(tig_art_id_t art_id)
 }
 
 // 0x5022B0
-void sub_5022B0(TigArtBlitPaletteAdjustCallback callback)
+void tig_art_blit_palette_adjust_callback_set(TigArtBlitPaletteAdjustCallback callback)
 {
     dword_604744 = callback;
 }
 
 // 0x5022C0
-TigArtBlitPaletteAdjustCallback sub_5022C0(void)
+TigArtBlitPaletteAdjustCallback tig_art_blit_palette_adjust_callback_get(void)
 {
     return dword_604744;
 }
 
 // 0x5022D0
-void sub_5022D0(void)
+void tig_art_cache_palettes_rebuild(void)
 {
     int index;
     unsigned int palette;
@@ -510,7 +758,7 @@ void sub_5022D0(void)
     for (index = 0; index < tig_art_cache_entries_length; index++) {
         for (palette = 0; palette < MAX_PALETTES; palette++) {
             if (tig_art_cache_entries[index].hdr.palette_tbl[palette] != NULL) {
-                sub_505000(tig_art_cache_entries[index].art_id,
+                tig_art_palette_adjust(tig_art_cache_entries[index].art_id,
                     tig_art_cache_entries[index].hdr.palette_tbl[palette],
                     tig_art_cache_entries[index].palette_tbl[palette]);
             }
@@ -532,7 +780,7 @@ int tig_art_blit(TigArtBlitInfo* blit_info)
 
     mut_art_blit_info = *blit_info;
 
-    cache_entry_index = sub_51AA90(mut_art_blit_info.art_id);
+    cache_entry_index = tig_art_cache_entry_index_get(mut_art_blit_info.art_id);
     if (cache_entry_index == -1) {
         return TIG_ERR_IO;
     }
@@ -567,8 +815,8 @@ int tig_art_blit(TigArtBlitInfo* blit_info)
         }
     }
 
-    if (sub_505940(mut_art_blit_info.flags, &(vb_blit_info.flags)) == TIG_OK
-        && sub_520FB0(mut_art_blit_info.dst_video_buffer, vb_blit_info.flags) == TIG_OK
+    if (tig_art_blt_flags_convert(mut_art_blit_info.flags, &(vb_blit_info.flags)) == TIG_OK
+        && tig_video_buffer_render_target_check(mut_art_blit_info.dst_video_buffer, vb_blit_info.flags) == TIG_OK
         && art_get_video_buffer(cache_entry_index, mut_art_blit_info.art_id, &video_buffer) == TIG_OK) {
         if ((mut_art_blit_info.flags & TIG_ART_BLT_BLEND_COLOR_CONST) != 0) {
             vb_blit_info.lerp_colors[0] = mut_art_blit_info.color;
@@ -577,7 +825,7 @@ int tig_art_blit(TigArtBlitInfo* blit_info)
             vb_blit_info.lerp_colors[1] = mut_art_blit_info.field_14[1];
             vb_blit_info.lerp_colors[2] = mut_art_blit_info.field_14[2];
             vb_blit_info.lerp_colors[3] = mut_art_blit_info.field_14[3];
-            vb_blit_info.lerp_rect = mut_art_blit_info.field_18;
+            vb_blit_info.lerp_rect = mut_art_blit_info.lerp_rect;
         } else if ((mut_art_blit_info.flags & TIG_ART_BLT_BLEND_COLOR_ARRAY) != 0) {
             vb_blit_info.lerp_colors[0] = mut_art_blit_info.field_14[0];
             vb_blit_info.lerp_colors[1] = mut_art_blit_info.field_14[1];
@@ -589,10 +837,13 @@ int tig_art_blit(TigArtBlitInfo* blit_info)
         if ((mut_art_blit_info.flags & TIG_ART_BLT_BLEND_ALPHA_CONST) != 0) {
             vb_blit_info.alpha[0] = mut_art_blit_info.alpha[0];
         } else if ((mut_art_blit_info.flags & TIG_ART_BLT_BLEND_ALPHA_LERP_X) != 0) {
+            // FIX (porting bug #354): a horizontal ramp, corners {a0, a1, a1, a0}
+            // as for a colour array (0x50252d-0x50253d); CE wrote the vertical
+            // shape. Latent: the hardware path never runs in CE.
             vb_blit_info.alpha[0] = mut_art_blit_info.alpha[0];
-            vb_blit_info.alpha[1] = mut_art_blit_info.alpha[0];
+            vb_blit_info.alpha[1] = mut_art_blit_info.alpha[1];
             vb_blit_info.alpha[2] = mut_art_blit_info.alpha[1];
-            vb_blit_info.alpha[3] = mut_art_blit_info.alpha[1];
+            vb_blit_info.alpha[3] = mut_art_blit_info.alpha[0];
         } else if ((mut_art_blit_info.flags & TIG_ART_BLT_BLEND_ALPHA_LERP_Y) != 0) {
             vb_blit_info.alpha[0] = mut_art_blit_info.alpha[0];
             vb_blit_info.alpha[1] = mut_art_blit_info.alpha[0];
@@ -735,6 +986,9 @@ tig_art_id_t tig_art_num_set(tig_art_id_t art_id, unsigned int value)
 }
 
 // 0x502830
+// NOTE: Not named 2026-08-23. It returns a cap - 1000, or 20 for weapons,
+// ammo and torso armor - but nothing in reach says a cap on *what*, and the
+// only caller passes it straight on. A name here would be a guess.
 unsigned int sub_502830(tig_art_id_t art_id)
 {
     unsigned int max;
@@ -818,7 +1072,7 @@ tig_art_id_t tig_art_id_rotation_set(tig_art_id_t art_id, int rotation)
         return art_id;
     }
 
-    if (sub_504790(art_id)) {
+    if (tig_art_light_id_rotation_extended_get(art_id)) {
         return art_id;
     }
 
@@ -1056,12 +1310,12 @@ tig_art_id_t tig_art_id_palette_set(tig_art_id_t art_id, int value)
 }
 
 // 0x502E00
-int sub_502E00(tig_art_id_t art_id)
+int tig_art_palette_check(tig_art_id_t art_id)
 {
     int cache_entry_index;
     int palette;
 
-    cache_entry_index = sub_51AA90(art_id);
+    cache_entry_index = tig_art_cache_entry_index_get(art_id);
     if (cache_entry_index == -1) {
         return TIG_ERR_IO;
     }
@@ -1075,7 +1329,7 @@ int sub_502E00(tig_art_id_t art_id)
 }
 
 // 0x502E50
-int sub_502E50(tig_art_id_t art_id, int x, int y, unsigned int* color_ptr)
+int tig_art_pixel_color_get(tig_art_id_t art_id, int x, int y, unsigned int* color_ptr)
 {
     TigArtCacheEntry* cache_entry;
     int cache_entry_index;
@@ -1085,7 +1339,7 @@ int sub_502E50(tig_art_id_t art_id, int x, int y, unsigned int* color_ptr)
     int palette;
     uint8_t byte;
 
-    cache_entry_index = sub_51AA90(art_id);
+    cache_entry_index = tig_art_cache_entry_index_get(art_id);
     if (cache_entry_index == -1) {
         return TIG_ERR_IO;
     }
@@ -1119,8 +1373,18 @@ int sub_502E50(tig_art_id_t art_id, int x, int y, unsigned int* color_ptr)
     return TIG_OK;
 }
 
-// 0x502FD0
-int sub_502FD0(tig_art_id_t art_id, int x, int y)
+/**
+ * Tests whether the pixel at (`x`, `y`) within the frame selected by `art_id`
+ * is solid enough to count as a hit.
+ *
+ * Returns `TIG_OK` for a hit, `TIG_ERR_GENERIC` when the pixel is transparent
+ * (palette index below 2), or `TIG_ERR_IO` when the art is not cached.
+ * Coordinates are relative to the frame's top left corner and are mirrored for
+ * critters facing left when mirroring is enabled.
+ *
+ * 0x502FD0
+ */
+int tig_art_hit_test(tig_art_id_t art_id, int x, int y)
 {
     int cache_entry_index;
     int rotation;
@@ -1128,7 +1392,7 @@ int sub_502FD0(tig_art_id_t art_id, int x, int y)
     int type;
     int index;
 
-    cache_entry_index = sub_51AA90(art_id);
+    cache_entry_index = tig_art_cache_entry_index_get(art_id);
     if (cache_entry_index == -1) {
         return TIG_ERR_IO;
     }
@@ -1163,7 +1427,7 @@ int tig_art_anim_data(tig_art_id_t art_id, TigArtAnimData* data)
     TigArtCacheEntry* cache_entry;
     int palette;
 
-    cache_entry_index = sub_51AA90(art_id);
+    cache_entry_index = tig_art_cache_entry_index_get(art_id);
     if (cache_entry_index == -1) {
         return TIG_ERR_GENERIC;
     }
@@ -1203,9 +1467,12 @@ int tig_art_frame_data(tig_art_id_t art_id, TigArtFrameData* data)
     bool mirrored;
     int type;
 
-    cache_entry_index = sub_51AA90(art_id);
+    // FIX (porting bug #351): an art that is not cached answers TIG_ERR_IO
+    // (0x5031d8 `mov eax,0xd`); CE answered TIG_ERR_GENERIC. No caller tells
+    // the two apart.
+    cache_entry_index = tig_art_cache_entry_index_get(art_id);
     if (cache_entry_index == -1) {
-        return TIG_ERR_GENERIC;
+        return TIG_ERR_IO;
     }
 
     rotation = tig_art_id_rotation_get(art_id);
@@ -1257,7 +1524,7 @@ int tig_art_frame_data(tig_art_id_t art_id, TigArtFrameData* data)
 }
 
 // 0x503340
-int sub_503340(tig_art_id_t art_id, uint8_t* dst, int pitch)
+int tig_art_pixels_copy(tig_art_id_t art_id, uint8_t* dst, int pitch)
 {
     int cache_entry_index;
     int rotation;
@@ -1266,7 +1533,7 @@ int sub_503340(tig_art_id_t art_id, uint8_t* dst, int pitch)
     int width;
     int height;
 
-    cache_entry_index = sub_51AA90(art_id);
+    cache_entry_index = tig_art_cache_entry_index_get(art_id);
     if (cache_entry_index == -1) {
         return TIG_ERR_IO;
     }
@@ -1277,8 +1544,12 @@ int sub_503340(tig_art_id_t art_id, uint8_t* dst, int pitch)
     width = tig_art_cache_entries[cache_entry_index].hdr.frames_tbl[rotation][v2].width;
     height = tig_art_cache_entries[cache_entry_index].hdr.frames_tbl[rotation][v2].height;
 
+    // FIX (porting bug #352): the source steps a row too (0x5033c1 `add
+    // edx,ebx`); CE copied the frame's top row into every row. Latent: no
+    // caller.
     while (height > 0) {
         memcpy(dst, src, width);
+        src += width;
         dst += pitch;
         height--;
     }
@@ -1287,6 +1558,11 @@ int sub_503340(tig_art_id_t art_id, uint8_t* dst, int pitch)
 }
 
 // 0x5033E0
+// NOTE: Not named 2026-08-23. Resolves a cache entry, then walks rotation
+// and frame applying `tig_art_mirroring_enabled` (delta -1 and
+// `MAX_ROTATIONS - rotation` for critter/monster/unique-npc rotations 1..3).
+// The shape is a lookup with mirroring, but a2/a3 are unidentified and the
+// return is unlabelled, so it keeps its address.
 int sub_5033E0(tig_art_id_t art_id, int a2, int a3)
 {
     int cache_entry_index;
@@ -1300,7 +1576,7 @@ int sub_5033E0(tig_art_id_t art_id, int a2, int a3)
     int v3;
     int v4;
 
-    cache_entry_index = sub_51AA90(art_id);
+    cache_entry_index = tig_art_cache_entry_index_get(art_id);
     if (cache_entry_index == -1) {
         return 0;
     }
@@ -1383,7 +1659,7 @@ int tig_art_size(tig_art_id_t art_id, int* width_ptr, int* height_ptr)
     int width = 0;
     int height = 0;
 
-    cache_entry_index = sub_51AA90(art_id);
+    cache_entry_index = tig_art_cache_entry_index_get(art_id);
     if (cache_entry_index == -1) {
         return TIG_ERR_GENERIC;
     }
@@ -1424,29 +1700,29 @@ int tig_art_size(tig_art_id_t art_id, int* width_ptr, int* height_ptr)
 }
 
 // 0x503600
-int tig_art_tile_id_create(unsigned int num1, unsigned int num2, unsigned int a3, unsigned int a4, unsigned int type, unsigned int flippable1, unsigned int flippable2, unsigned int a8, tig_art_id_t* art_id_ptr)
+int tig_art_tile_id_create(unsigned int num1, unsigned int num2, unsigned int corners, unsigned int variant, unsigned int type, unsigned int flippable1, unsigned int flippable2, unsigned int palette, tig_art_id_t* art_id_ptr)
 {
     if (num1 >= TILE_ID_MAX_NUM
         || num2 >= TILE_ID_MAX_NUM
-        || a3 >= 0x10
-        || a4 >= 0x10
+        || corners >= 0x10
+        || variant >= 0x10
         || type >= TILE_ID_MAX_TYPE
         || flippable1 >= 2
         || flippable2 >= 2
-        || a8 >= 4) {
+        || palette >= 4) {
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_TILE << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_TILE << ART_ID_TYPE_SHIFT)
         | ((num1 & (TILE_ID_MAX_NUM - 1)) << TILE_ID_NUM1_SHIFT)
         | ((num2 & (TILE_ID_MAX_NUM - 1)) << TILE_ID_NUM2_SHIFT)
         | ((type & (TILE_ID_MAX_TYPE - 1)) << TILE_ID_TYPE_SHIFT)
         | ((flippable1 & 1) << TILE_ID_FLIPPABLE1_SHIFT)
         | ((flippable2 & 1) << TILE_ID_FLIPPABLE2_SHIFT)
-        | ((a8 & 3) << 4);
+        | ((palette & 3) << 4);
 
-    *art_id_ptr = sub_503740(*art_id_ptr, a3);
-    *art_id_ptr = sub_503800(*art_id_ptr, a4);
+    *art_id_ptr = tig_art_tile_id_corners_set(*art_id_ptr, corners);
+    *art_id_ptr = tig_art_tile_id_variant_set(*art_id_ptr, variant);
 
     return TIG_OK;
 }
@@ -1475,7 +1751,26 @@ int tig_art_tile_id_num2_get(tig_art_id_t art_id)
 }
 
 // 0x503700
-int sub_503700(tig_art_id_t art_id)
+// NOTE: A negative `value` reaches `tile_corners_unflipped[value]` in the setters below
+// (0x503740 and 0x503800) because the clamp is `value >= 16` here and a
+// *signed* `jl` at 0x503753 in the original - so both admit negatives. On
+// 32-bit that is harmless: the original's `[esi*4 + 0x5BE880]` wraps, and for
+// INT_MIN `4 * 2**31 mod 2**32` is 0, landing back on the table itself. CE
+// indexes with a sign-extended 64-bit value and **segfaults**. Faithful in
+// shape, divergent in effect - the same class as the ObjectID padding leaks.
+//
+// Not reachable today: the only caller outside this file is `tile.c:239`,
+// which passes `tig_art_tile_id_variant_get(art_id) + 1`. Recorded rather than guarded because
+// adding a bound CE's original does not have is a behaviour change, and
+// because the emudiff domain for these two is bounded at 0 for the same
+// reason (see `cases.py`). Found by the P5.1 differential, 2026-08-23.
+//
+// Named 2026-08-25 (roadmap P5.2). Returns the 4-bit corner mask at bits
+// 12-15: which of the tile's four corners take `num1` rather than `num2`,
+// one bit per diamond vertex - see the table NOTE above for the bit map and
+// how it was established. When the tile is drawn mirrored the stored mask is
+// the one that has art, so it is converted back to the logical mask here.
+int tig_art_tile_id_corners_get(tig_art_id_t art_id)
 {
     if (tig_art_type(art_id) != TIG_ART_TYPE_TILE) {
         return 0;
@@ -1483,13 +1778,18 @@ int sub_503700(tig_art_id_t art_id)
 
     int v1 = (art_id >> 12) & 0xF;
     if ((tig_art_id_flags_get(art_id) & 1) != 0) {
-        v1 = dword_5BE8C0[v1];
+        v1 = tile_corners_flipped[v1];
     }
     return v1;
 }
 
 // 0x503740
-tig_art_id_t sub_503740(tig_art_id_t art_id, int value)
+// Sets the corner mask. When the requested mask is the half of a mirror pair
+// that has no art file, and the tile is flippable, this stores the half that
+// does and sets the flip flag - so `tig_art_tile_id_corners_get` above has to
+// undo it. The negative-`value` divergence recorded on that function reaches
+// `tile_corners_unflipped` through *this* one.
+tig_art_id_t tig_art_tile_id_corners_set(tig_art_id_t art_id, int value)
 {
     if (tig_art_type(art_id) != TIG_ART_TYPE_TILE) {
         return art_id;
@@ -1500,10 +1800,10 @@ tig_art_id_t sub_503740(tig_art_id_t art_id, int value)
         value = 0;
     }
 
-    if (value != dword_5BE880[value]) {
+    if (value != tile_corners_unflipped[value]) {
         if (tig_art_tile_id_flippable_get(art_id)) {
             art_id = tig_art_id_flags_set(art_id, tig_art_id_flags_get(art_id) | 1);
-            value = dword_5BE880[value];
+            value = tile_corners_unflipped[value];
         }
     }
 
@@ -1513,15 +1813,27 @@ tig_art_id_t sub_503740(tig_art_id_t art_id, int value)
 }
 
 // 0x5037B0
-int sub_5037B0(tig_art_id_t art_id)
+// Named 2026-08-25 (roadmap P5.2). Returns which of the interchangeable
+// artworks for this corner mask to use - the trailing `a`..`h` of the file
+// name (`build_tile_file_name` does `a4 + 'a'`), picked at random by
+// `tile_variant_art_id_get` from the count `a_name_tile_variant_get` reports.
+//
+// Bits 9-11 give 0-7, and 8 is added when the tile is drawn mirrored AND its
+// corner mask is symmetric under mirroring. That condition is the point: when
+// the mask is symmetric the mirrored picture is a *different* image of the
+// same shape, so it is worth having as an extra variant; when it is not, the
+// mirroring is already carrying the mask to its other representative and
+// there is nothing left over. `tile_art_id_advance_end` walks this field to
+// find the end of a variant run.
+int tig_art_tile_id_variant_get(tig_art_id_t art_id)
 {
     if (tig_art_type(art_id) != TIG_ART_TYPE_TILE) {
         return 0;
     }
 
     int v1 = (art_id >> 9) & 7;
-    int v2 = sub_503700(art_id);
-    if (dword_5BE8C0[v2] == dword_5BE880[v2]) {
+    int v2 = tig_art_tile_id_corners_get(art_id);
+    if (tile_corners_flipped[v2] == tile_corners_unflipped[v2]) {
         if ((tig_art_id_flags_get(art_id) & 1) != 0) {
             v1 += 8;
         }
@@ -1530,7 +1842,9 @@ int sub_5037B0(tig_art_id_t art_id)
 }
 
 // 0x503800
-tig_art_id_t sub_503800(tig_art_id_t art_id, int value)
+// Sets the variant. Setter half of the `tig_art_tile_id_variant_get` pair;
+// the note there covers the +8 mirrored-variant rule.
+tig_art_id_t tig_art_tile_id_variant_set(tig_art_id_t art_id, int value)
 {
     int v1;
 
@@ -1543,14 +1857,14 @@ tig_art_id_t sub_503800(tig_art_id_t art_id, int value)
         value = 0;
     }
 
-    v1 = sub_503700(art_id);
+    v1 = tig_art_tile_id_corners_get(art_id);
     if (value < 8) {
-        if (dword_5BE8C0[v1] == dword_5BE880[v1]) {
+        if (tile_corners_flipped[v1] == tile_corners_unflipped[v1]) {
             art_id = tig_art_id_flags_set(art_id, tig_art_id_flags_get(art_id) & ~1);
         }
         art_id = (art_id & ~0xE00) | (value << 9);
     } else {
-        if (dword_5BE8C0[v1] == dword_5BE880[v1]) {
+        if (tile_corners_flipped[v1] == tile_corners_unflipped[v1]) {
             if (tig_art_tile_id_flippable_get(art_id)) {
                 art_id = tig_art_id_flags_set(art_id, tig_art_id_flags_get(art_id) | 1);
             }
@@ -1622,7 +1936,10 @@ int tig_art_tile_id_flippable2_get(tig_art_id_t art_id)
 int tig_art_wall_id_create(unsigned int num, int p_piece, int variation, int rotation, unsigned int palette, int damaged, tig_art_id_t* art_id_ptr)
 {
     if (num >= WALL_ID_MAX_NUM
-        || p_piece >= 46 // FIXME: Likely error, should be WALL_ID_MAX_P_PIECE(64).
+        // NOTE: Settled by emudiff (2026-08-16): the original bounds at 46
+        // too - the constructor case passes over p_piece 46..63, where a
+        // 64-bound would have differed. Faithful, not an error.
+        || p_piece >= 46
         || variation >= WALL_ID_MAX_VARIATION
         || rotation >= MAX_ROTATIONS
         || palette >= MAX_PALETTES
@@ -1630,7 +1947,7 @@ int tig_art_wall_id_create(unsigned int num, int p_piece, int variation, int rot
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_WALL << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_WALL << ART_ID_TYPE_SHIFT)
         | ((num & (WALL_ID_MAX_NUM - 1)) << WALL_ID_NUM_SHIFT)
         | ((p_piece & (WALL_ID_MAX_P_PIECE - 1)) << WALL_ID_P_PIECE_SHIFT)
         | ((rotation & (MAX_ROTATIONS - 1)) << ART_ID_ROTATION_SHIFT)
@@ -1725,7 +2042,12 @@ tig_art_id_t tig_art_id_damaged_set(tig_art_id_t art_id, int value)
 {
     switch (tig_art_type(art_id)) {
     case TIG_ART_TYPE_WALL:
-        return (art_id & ~0x480) | value;
+        // FIX (porting bug #15): the original masks `value` to the 0x480 bits
+        // here (`xor`-fold at 0x503BC9-0x503BD0: (art ^ value) & 0x480 folded
+        // back), so out-of-field bits of the argument never leak into the id.
+        // The portal and item branches below OR the value unmasked in the
+        // original too - only the wall branch masks. Found by emudiff.
+        return (art_id & ~0x480) | (value & 0x480);
     case TIG_ART_TYPE_PORTAL:
         return (art_id & ~0x200) | value;
     case TIG_ART_TYPE_ITEM:
@@ -1750,7 +2072,7 @@ int tig_art_critter_id_create(unsigned int gender, int body_type, int armor, uns
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_CRITTER << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_CRITTER << ART_ID_TYPE_SHIFT)
         | ((gender & 1) << CRITTER_ID_GENDER_SHIFT)
         | ((body_type & 7) << CRITTER_ID_BODY_TYPE_SHIFT)
         | ((armor & 0xF) << CRITTER_ID_ARMOR_SHIFT)
@@ -1778,7 +2100,7 @@ int tig_art_monster_id_create(int specie, int armor, unsigned int shield, unsign
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_MONSTER << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_MONSTER << ART_ID_TYPE_SHIFT)
         | ((specie & (TIG_ART_MONSTER_SPECIE_COUNT - 1)) << MONSTER_ID_SPECIE_SHIFT)
         | ((armor & 7) << MONSTER_ID_ARMOR_SHIFT)
         | ((shield & 1) << CRITTER_ID_SHIELD_SHIFT)
@@ -1804,7 +2126,7 @@ int tig_art_unique_npc_id_create(int num, unsigned int shield, unsigned int fram
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_UNIQUE_NPC << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_UNIQUE_NPC << ART_ID_TYPE_SHIFT)
         | ((num & (UNIQUE_NPC_ID_MAX_NUM - 1)) << UNIQUE_NPC_ID_NUM_SHIFT)
         | ((shield & 1) << CRITTER_ID_SHIELD_SHIFT)
         | ((frame & (ART_ID_MAX_FRAME - 1)) << ART_ID_FRAME_SHIFT)
@@ -1863,7 +2185,18 @@ tig_art_id_t tig_art_critter_id_body_type_set(tig_art_id_t art_id, int value)
     case TIG_ART_TYPE_CRITTER:
     case TIG_ART_TYPE_MONSTER:
     case TIG_ART_TYPE_UNIQUE_NPC:
-        if (value >= TIG_ART_CRITTER_BODY_TYPE_COUNT) {
+        // UAP (0x503EF9, Race Mod, card RM1): the current art is not kept.
+        // Body type 5 (`TIG_ART_CRITTER_BODY_TYPE_UAP_ORC`, the Race Mod's
+        // Orc) gives the orc monster as stock orc NPCs are made: specie 2,
+        // facing 4, the rest 0. Any other body type gives a male critter
+        // facing 4, the rest 0, with that body type. Only character creation
+        // reaches this in play (`object_set_gender_and_race`).
+        if (tig_art_uap_race_mod) {
+            if (value >= TIG_ART_CRITTER_BODY_TYPE_COUNT) {
+                return 0xC1002000;
+            }
+            art_id = 0x28002000;
+        } else if (value >= TIG_ART_CRITTER_BODY_TYPE_COUNT) {
             tig_debug_println("Range exceeded in art set.");
             value = 0;
         }
@@ -1884,6 +2217,9 @@ int tig_art_monster_id_specie_get(tig_art_id_t art_id)
 }
 
 // 0x503F50
+// NOTE: Not named 2026-08-23. A bare lookup into `dword_5BE900[32]`, whose
+// contents are unlabelled. emudiff covers it as a case; what it *means* is
+// unresolved.
 int sub_503F50(int a1)
 {
     return dword_5BE900[a1];
@@ -1896,10 +2232,11 @@ int tig_art_critter_id_size_get(tig_art_id_t art_id)
 
     switch (tig_art_type(art_id)) {
     case TIG_ART_TYPE_CRITTER:
-        // FIXME: This is wrong, art number for critters is always 0, probably
-        // should call `tig_art_critter_id_body_type_get` to obtain correct
-        // index into `critter_body_type_to_size_tbl` lookup table. Need some
-        // tests to be sure combat animation won't break.
+        // NOTE: Settled by emudiff (2026-08-16). The original 0x503F60 calls
+        // 0x502710 (`tig_art_num_get`, which returns 0 for critter ids) and
+        // indexes `critter_body_type_to_size_tbl` with it, so every critter
+        // reads slot 0 - Troika's own quirk, faithfully transcribed. The old
+        // FIXME suspected body_type here; it would diverge from the original.
         idx = tig_art_num_get(art_id);
         return critter_body_type_to_size_tbl[idx];
     case TIG_ART_TYPE_MONSTER:
@@ -1924,10 +2261,20 @@ int tig_art_critter_id_gender_get(tig_art_id_t art_id)
 tig_art_id_t tig_art_critter_id_gender_set(tig_art_id_t art_id, int value)
 {
     switch (tig_art_type(art_id)) {
-    case TIG_ART_TYPE_CRITTER:
     case TIG_ART_TYPE_MONSTER:
     case TIG_ART_TYPE_UNIQUE_NPC:
-        if (value >= TIG_ART_CRITTER_GENDER_COUNT) {
+        // UAP (0x503FF7, 0x503FFC, Race Mod, card RM1): monster and unique
+        // NPC art keep their bits. On monster art, bit 27 is the top bit of
+        // the specie, so a male Orc player would otherwise become specie 18.
+        if (tig_art_uap_race_mod) {
+            return art_id;
+        }
+        // fall through
+    case TIG_ART_TYPE_CRITTER:
+        // FIX (porting bug #353): the bound is unsigned (0x504005 `cmp ecx,2;
+        // jb`), so a negative gender is reset too; CE's signed test let it
+        // through to overwrite the type bits.
+        if ((unsigned int)value >= TIG_ART_CRITTER_GENDER_COUNT) {
             tig_debug_println("Range exceeded in art set.");
             value = 0;
         }
@@ -1961,7 +2308,19 @@ tig_art_id_t tig_art_critter_id_armor_set(tig_art_id_t art_id, int value)
         }
         return (art_id & ~0xF00000) | (value << CRITTER_ID_ARMOR_SHIFT);
     case TIG_ART_TYPE_MONSTER:
-        if (value >= 8) {
+        // UAP (0x5040A3): monster armor 4 is remapped to 6, and the range
+        // check goes away with it - an out-of-range value now shifts into the
+        // id unchecked, which is how the patch left it.
+        //
+        // NOTE: The patched binary also writes the remapped value over its own
+        // saved `esi` (`mov [esp], eax` at 0x5040AB), so the caller gets that
+        // register clobbered on return. That is an artifact of hand-patching,
+        // not behaviour to reproduce.
+        if (tig_art_uap_fixes) {
+            if (value == 4) {
+                value += 2;
+            }
+        } else if (value >= 8) {
             tig_debug_println("Range exceeded in art set.");
             value = 0;
         }
@@ -2043,13 +2402,35 @@ int tig_art_portal_id_create(unsigned int num, int type, int a3, unsigned int fr
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_PORTAL << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_PORTAL << ART_ID_TYPE_SHIFT)
         | ((num & (ART_ID_MAX_NUM - 1)) << ART_ID_NUM_SHIFT)
         | ((frame & (ART_ID_MAX_FRAME - 1)) << ART_ID_FRAME_SHIFT)
         | ((rotation & (MAX_ROTATIONS - 1)) << ART_ID_ROTATION_SHIFT)
         | ((type & (PORTAL_ID_MAX_TYPE - 1)) << PORTAL_ID_TYPE_SHIFT)
         | ((palette & (MAX_PALETTES - 1)) << ART_ID_PALETTE_SHIFT)
         | a3;
+
+    // FIX (porting bug #32): the original ends here with
+    // `tig_art_id_rotation_set(packed, rotation)` (`push ecx; push eax;
+    // call 0x502930` at 0x504219-0x50423C), and that call is not a no-op for
+    // a portal. Its TIG_ART_TYPE_PORTAL branch *overwrites* the flags bit and
+    // the palette field from the rotation's cardinal direction: rotation/2 of
+    // 1 or 3 sets both to 1, anything else clears both to 0. So the original
+    // discards the `palette` argument here, and CE was honouring it.
+    //
+    // Measured, holding every other field valid:
+    //     rotation 0, palette 3 -> CE 0x30000030, original 0x30000000
+    //     rotation 7, palette 0 -> CE 0x30003800, original 0x30003811
+    //
+    // Three of the twelve constructors make this call in the original - wall,
+    // portal and light. CE's wall already did. Light agrees without it over
+    // 2,061 accepted inputs, so whatever the call would do there, CE's
+    // packing already produces. Portal was the only mismatch.
+    //
+    // Found by emudiff 2026-08-21, the first time that case ever reached the
+    // packing path - its domain had rejected all 4,000 inputs since it was
+    // written, and "both sides write nothing" compares equal.
+    *art_id_ptr = tig_art_id_rotation_set(*art_id_ptr, rotation);
 
     return TIG_OK;
 }
@@ -2075,7 +2456,7 @@ int tig_art_scenery_id_create(unsigned int num, int type, unsigned int frame, in
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_SCENERY << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_SCENERY << ART_ID_TYPE_SHIFT)
         | ((num & (ART_ID_MAX_NUM - 1)) << ART_ID_NUM_SHIFT)
         | ((frame & (ART_ID_MAX_FRAME - 1)) << ART_ID_FRAME_SHIFT)
         | ((rotation & (MAX_ROTATIONS - 1)) << ART_ID_ROTATION_SHIFT)
@@ -2104,7 +2485,7 @@ int tig_art_interface_id_create(unsigned int num, unsigned int frame, unsigned c
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_INTERFACE << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_INTERFACE << ART_ID_TYPE_SHIFT)
         | ((num & (INTERFACE_ID_MAX_NUM - 1)) << INTERFACE_ID_NUM_SHIFT)
         | ((frame & (INTERFACE_ID_MAX_FRAME - 1)) << INTERFACE_ID_FRAME_SHIFT)
         | ((a3 & 1) << 7)
@@ -2114,6 +2495,8 @@ int tig_art_interface_id_create(unsigned int num, unsigned int frame, unsigned c
 }
 
 // 0x504390
+// NOTE: Not named 2026-08-23. Reads bit 7 of an INTERFACE id. No caller in
+// the tree and no constant names that bit, so its meaning is unestablished.
 int sub_504390(tig_art_id_t art_id)
 {
     if (tig_art_type(art_id) == TIG_ART_TYPE_INTERFACE) {
@@ -2138,7 +2521,7 @@ int tig_art_item_id_create(int num, int disposition, int damaged, int destroyed,
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_ITEM << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_ITEM << ART_ID_TYPE_SHIFT)
         | ((num & 0x7FF) << 17)
         | ((armor_coverage & (ITEM_ID_MAX_ARMOR_COVERAGE - 1)) << ITEM_ID_ARMOR_COVERAGE_SHIFT)
         | ((disposition & (ITEM_ID_MAX_DISPOSITION - 1)) << ITEM_ID_DISPOSITION_SHIFT)
@@ -2169,8 +2552,14 @@ int tig_art_item_id_disposition_get(tig_art_id_t art_id)
 // 0x5044C0
 tig_art_id_t tig_art_item_id_disposition_set(tig_art_id_t art_id, int value)
 {
+    // FIX (porting bug #40): this returned 0 on the type-mismatch path, so a
+    // non-ITEM id came back as art id 0 - a valid TILE id - instead of
+    // unchanged. The original returns `art_id`: at 0x5044CF the non-ITEM
+    // branch is `8b c6` (`mov eax, esi`, esi holding art_id), not a zero.
+    // It was the only one of the eight `tig_art_*_id_*_set` functions that
+    // returned 0 here; the other seven already returned `art_id`.
     if (tig_art_type(art_id) != TIG_ART_TYPE_ITEM) {
-        return 0;
+        return art_id;
     }
 
     if (value >= ITEM_ID_MAX_DISPOSITION) {
@@ -2263,7 +2652,7 @@ int tig_art_container_id_create(unsigned int num, int type, unsigned int frame, 
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_CONTAINER << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_CONTAINER << ART_ID_TYPE_SHIFT)
         | ((num & (ART_ID_MAX_NUM - 1)) << ART_ID_NUM_SHIFT)
         | ((frame & (ART_ID_MAX_FRAME - 1)) << ART_ID_FRAME_SHIFT)
         | ((rotation & (MAX_ROTATIONS - 1)) << ART_ID_ROTATION_SHIFT)
@@ -2292,7 +2681,7 @@ int tig_art_light_id_create(unsigned int num, unsigned int frame, unsigned int r
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_LIGHT << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_LIGHT << ART_ID_TYPE_SHIFT)
         | ((num & (ART_ID_MAX_NUM - 1)) << ART_ID_NUM_SHIFT)
         | ((frame & (LIGHT_ID_MAX_FRAME - 1)) << LIGHT_ID_FRAME_SHIFT)
         | ((rotation & (MAX_ROTATIONS - 1)) << LIGHT_ID_ROTATION_SHIFT)
@@ -2303,9 +2692,9 @@ int tig_art_light_id_create(unsigned int num, unsigned int frame, unsigned int r
 }
 
 // 0x504700
-int sub_504700(tig_art_id_t art_id)
+int tig_art_light_id_rotation_get(tig_art_id_t art_id)
 {
-    if (sub_504790(art_id) != 0) {
+    if (tig_art_light_id_rotation_extended_get(art_id) != 0) {
         return (art_id >> 4) & 0x1F;
     } else {
         return tig_art_id_rotation_get(art_id);
@@ -2313,9 +2702,9 @@ int sub_504700(tig_art_id_t art_id)
 }
 
 // 0x504730
-tig_art_id_t sub_504730(tig_art_id_t art_id, int rotation)
+tig_art_id_t tig_art_light_id_rotation_set(tig_art_id_t art_id, int rotation)
 {
-    if (!sub_504790(art_id)) {
+    if (!tig_art_light_id_rotation_extended_get(art_id)) {
         return tig_art_id_rotation_set(art_id, rotation);
     }
 
@@ -2331,7 +2720,7 @@ tig_art_id_t sub_504730(tig_art_id_t art_id, int rotation)
 }
 
 // 0x504790
-int sub_504790(tig_art_id_t art_id)
+int tig_art_light_id_rotation_extended_get(tig_art_id_t art_id)
 {
     if (tig_art_type(art_id) == TIG_ART_TYPE_LIGHT) {
         return art_id & 1;
@@ -2362,7 +2751,7 @@ int tig_art_roof_id_create(unsigned int num, int piece, unsigned int fill, unsig
         palette = 0;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_ROOF << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_ROOF << ART_ID_TYPE_SHIFT)
         | ((num & (ART_ID_MAX_NUM - 1)) << ART_ID_NUM_SHIFT)
         | ((piece & 0x1F) << 14)
         | ((fill & 1) << ROOF_FILL_SHIFT)
@@ -2481,7 +2870,7 @@ int tig_art_facade_id_create(unsigned int num, unsigned int tile_num, unsigned i
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id_ptr = (TIG_ART_TYPE_FACADE << ART_ID_TYPE_SHIFT)
+    *art_id_ptr = ((unsigned int)TIG_ART_TYPE_FACADE << ART_ID_TYPE_SHIFT)
         | ((num < 256 ? 0 : 1) << FACADE_ID_NUM_HIGH_SHIFT)
         | ((flippable & 1) << FACADE_ID_FLIPPABLE_SHIFT)
         | ((type & (TILE_ID_MAX_TYPE - 1)) << FACADE_ID_TYPE_SHIFT)
@@ -2537,14 +2926,23 @@ int tig_art_eye_candy_id_create(unsigned int num, unsigned int frame, int rotati
         || frame >= EYE_CANDY_ID_MAX_FRAME
         || rotation >= MAX_ROTATIONS
         || translucency >= 2
-        || type >= 4 // FIXME: Wrong, should be TIG_ART_EYE_CANDY_TYPE_COUNT(3).
+        // NOTE: Settled by emudiff (2026-08-21). The original bounds at 4 as
+        // well (`cmp esi,0x4; jge` at 0x504B15), so type 3 is accepted by
+        // both and packs identically - Troika's own quirk, faithfully
+        // transcribed. The old FIXME read as a porting slip; tightening this
+        // to TIG_ART_EYE_CANDY_TYPE_COUNT would diverge from the original.
+        //
+        // The compare is signed, so a negative type is accepted too, and the
+        // 2-bit mask below folds it onto type 3. Also faithful, and also
+        // measured.
+        || type >= 4
         || palette >= MAX_PALETTES
         || scale < 0
         || scale > 7) {
         return TIG_ERR_INVALID_PARAM;
     }
 
-    *art_id = (TIG_ART_TYPE_EYE_CANDY << ART_ID_TYPE_SHIFT)
+    *art_id = ((unsigned int)TIG_ART_TYPE_EYE_CANDY << ART_ID_TYPE_SHIFT)
         | ((num & (ART_ID_MAX_NUM - 1)) << ART_ID_NUM_SHIFT)
         | ((frame & (EYE_CANDY_ID_MAX_FRAME - 1)) << EYE_CANDY_ID_FRAME_SHIFT)
         | ((rotation & (MAX_ROTATIONS - 1)) << EYE_CANDY_ID_ROTATION_SHIFT)
@@ -2639,7 +3037,7 @@ int tig_art_id_flags_get(tig_art_id_t art_id)
 }
 
 // 0x505000
-void sub_505000(tig_art_id_t art_id, TigPalette* src_palette, TigPalette* dst_palette)
+void tig_art_palette_adjust(tig_art_id_t art_id, TigPalette* src_palette, TigPalette* dst_palette)
 {
     TigPaletteModifyInfo modify_info;
 
@@ -2684,7 +3082,7 @@ int art_get_video_buffer(int cache_entry_index, tig_art_id_t art_id, TigVideoBuf
         if (!tig_art_hardware_accelerated) {
             return TIG_ERR_GENERIC;
         }
-        if (sub_504790(art_id) == 0) {
+        if (tig_art_light_id_rotation_extended_get(art_id) == 0) {
             return TIG_ERR_GENERIC;
         }
         break;
@@ -2712,7 +3110,9 @@ int art_get_video_buffer(int cache_entry_index, tig_art_id_t art_id, TigVideoBuf
             for (frame = 0; frame < tig_art_cache_entries[cache_entry_index].hdr.num_frames; frame++) {
                 vb_create_info.width = tig_art_cache_entries[cache_entry_index].hdr.frames_tbl[0][frame].width;
                 vb_create_info.height = tig_art_cache_entries[cache_entry_index].hdr.frames_tbl[0][frame].height;
-                video_memory_size += vb_create_info.width * vb_create_info.height * tig_art_bits_per_pixel;
+                // FIX (porting bug #348): bytes per pixel (0x5051f3, 0x50527c read
+                // 0x604738, bpp / 8); CE charged bits, eight times the roof's size.
+                video_memory_size += vb_create_info.width * vb_create_info.height * tig_art_bytes_per_pixel;
 
                 rc = tig_video_buffer_create(&vb_create_info, &(tig_art_cache_entries[cache_entry_index].video_buffers[palette][rotation][frame]));
                 if (rc != TIG_OK) {
@@ -2728,7 +3128,9 @@ int art_get_video_buffer(int cache_entry_index, tig_art_id_t art_id, TigVideoBuf
             for (; frame < 13; frame++) {
                 vb_create_info.width = tig_art_cache_entries[cache_entry_index].hdr.frames_tbl[0][frame - 9].width;
                 vb_create_info.height = tig_art_cache_entries[cache_entry_index].hdr.frames_tbl[0][frame - 9].height;
-                video_memory_size += vb_create_info.width * vb_create_info.height * tig_art_bits_per_pixel;
+                // FIX (porting bug #348): bytes per pixel (0x5051f3, 0x50527c read
+                // 0x604738, bpp / 8); CE charged bits, eight times the roof's size.
+                video_memory_size += vb_create_info.width * vb_create_info.height * tig_art_bytes_per_pixel;
 
                 rc = tig_video_buffer_create(&vb_create_info, &(tig_art_cache_entries[cache_entry_index].video_buffers[palette][rotation][frame]));
                 if (rc != TIG_OK) {
@@ -2760,7 +3162,7 @@ int art_get_video_buffer(int cache_entry_index, tig_art_id_t art_id, TigVideoBuf
                 art_blit_info.dst_video_buffer = tig_art_cache_entries[cache_entry_index].video_buffers[palette][rotation][frame];
 
                 if (tig_art_hardware_accelerated) {
-                    rc = sub_5059F0(cache_entry_index, &art_blit_info);
+                    rc = tig_art_cache_entry_blit(cache_entry_index, &art_blit_info);
                 } else {
                     rc = art_blit(cache_entry_index, &art_blit_info);
                 }
@@ -2778,7 +3180,7 @@ int art_get_video_buffer(int cache_entry_index, tig_art_id_t art_id, TigVideoBuf
                 art_blit_info.dst_video_buffer = tig_art_cache_entries[cache_entry_index].video_buffers[palette][rotation][frame];
 
                 if (tig_art_hardware_accelerated) {
-                    rc = sub_5059F0(cache_entry_index, &art_blit_info);
+                    rc = tig_art_cache_entry_blit(cache_entry_index, &art_blit_info);
                 } else {
                     rc = art_blit(cache_entry_index, &art_blit_info);
                 }
@@ -2865,7 +3267,7 @@ int art_get_video_buffer(int cache_entry_index, tig_art_id_t art_id, TigVideoBuf
                 art_blit_info.dst_video_buffer = tig_art_cache_entries[cache_entry_index].video_buffers[palette][rotation][frame];
 
                 if (tig_art_hardware_accelerated) {
-                    rc = sub_5059F0(cache_entry_index, &art_blit_info);
+                    rc = tig_art_cache_entry_blit(cache_entry_index, &art_blit_info);
                 } else {
                     rc = art_blit(cache_entry_index, &art_blit_info);
                 }
@@ -2893,7 +3295,7 @@ int art_get_video_buffer(int cache_entry_index, tig_art_id_t art_id, TigVideoBuf
 }
 
 // 0x505940
-int sub_505940(unsigned int art_blt_flags, unsigned int* vb_blt_flags_ptr)
+int tig_art_blt_flags_convert(unsigned int art_blt_flags, unsigned int* vb_blt_flags_ptr)
 {
     if ((art_blt_flags & 0x1802C) != 0) {
         return TIG_ERR_INVALID_PARAM;
@@ -2956,8 +3358,16 @@ int sub_505940(unsigned int art_blt_flags, unsigned int* vb_blt_flags_ptr)
     return TIG_OK;
 }
 
+// NOTE: dead in CE as it stands. Its only callers test
+// `tig_art_hardware_accelerated`, which comes from
+// `tig_video_3d_check_initialized()`, which requires `tig_video_3d_initialized`
+// - a static nothing in the tree assigns. Every art blit therefore goes
+// through `art_blit` instead. Established 2026-08-25 while building the P5.1
+// differential; the function is still worth having correct, since it is what
+// a hardware-accelerated path would use.
+//
 // 0x5059F0
-int sub_5059F0(int cache_entry_index, TigArtBlitInfo* blit_info)
+int tig_art_cache_entry_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
 {
     TigVideoBufferData video_buffer_data;
     TigPalette* plt;
@@ -3006,11 +3416,40 @@ int sub_5059F0(int cache_entry_index, TigArtBlitInfo* blit_info)
         delta = 1;
     }
 
+    // FIX: `dst_skip` and the flipped start offset are both counts of PIXELS,
+    // and `dst_pixels` is a `uint8_t*` - so both have to be scaled by 4. CE
+    // added them raw, advancing a quarter of the distance between rows.
+    //
+    // The original scales both: 0x505E7F `lea edx,[edx+eax*4]` for the row
+    // step, 0x505D99 `lea edx,[ecx+edx*4]` for the flipped start. Its
+    // `dst_skip` is in pixels for the same reason (0x505D87 `sub eax,ecx`
+    // after `shr eax,2`). Note that `art_blit` below computes a skip in
+    // *bytes* (`pitch - width * 4`) under the same variable name, which is
+    // very likely how the slip happened.
+    //
+    // Two separate wrongs: the row step only bites when
+    // `pitch != width * 4`, but the flipped start is wrong by 4x for any
+    // height > 1 whatever the pitch.
+    //
+    // DELIBERATELY NOT NUMBERED, by the rule that a divergence in code CE
+    // cannot execute is fixed but not counted. This whole function runs only
+    // when `tig_art_hardware_accelerated` is set, which is
+    // `tig_video_3d_check_initialized() == TIG_OK`, which requires
+    // `tig_video_3d_initialized` - a static that **nothing in the tree ever
+    // assigns**. The non-accelerated `art_blit` is what actually runs.
+    //
+    // It differs from the other unnumbered entries in one way worth stating:
+    // `terrain_editor` can never be true by design, whereas this is merely
+    // not implemented yet. Whoever wires up hardware acceleration inherits
+    // this path, and it is correct now rather than subtly wrong then.
+    //
+    // Found by the P5.1 blit differential, which varies the destination pitch
+    // independently of the frame width - 2000 inputs, 0 unexplained after.
     if (delta > 0) {
         dst_pixels = (uint8_t*)video_buffer_data.pixels;
         dst_skip = video_buffer_data.pitch / 4 - width;
     } else {
-        dst_pixels = (uint8_t*)video_buffer_data.pixels + video_buffer_data.pitch / 4 * (height - 1);
+        dst_pixels = (uint8_t*)video_buffer_data.pixels + (video_buffer_data.pitch / 4 * (height - 1)) * 4;
         dst_skip = -width - video_buffer_data.pitch / 4;
     }
     for (y = 0; y < height; y++) {
@@ -3024,12 +3463,21 @@ int sub_5059F0(int cache_entry_index, TigArtBlitInfo* blit_info)
             src_pixels += delta;
             dst_pixels += 4;
         }
-        dst_pixels += dst_skip;
+        dst_pixels += dst_skip * 4;
     }
 
     tig_video_buffer_unlock(blit_info->dst_video_buffer);
 
     return TIG_OK;
+}
+
+// FIX (porting bug #346): ALPHA_AVG blends the source over the destination
+// with the source colour's gray level as the weight, 0-255; CE passed the
+// packed gray colour (0x202020 for level 32) as the weight, which wrapped the
+// red and green channels.
+static inline int art_blit_gray_level(tig_color_t color)
+{
+    return (int)((tig_color_rgb_to_grayscale(color) & tig_color_blue_mask) >> tig_color_blue_shift);
 }
 
 // 0x505EB0
@@ -3070,6 +3518,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
     float alpha_horizontal_step;
     uint32_t* mask;
     unsigned int flip;
+    int src_checkerboard_start_x;
     int src_checkerboard_cur_x;
     int src_checkerboard_cur_y;
     int dst_checkerboard_cur_x;
@@ -3143,11 +3592,14 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
 
     tmp_rect = *blit_info->dst_rect;
 
+    // FIX (porting bug #342): the stretched corrections are rounded to the
+    // nearest integer (0x506053-0x5060e9 `frndint` after the float store);
+    // CE truncated.
     if (stretched) {
-        tmp_rect.x += (int)((float)(src_rect.x - blit_info->src_rect->x) / width_ratio);
-        tmp_rect.y += (int)((float)(src_rect.y - blit_info->src_rect->y) / height_ratio);
-        tmp_rect.width -= (int)((float)(blit_info->src_rect->width - src_rect.width) / width_ratio);
-        tmp_rect.height -= (int)((float)(blit_info->src_rect->height - src_rect.height) / height_ratio);
+        tmp_rect.x += (int)lrintf((float)(src_rect.x - blit_info->src_rect->x) / width_ratio);
+        tmp_rect.y += (int)lrintf((float)(src_rect.y - blit_info->src_rect->y) / height_ratio);
+        tmp_rect.width -= (int)lrintf((float)(blit_info->src_rect->width - src_rect.width) / width_ratio);
+        tmp_rect.height -= (int)lrintf((float)(blit_info->src_rect->height - src_rect.height) / height_ratio);
     } else {
         tmp_rect.x += src_rect.x - blit_info->src_rect->x;
         tmp_rect.y += src_rect.y - blit_info->src_rect->y;
@@ -3167,11 +3619,16 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
         return TIG_OK;
     }
 
+    // FIX (porting bug #343): clipping by the destination maps back to the
+    // source by multiplying by the source-to-destination ratio, rounded
+    // (0x5061b3-0x50624b `fmul` then `frndint`); CE divided and truncated,
+    // so a scaled sprite cut by the screen edge drew the wrong part of its
+    // frame.
     if (stretched) {
-        src_rect.x += (int)((float)(dst_rect.x - tmp_rect.x) / width_ratio);
-        src_rect.y += (int)((float)(dst_rect.y - tmp_rect.y) / height_ratio);
-        src_rect.width -= (int)((float)(tmp_rect.width - dst_rect.width) / width_ratio);
-        src_rect.height -= (int)((float)(tmp_rect.height - dst_rect.height) / height_ratio);
+        src_rect.x += (int)lrintf((float)(dst_rect.x - tmp_rect.x) * width_ratio);
+        src_rect.y += (int)lrintf((float)(dst_rect.y - tmp_rect.y) * height_ratio);
+        src_rect.width -= (int)lrintf((float)(tmp_rect.width - dst_rect.width) * width_ratio);
+        src_rect.height -= (int)lrintf((float)(tmp_rect.height - dst_rect.height) * height_ratio);
     } else {
         src_rect.x += dst_rect.x - tmp_rect.x;
         src_rect.y += dst_rect.y - tmp_rect.y;
@@ -3213,8 +3670,6 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
         abort();
     }
 
-    src_checkerboard_cur_x = src_rect.x;
-    src_checkerboard_cur_y = src_rect.y;
     dst_checkerboard_cur_x = dst_rect.x;
     dst_checkerboard_cur_y = dst_rect.y;
 
@@ -3226,6 +3681,31 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
             flip |= TIG_ART_BLT_FLIP_X;
         }
     }
+
+    // FIX (porting bug #344): the source stipple starts from the mirrored
+    // coordinates, the same ones the source pointer starts from
+    // (0x506436-0x50644c x, 0x50647c-0x50648a y), and each row restarts x
+    // there; CE always started at the rect's corner, so a mirrored sprite
+    // showed the other half of the checkerboard.
+    switch (flip) {
+    case TIG_ART_BLT_FLIP_X:
+        src_checkerboard_start_x = width - src_rect.x - 1;
+        src_checkerboard_cur_y = src_rect.y;
+        break;
+    case TIG_ART_BLT_FLIP_Y:
+        src_checkerboard_start_x = src_rect.x;
+        src_checkerboard_cur_y = src_rect.height - src_rect.y - 1;
+        break;
+    case TIG_ART_BLT_FLIP_X | TIG_ART_BLT_FLIP_Y:
+        src_checkerboard_start_x = width - src_rect.x - 1;
+        src_checkerboard_cur_y = src_rect.height - src_rect.y - 1;
+        break;
+    default:
+        src_checkerboard_start_x = src_rect.x;
+        src_checkerboard_cur_y = src_rect.y;
+        break;
+    }
+    src_checkerboard_cur_x = src_checkerboard_start_x;
 
     switch (flip) {
     case TIG_ART_BLT_FLIP_X:
@@ -3266,6 +3746,10 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
         break;
     }
 
+    // NOTE: Faithful: a stretched blit's error stepping can walk the source
+    // pointer a pixel past its row, and a mirrored or clipped one several rows
+    // past the frame; both versions read whatever lies there (found by the
+    // emulation differential, which had to pad both fixtures to agree).
     if (stretched) {
         float width_error;
         float height_error;
@@ -3386,7 +3870,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
                                 uint32_t color = tig_color_mul(plt->colors[*src_pixels], blit_info->color);
                                 *(uint32_t*)dst_pixels = tig_color_blend_alpha(color,
                                     *(uint32_t*)dst_pixels,
-                                    tig_color_rgb_to_grayscale(color));
+                                    art_blit_gray_level(color));
                             }
 
                             width_error += width_ratio;
@@ -3574,15 +4058,19 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
 
                         src_pixels = prev_src_pixels;
                         height_error += height_ratio;
-                        while (height_error > 1.0f) {
-                            src_pixels += src_pitch;
-                            src_checkerboard_cur_y++;
-                            height_error -= 1.0f;
+                        // x restarts only when the source row advances (0x511640 jumps
+                        // over the restart at 0x511642).
+                        if (height_error > 1.0f) {
+                            src_checkerboard_cur_x = src_checkerboard_start_x;
+                            while (height_error > 1.0f) {
+                                src_pixels += src_pitch;
+                                src_checkerboard_cur_y++;
+                                height_error -= 1.0f;
+                            }
                         }
                         prev_src_pixels = src_pixels;
 
                         dst_pixels += dst_skip;
-                        src_checkerboard_cur_x = src_rect.x;
                     }
                     break;
                 }
@@ -3603,24 +4091,29 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
                             width_error += width_ratio;
                             while (width_error > 1.0f) {
                                 src_pixels += src_step;
-                                dst_checkerboard_cur_x++;
                                 width_error -= 1.0f;
                             }
 
                             dst_pixels += 4;
+                            dst_checkerboard_cur_x++;
                         }
 
                         src_pixels = prev_src_pixels;
                         height_error += height_ratio;
                         while (height_error > 1.0f) {
                             src_pixels += src_pitch;
-                            dst_checkerboard_cur_y++;
                             height_error -= 1.0f;
                         }
                         prev_src_pixels = src_pixels;
 
                         dst_pixels += dst_skip;
-                        dst_checkerboard_cur_x = src_rect.x;
+                        // FIX (porting bug #345): a stretched destination stipple counts
+                        // destination pixels and rows, x restarting at the destination's
+                        // (0x5118f2, 0x511931, 0x511932); CE counted source steps and
+                        // restarted at the source's x, so a scaled sprite's pattern was
+                        // irregular.
+                        dst_checkerboard_cur_y++;
+                        dst_checkerboard_cur_x = dst_rect.x;
                     }
                     break;
                 }
@@ -3784,7 +4277,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
                                 uint32_t color = tig_color_mul(plt->colors[*src_pixels], *mask);
                                 *(uint32_t*)dst_pixels = tig_color_blend_alpha(color,
                                     *(uint32_t*)dst_pixels,
-                                    tig_color_rgb_to_grayscale(color));
+                                    art_blit_gray_level(color));
                             }
 
                             width_error += width_ratio;
@@ -3986,15 +4479,19 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
 
                         src_pixels = prev_src_pixels;
                         height_error += height_ratio;
-                        while (height_error > 1.0f) {
-                            src_pixels += src_pitch;
-                            src_checkerboard_cur_y++;
-                            height_error -= 1.0f;
+                        // x restarts only when the source row advances (0x511640 jumps
+                        // over the restart at 0x511642).
+                        if (height_error > 1.0f) {
+                            src_checkerboard_cur_x = src_checkerboard_start_x;
+                            while (height_error > 1.0f) {
+                                src_pixels += src_pitch;
+                                src_checkerboard_cur_y++;
+                                height_error -= 1.0f;
+                            }
                         }
                         prev_src_pixels = src_pixels;
 
                         dst_pixels += dst_skip;
-                        src_checkerboard_cur_x = src_rect.x;
                     }
                     break;
                 }
@@ -4018,24 +4515,29 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
                             while (width_error > 1.0f) {
                                 mask++;
                                 src_pixels += src_step;
-                                dst_checkerboard_cur_x++;
                                 width_error -= 1.0f;
                             }
 
                             dst_pixels += 4;
+                            dst_checkerboard_cur_x++;
                         }
 
                         src_pixels = prev_src_pixels;
                         height_error += height_ratio;
                         while (height_error > 1.0f) {
                             src_pixels += src_pitch;
-                            dst_checkerboard_cur_y++;
                             height_error -= 1.0f;
                         }
                         prev_src_pixels = src_pixels;
 
                         dst_pixels += dst_skip;
-                        dst_checkerboard_cur_x = src_rect.x;
+                        // FIX (porting bug #345): a stretched destination stipple counts
+                        // destination pixels and rows, x restarting at the destination's
+                        // (0x5118f2, 0x511931, 0x511932); CE counted source steps and
+                        // restarted at the source's x, so a scaled sprite's pattern was
+                        // irregular.
+                        dst_checkerboard_cur_y++;
+                        dst_checkerboard_cur_x = dst_rect.x;
                     }
                     break;
                 }
@@ -4077,8 +4579,12 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
                 }
             }
         } else if ((blit_info->flags & TIG_ART_BLT_BLEND_COLOR_LERP) != 0) {
-            // NOTE: It looks like this blend mode is not implemented for
-            // stretched blits.
+            // CE: a stretched COLOR_LERP blit draws nothing. The original sends
+            // it down the per-column colour-array path (0x512699 jumps to
+            // 0x51675d), indexing the four lerp colours as one colour per
+            // source column, far past their end. Nothing in CE makes one:
+            // objects never carry COLOR_LERP (object_render_flags_update),
+            // and tiles, its one user, are drawn at their own size.
         } else {
             if ((blit_info->flags & TIG_ART_BLT_BLEND_ADD) != 0) {
                 // 0x50FC61
@@ -4193,7 +4699,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
                             if (*src_pixels != 0) {
                                 *(uint32_t*)dst_pixels = tig_color_blend_alpha(plt->colors[*src_pixels],
                                     *(uint32_t*)dst_pixels,
-                                    tig_color_rgb_to_grayscale(plt->colors[*src_pixels]));
+                                    art_blit_gray_level(plt->colors[*src_pixels]));
                             }
 
                             width_error += width_ratio;
@@ -4381,15 +4887,19 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
 
                         src_pixels = prev_src_pixels;
                         height_error += height_ratio;
-                        while (height_error > 1.0f) {
-                            src_pixels += src_pitch;
-                            src_checkerboard_cur_y++;
-                            height_error -= 1.0f;
+                        // x restarts only when the source row advances (0x511640 jumps
+                        // over the restart at 0x511642).
+                        if (height_error > 1.0f) {
+                            src_checkerboard_cur_x = src_checkerboard_start_x;
+                            while (height_error > 1.0f) {
+                                src_pixels += src_pitch;
+                                src_checkerboard_cur_y++;
+                                height_error -= 1.0f;
+                            }
                         }
                         prev_src_pixels = src_pixels;
 
                         dst_pixels += dst_skip;
-                        src_checkerboard_cur_x = src_rect.x;
                     }
                     break;
                 }
@@ -4410,24 +4920,29 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
                             width_error += width_ratio;
                             while (width_error > 1.0f) {
                                 src_pixels += src_step;
-                                dst_checkerboard_cur_x++;
                                 width_error -= 1.0f;
                             }
 
                             dst_pixels += 4;
+                            dst_checkerboard_cur_x++;
                         }
 
                         src_pixels = prev_src_pixels;
                         height_error += height_ratio;
                         while (height_error > 1.0f) {
                             src_pixels += src_pitch;
-                            dst_checkerboard_cur_y++;
                             height_error -= 1.0f;
                         }
                         prev_src_pixels = src_pixels;
 
                         dst_pixels += dst_skip;
-                        dst_checkerboard_cur_x = src_rect.x;
+                        // FIX (porting bug #345): a stretched destination stipple counts
+                        // destination pixels and rows, x restarting at the destination's
+                        // (0x5118f2, 0x511931, 0x511932); CE counted source steps and
+                        // restarted at the source's x, so a scaled sprite's pattern was
+                        // irregular.
+                        dst_checkerboard_cur_y++;
+                        dst_checkerboard_cur_x = dst_rect.x;
                     }
                     break;
                 }
@@ -4533,7 +5048,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
                                 uint32_t color = tig_color_mul(plt->colors[*src_pixels], blit_info->color);
                                 *(uint32_t*)dst_pixels = tig_color_blend_alpha(color,
                                     *(uint32_t*)dst_pixels,
-                                    tig_color_rgb_to_grayscale(color));
+                                    art_blit_gray_level(color));
                             }
                             src_pixels += src_step;
                             dst_pixels += 4;
@@ -4654,7 +5169,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
                         src_pixels += src_pitch;
                         dst_pixels += dst_skip;
 
-                        src_checkerboard_cur_x = src_rect.x;
+                        src_checkerboard_cur_x = src_checkerboard_start_x;
                         src_checkerboard_cur_y++;
                     }
                     break;
@@ -4781,7 +5296,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
                                 uint32_t color = tig_color_mul(plt->colors[*src_pixels], *mask);
                                 *(uint32_t*)dst_pixels = tig_color_blend_alpha(color,
                                     *(uint32_t*)dst_pixels,
-                                    tig_color_rgb_to_grayscale(color));
+                                    art_blit_gray_level(color));
                             }
                             src_pixels += src_step;
                             dst_pixels += 4;
@@ -4922,7 +5437,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
                         src_pixels += src_pitch;
                         dst_pixels += dst_skip;
 
-                        src_checkerboard_cur_x = src_rect.x;
+                        src_checkerboard_cur_x = src_checkerboard_start_x;
                         src_checkerboard_cur_y++;
                     }
                     break;
@@ -4994,31 +5509,31 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
             int bl_g = tig_color_get_green(blit_info->field_14[3]);
             int bl_b = tig_color_get_blue(blit_info->field_14[3]);
 
-            float vert_start_step_r = (float)(bl_r - tl_r) / blit_info->field_18->height;
-            float vert_start_r = vert_start_step_r * (src_rect.y - blit_info->field_18->y) + tl_r;
-            float vert_end_step_r = (float)(br_r - tr_r) / blit_info->field_18->height;
-            float vert_end_r = vert_end_step_r * (src_rect.y - blit_info->field_18->y) + tr_r;
+            float vert_start_step_r = (float)(bl_r - tl_r) / blit_info->lerp_rect->height;
+            float vert_start_r = vert_start_step_r * (src_rect.y - blit_info->lerp_rect->y) + tl_r;
+            float vert_end_step_r = (float)(br_r - tr_r) / blit_info->lerp_rect->height;
+            float vert_end_r = vert_end_step_r * (src_rect.y - blit_info->lerp_rect->y) + tr_r;
 
-            float vert_start_step_g = (float)(bl_g - tl_g) / blit_info->field_18->height;
-            float vert_start_g = vert_start_step_g * (src_rect.y - blit_info->field_18->y) + tl_g;
-            float vert_end_step_g = (float)(br_g - tr_g) / blit_info->field_18->height;
-            float vert_end_g = vert_end_step_g * (src_rect.y - blit_info->field_18->y) + tr_g;
+            float vert_start_step_g = (float)(bl_g - tl_g) / blit_info->lerp_rect->height;
+            float vert_start_g = vert_start_step_g * (src_rect.y - blit_info->lerp_rect->y) + tl_g;
+            float vert_end_step_g = (float)(br_g - tr_g) / blit_info->lerp_rect->height;
+            float vert_end_g = vert_end_step_g * (src_rect.y - blit_info->lerp_rect->y) + tr_g;
 
-            float vert_start_step_b = (float)(bl_b - tl_b) / blit_info->field_18->height;
-            float vert_start_b = vert_start_step_b * (src_rect.y - blit_info->field_18->y) + tl_b;
-            float vert_end_step_b = (float)(br_b - tr_b) / blit_info->field_18->height;
-            float vert_end_b = vert_end_step_b * (src_rect.y - blit_info->field_18->y) + tr_b;
+            float vert_start_step_b = (float)(bl_b - tl_b) / blit_info->lerp_rect->height;
+            float vert_start_b = vert_start_step_b * (src_rect.y - blit_info->lerp_rect->y) + tl_b;
+            float vert_end_step_b = (float)(br_b - tr_b) / blit_info->lerp_rect->height;
+            float vert_end_b = vert_end_step_b * (src_rect.y - blit_info->lerp_rect->y) + tr_b;
 
             switch (tig_art_bits_per_pixel) {
             case 32:
                 for (y = 0; y < dst_rect.height; y++) {
-                    float hor_step_r = (vert_end_r - vert_start_r) / blit_info->field_18->width;
-                    float hor_step_g = (vert_end_g - vert_start_g) / blit_info->field_18->width;
-                    float hor_step_b = (vert_end_b - vert_start_b) / blit_info->field_18->width;
+                    float hor_step_r = (vert_end_r - vert_start_r) / blit_info->lerp_rect->width;
+                    float hor_step_g = (vert_end_g - vert_start_g) / blit_info->lerp_rect->width;
+                    float hor_step_b = (vert_end_b - vert_start_b) / blit_info->lerp_rect->width;
 
-                    float r = vert_start_r + hor_step_r * (src_rect.x - blit_info->field_18->x);
-                    float g = vert_start_g + hor_step_g * (src_rect.x - blit_info->field_18->x);
-                    float b = vert_start_b + hor_step_b * (src_rect.x - blit_info->field_18->x);
+                    float r = vert_start_r + hor_step_r * (src_rect.x - blit_info->lerp_rect->x);
+                    float g = vert_start_g + hor_step_g * (src_rect.x - blit_info->lerp_rect->x);
+                    float b = vert_start_b + hor_step_b * (src_rect.x - blit_info->lerp_rect->x);
 
                     for (x = 0; x < dst_rect.width; x++) {
                         if (*src_pixels != 0) {
@@ -5112,7 +5627,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
                             if (*src_pixels != 0) {
                                 *(uint32_t*)dst_pixels = tig_color_blend_alpha(plt->colors[*src_pixels],
                                     *(uint32_t*)dst_pixels,
-                                    tig_color_rgb_to_grayscale(plt->colors[*src_pixels]));
+                                    art_blit_gray_level(plt->colors[*src_pixels]));
                             }
                             src_pixels += src_step;
                             dst_pixels += 4;
@@ -5233,7 +5748,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
                         src_pixels += src_pitch;
                         dst_pixels += dst_skip;
 
-                        src_checkerboard_cur_x = src_rect.x;
+                        src_checkerboard_cur_x = src_checkerboard_start_x;
                         src_checkerboard_cur_y++;
                     }
                     break;
@@ -5289,7 +5804,7 @@ int art_blit(int cache_entry_index, TigArtBlitInfo* blit_info)
 }
 
 // 0x51AA90
-int sub_51AA90(tig_art_id_t art_id)
+int tig_art_cache_entry_index_get(tig_art_id_t art_id)
 {
     char path[TIG_MAX_PATH];
     int cache_entry_index;
@@ -5359,7 +5874,7 @@ void tig_art_cache_check_fullness(void)
         tgt = (art_size_t)((double)tig_art_total_video_memory * tig_art_cache_video_memory_fullness);
 
         // Sort cache entries by last access time, earliest first.
-        qsort(tig_art_cache_entries,
+        tig_qsort(tig_art_cache_entries,
             tig_art_cache_entries_length,
             sizeof(TigArtCacheEntry),
             tig_art_cache_entry_compare_time);
@@ -5385,7 +5900,7 @@ void tig_art_cache_check_fullness(void)
         tgt = (art_size_t)((double)tig_art_total_system_memory * 0.3f);
 
         // Sort cache entries by last access time, earliest first.
-        qsort(tig_art_cache_entries,
+        tig_qsort(tig_art_cache_entries,
             tig_art_cache_entries_length,
             sizeof(TigArtCacheEntry),
             tig_art_cache_entry_compare_time);
@@ -5423,7 +5938,7 @@ void tig_art_cache_check_fullness(void)
 
     // Sort back cache entries by name (as `tig_art_cache_find` uses binary
     // search by name).
-    qsort(tig_art_cache_entries,
+    tig_qsort(tig_art_cache_entries,
         tig_art_cache_entries_length,
         sizeof(TigArtCacheEntry),
         tig_art_cache_entry_compare_name);
@@ -5566,7 +6081,7 @@ bool tig_art_cache_entry_load(tig_art_id_t art_id, const char* path, int cache_e
     memset(art, 0, sizeof(TigArtCacheEntry));
     strcpy(art->path, path);
 
-    rc = sub_51B710(art_id,
+    rc = tig_art_file_read(art_id,
         path,
         &(art->hdr),
         art->palette_tbl,
@@ -5638,7 +6153,7 @@ void tig_art_cache_entry_unload(int cache_entry_index)
     tig_art_available_system_memory += cache_entry->system_memory_usage;
     tig_art_available_video_memory += cache_entry->video_memory_usage;
 
-    sub_51B650(cache_entry_index);
+    tig_art_cache_entry_video_buffers_free(cache_entry_index);
 
     type = tig_art_type(cache_entry->art_id);
 
@@ -5690,7 +6205,7 @@ void art_invalidate(int cache_entry_index)
 }
 
 // 0x51B650
-void sub_51B650(int cache_entry_index)
+void tig_art_cache_entry_video_buffers_free(int cache_entry_index)
 {
     TigArtCacheEntry* art;
     int num_frames;
@@ -5720,8 +6235,49 @@ void sub_51B650(int cache_entry_index)
     }
 }
 
+// CE (card HW1): one RLE-encoded frame, `src_size` encoded bytes into a frame
+// of `dst_size` pixels. A header byte's low 7 bits are a length; with the top
+// bit set that many literal pixels follow, otherwise one colour fills them.
+// This is the original's loop over a buffer instead of the stream. Answers
+// the pixels written, which the next frame starts after, as the original's
+// pointer does; -1 when a run passes the frame or the encoded bytes (a
+// malformed file, which the stream read on into the next frame).
+int tig_art_rle_decode(const uint8_t* src, int src_size, uint8_t* dst, int dst_size)
+{
+    const uint8_t* src_end = src + src_size;
+    uint8_t* dst_start = dst;
+    const uint8_t* dst_end = dst + dst_size;
+    int len;
+
+    while (src < src_end) {
+        len = *src & 0x7F;
+        // FIX: the frame's pixel area bounds every run. The loop was bounded
+        // by `data_size` alone - the number of encoded bytes - so a run that
+        // overshot the frame wrote past the allocation (review 2026-10-22,
+        // finding 4).
+        if (len > dst_end - dst) {
+            return -1;
+        }
+        if ((*src++ & 0x80) != 0) {
+            if (len > src_end - src) {
+                return -1;
+            }
+            memcpy(dst, src, len);
+            src += len;
+        } else {
+            if (src == src_end) {
+                return -1;
+            }
+            memset(dst, *src++, len);
+        }
+        dst += len;
+    }
+
+    return (int)(dst - dst_start);
+}
+
 // 0x51B710
-int sub_51B710(tig_art_id_t art_id, const char* filename, TigArtHeader* hdr, TigPalette** palette_tbl, int a5, art_size_t* size_ptr)
+int tig_art_file_read(tig_art_id_t art_id, const char* filename, TigArtHeader* hdr, TigPalette** palette_tbl, int a5, art_size_t* size_ptr)
 {
     TigFile* stream;
     int rotation;
@@ -5762,9 +6318,13 @@ int sub_51B710(tig_art_id_t art_id, const char* filename, TigArtHeader* hdr, Tig
         return TIG_ERR_GENERIC;
     }
 
+    // FIX (porting bug #350): the palette-only read fails when the file lacks
+    // the requested palette (0x51b7d3-0x51b7d9), and touches no other palette
+    // (0x51b876 jumps past the adjust); CE failed when it was present and
+    // adjusted the others. Latent: CE has no palette-only caller.
     if (a5) {
         current_palette_index = tig_art_id_palette_get(art_id);
-        if (hdr->palette_tbl[current_palette_index] != NULL) {
+        if (hdr->palette_tbl[current_palette_index] == NULL) {
             tig_file_fclose(stream);
             return TIG_ERR_GENERIC;
         }
@@ -5780,7 +6340,7 @@ int sub_51B710(tig_art_id_t art_id, const char* filename, TigArtHeader* hdr, Tig
     for (palette = 0; palette < MAX_PALETTES; palette++) {
         if (saved_palette_tbl[palette] != NULL) {
             if (tig_file_fread(temp_palette_entries, sizeof(uint32_t), 256, stream) != 256) {
-                sub_51BE50(stream, hdr, palette_tbl);
+                tig_art_load_cleanup(stream, hdr, palette_tbl);
                 return TIG_ERR_GENERIC;
             }
 
@@ -5801,20 +6361,20 @@ int sub_51B710(tig_art_id_t art_id, const char* filename, TigArtHeader* hdr, Tig
                 for (index = 0; index < 256; index++) {
                     hdr->palette_tbl[palette]->colors[index] = tig_color_index_of(temp_palette_entries[index]);
                 }
-            }
 
-            sub_505000(art_id, hdr->palette_tbl[palette], palette_tbl[palette]);
+                tig_art_palette_adjust(art_id, hdr->palette_tbl[palette], palette_tbl[palette]);
+            }
         }
     }
 
-    num_rotations = sub_51BE30(hdr);
+    num_rotations = tig_art_header_num_rotations(hdr);
 
     for (rotation = 0; rotation < num_rotations; rotation++) {
         hdr->frames_tbl[rotation] = (TigArtFileFrameData*)MALLOC(sizeof(TigArtFileFrameData) * hdr->num_frames);
         *size_ptr += sizeof(TigArtFileFrameData) * hdr->num_frames;
 
         if (tig_file_fread(hdr->frames_tbl[rotation], sizeof(TigArtFileFrameData), hdr->num_frames, stream) != (size_t)hdr->num_frames) {
-            sub_51BE50(stream, hdr, palette_tbl);
+            tig_art_load_cleanup(stream, hdr, palette_tbl);
             return TIG_ERR_GENERIC;
         }
     }
@@ -5824,9 +6384,21 @@ int sub_51B710(tig_art_id_t art_id, const char* filename, TigArtHeader* hdr, Tig
         art_size_t total_size;
 
         // Calculate total size of pixels data.
+        //
+        // FIX: a frame's dimensions come out of the file; a negative one, or a
+        // product past `int`, sized the allocation wrongly for the decoder
+        // below (review 2026-10-22, finding 4).
         total_size = 0;
         for (frame = 0; frame < hdr->num_frames; ++frame) {
-            total_size += hdr->frames_tbl[index][frame].width * hdr->frames_tbl[index][frame].height;
+            int width = hdr->frames_tbl[index][frame].width;
+            int height = hdr->frames_tbl[index][frame].height;
+            if (width < 0 || height < 0
+                || (width != 0 && height > INT_MAX / width)
+                || total_size > INT_MAX - width * height) {
+                tig_art_load_cleanup(stream, hdr, palette_tbl);
+                return TIG_ERR_GENERIC;
+            }
+            total_size += width * height;
         }
 
         // Allocate appropriate memory.
@@ -5842,41 +6414,39 @@ int sub_51B710(tig_art_id_t art_id, const char* filename, TigArtHeader* hdr, Tig
             if (hdr->frames_tbl[index][frame].data_size == hdr->frames_tbl[index][frame].width * hdr->frames_tbl[index][frame].height) {
                 // Pixels are not compressed, read everything in one go.
                 if (tig_file_fread(bytes, 1, hdr->frames_tbl[index][frame].data_size, stream) != (size_t)hdr->frames_tbl[index][frame].data_size) {
-                    sub_51BE50(stream, hdr, palette_tbl);
+                    tig_art_load_cleanup(stream, hdr, palette_tbl);
                     return TIG_ERR_GENERIC;
                 }
                 bytes += hdr->frames_tbl[index][frame].data_size;
             } else if (hdr->frames_tbl[index][frame].data_size > 0) {
                 // Pixels are RLE-encoded.
-                uint8_t value;
-                uint8_t color;
-                int len;
-                int cnt = 0;
+                //
+                // CE (card HW1): the frame's encoded bytes are read in one call
+                // and decoded from memory. The original reads every run header
+                // and fill colour with its own 1-byte `fread` (0x51BB16,
+                // 0x51BB43), and from a compressed archive each of those is a
+                // call into zlib: tens of thousands for one animation, on the
+                // frame that first draws it.
+                int data_size = hdr->frames_tbl[index][frame].data_size;
+                int written;
 
-                while (cnt < hdr->frames_tbl[index][frame].data_size) {
-                    if (tig_file_fread(&value, 1, 1, stream) != 1) {
-                        sub_51BE50(stream, hdr, palette_tbl);
-                        return TIG_ERR_GENERIC;
-                    }
-
-                    len = value & 0x7F;
-                    if ((value & 0x80) != 0) {
-                        if (tig_file_fread(bytes, 1, len, stream) != (size_t)len) {
-                            sub_51BE50(stream, hdr, palette_tbl);
-                            return TIG_ERR_GENERIC;
-                        }
-                        cnt += 1 + len;
-                    } else {
-                        if (tig_file_fread(&color, 1, 1, stream) != 1) {
-                            sub_51BE50(stream, hdr, palette_tbl);
-                            return TIG_ERR_GENERIC;
-                        }
-
-                        memset(bytes, color, len);
-                        cnt += 2;
-                    }
-                    bytes += len;
+                if (data_size > tig_art_rle_capacity) {
+                    tig_art_rle_capacity = data_size;
+                    tig_art_rle_buffer = (uint8_t*)REALLOC(tig_art_rle_buffer, tig_art_rle_capacity);
                 }
+                if (tig_file_fread(tig_art_rle_buffer, 1, data_size, stream) != (size_t)data_size) {
+                    tig_art_load_cleanup(stream, hdr, palette_tbl);
+                    return TIG_ERR_GENERIC;
+                }
+                written = tig_art_rle_decode(tig_art_rle_buffer,
+                    data_size,
+                    bytes,
+                    hdr->frames_tbl[index][frame].width * hdr->frames_tbl[index][frame].height);
+                if (written < 0) {
+                    tig_art_load_cleanup(stream, hdr, palette_tbl);
+                    return TIG_ERR_GENERIC;
+                }
+                bytes += written;
             }
         }
     }
@@ -5899,6 +6469,9 @@ int sub_51B710(tig_art_id_t art_id, const char* filename, TigArtHeader* hdr, Tig
                     FREE(hdr->pixels_tbl[1 + index]);
                     hdr->pixels_tbl[1 + index] = hdr->pixels_tbl[0];
 
+                    // FIX (porting bug #349): the freed frame table's size comes off
+                    // the count too (0x51bdaa-0x51bdbf); CE kept counting it.
+                    *size_ptr -= sizeof(TigArtFileFrameData) * hdr->num_frames;
                     FREE(hdr->frames_tbl[1 + index]);
                     hdr->frames_tbl[1 + index] = hdr->frames_tbl[0];
                 }
@@ -5911,13 +6484,13 @@ int sub_51B710(tig_art_id_t art_id, const char* filename, TigArtHeader* hdr, Tig
 }
 
 // 0x51BE30
-int sub_51BE30(TigArtHeader* hdr)
+int tig_art_header_num_rotations(TigArtHeader* hdr)
 {
     return (hdr->flags & TIG_ART_0x01) != 0 ? 1 : MAX_ROTATIONS;
 }
 
 // 0x51BE50
-void sub_51BE50(TigFile* stream, TigArtHeader* hdr, TigPalette** palette_tbl)
+void tig_art_load_cleanup(TigFile* stream, TigArtHeader* hdr, TigPalette** palette_tbl)
 {
     int palette;
 
@@ -5925,7 +6498,7 @@ void sub_51BE50(TigFile* stream, TigArtHeader* hdr, TigPalette** palette_tbl)
         tig_file_fclose(stream);
     }
 
-    sub_51BF20(hdr);
+    tig_art_header_pixels_free(hdr);
 
     for (palette = 0; palette < MAX_PALETTES; ++palette) {
         if (hdr->palette_tbl[palette] != NULL) {
@@ -5939,12 +6512,12 @@ void sub_51BE50(TigFile* stream, TigArtHeader* hdr, TigPalette** palette_tbl)
 }
 
 // 0x51BF20
-void sub_51BF20(TigArtHeader* hdr)
+void tig_art_header_pixels_free(TigArtHeader* hdr)
 {
     int num_rotations;
     int rotation;
 
-    num_rotations = sub_51BE30(hdr);
+    num_rotations = tig_art_header_num_rotations(hdr);
     for (rotation = 0; rotation < num_rotations; rotation++) {
         if (hdr->pixels_tbl[rotation] != NULL) {
             FREE(hdr->pixels_tbl[rotation]);
@@ -5965,6 +6538,31 @@ bool art_read_header(TigArtHeader* hdr, TigFile* stream)
     if (tig_file_fread(&(hdr->bpp), sizeof(hdr->bpp), 1, stream) != 1) return false;
 
     // Read palette table, non-zero value indicates presence of palette entries.
+    //
+    // NOTE: What is on disk here is Troika's *leftover in-memory pointers* -
+    // the art tool serialised uninitialised pointer tables. It is not just
+    // this one: `palette_tbl` (+0x0C, 4), `frames_tbl` (+0x24, 8) and
+    // `pixels_tbl` (+0x64, 8) are all written out, twenty dwords per file.
+    //
+    // Measured 2026-08-23 over 1,200 shipped `.art` files from
+    // `arcanum1.dat`, and the spread of each is what shows they are
+    // allocations rather than data: `palette_tbl` takes 17 distinct non-zero
+    // values (`0x12fb74`, Win32 main-thread stack, in 3,772 slots),
+    // `frames_tbl` 236, and `pixels_tbl` **2,570** - palettes came from a
+    // small reused pool, pixel buffers were allocated per file. This is the
+    // fifth instance of the "reserved N, wrote M, serialised N" class, and
+    // the first found in Troika's shipped *assets* rather than in a save.
+    // `MODDING-NOTES.md` quirk 22 has what it means for a tool.
+    //
+    // Treating them as booleans is therefore correct and is what the original
+    // does. The hazard is that they are also *stored* as `TigPalette*`, and
+    // `tig_art_load_cleanup` frees any non-NULL entry. That is safe only
+    // because `tig_art_file_read` moves them into `saved_palette_tbl` and
+    // NULLs `hdr->palette_tbl` before any cleanup path can run, and because
+    // the two early returns between here and there return directly rather
+    // than through cleanup. **Both are load-bearing.** Routing either of
+    // those early returns through `tig_art_load_cleanup` - which looks like
+    // tidying - would free a 2001-era Windows address.
     for (idx = 0; idx < MAX_PALETTES; idx++) {
         if (tig_file_fread(&(value), sizeof(value), 1, stream) != 1) return false;
         hdr->palette_tbl[idx] = (TigPalette*)(intptr_t)value;
@@ -5972,6 +6570,12 @@ bool art_read_header(TigArtHeader* hdr, TigFile* stream)
 
     if (tig_file_fread(&(hdr->action_frame), sizeof(hdr->action_frame), 1, stream) != 1) return false;
     if (tig_file_fread(&(hdr->num_frames), sizeof(hdr->num_frames), 1, stream) != 1) return false;
+
+    // FIX: the count sizes the frame tables `tig_art_file_read` allocates and
+    // then reads, so a negative or absurd one wrote through NULL or past the
+    // block (review 2026-10-31, finding 5). The shipped art tops out at 639
+    // frames (`art/facade/tullatower-05.art`, of 15,638 files).
+    if (hdr->num_frames < 0 || hdr->num_frames > 0xFFFF) return false;
 
     // Skip frames table, actual values are ignored.
     if (tig_file_fseek(stream, 4 * MAX_ROTATIONS, SEEK_CUR) != 0) return false;

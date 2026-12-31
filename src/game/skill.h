@@ -5,6 +5,11 @@
 #include "game/obj.h"
 #include "game/object.h"
 
+// Order verified against the original's keyword table at 0x5B6FF4: bs_bow,
+// bs_dodge, bs_melee, bs_throwing, bs_backstab, bs_pick_pocket, bs_prowling,
+// bs_spot_trap, bs_gambling, bs_haggle, bs_heal, bs_persuasion - identical to
+// the enum below. Positional, so the order matters: it indexes
+// `basic_skill_stats` (0x5B6F04) and the critter's skill array.
 typedef enum BasicSkill {
     BASIC_SKILL_BOW,
     BASIC_SKILL_DODGE,
@@ -23,6 +28,8 @@ typedef enum BasicSkill {
 
 #define IS_BASIC_SKILL_VALID(bs) ((bs) >= 0 && (bs) < BASIC_SKILL_COUNT)
 
+// Order verified against the keyword table at 0x5B7024: ts_repair, ts_firearms,
+// ts_pick_lock, ts_disarm_trap.
 typedef enum TechSkill {
     TECH_SKILL_REPAIR,
     TECH_SKILL_FIREARMS,
@@ -57,6 +64,11 @@ typedef enum Skill {
 #define GET_BASIC_SKILL(sk) (sk)
 #define GET_TECH_SKILL(sk) ((sk) - BASIC_SKILL_COUNT)
 
+// Order verified against the keyword table at 0x5B7034: st_untrained,
+// st_beginner, st_expert, st_master.
+//
+// NOTE for modding: Troika's keyword for `TRAINING_APPRENTICE` is
+// **st_beginner**.
 typedef enum Training {
     TRAINING_NONE,
     TRAINING_APPRENTICE,
@@ -120,10 +132,10 @@ typedef struct SkillCallbacks {
     | SKILL_INVOCATION_MAGIC_TECH_PENALTY)
 
 typedef struct SkillInvocation {
-    /* 0000 */ FollowerInfo source;
-    /* 0030 */ FollowerInfo target;
+    /* 0000 */ ObjectRef source;
+    /* 0030 */ ObjectRef target;
     /* 0060 */ int64_t target_loc;
-    /* 0068 */ FollowerInfo item;
+    /* 0068 */ ObjectRef item;
     /* 0098 */ unsigned int flags;
     /* 009C */ int skill;
     /* 00A0 */ int modifier;
@@ -154,8 +166,11 @@ int basic_skill_cost_inc(int64_t obj, int bs);
 int basic_skill_cost_dec(int64_t obj, int bs);
 int basic_skill_stat(int bs);
 int basic_skill_min_stat_level_required(int skill_level);
-int sub_4C6510(int64_t obj);
+int max_skill_for_stat_level(int stat_level);
+int skill_melee_damage_percent_get(int64_t obj);
 int skill_gambling_max_item_cost(int64_t obj);
+int skill_more_criticals(int skill, int chance);
+int skill_gambling_random_roll(void);
 int tech_skill_base(int64_t obj, int ts);
 int tech_skill_level(int64_t obj, int ts);
 int tech_skill_points_get(int64_t obj, int ts);
@@ -165,6 +180,10 @@ int tech_skill_training_set(int64_t obj, int ts, int training);
 char* tech_skill_name(int ts);
 char* tech_skill_description(int ts);
 int training_min_skill_level_required(int training);
+// CE (`backstab rules`; zsogg, 2026-10-28). Pure: the least critical bonus a
+// full backstab at Backstab `level` gives - 8 from level 4 (one point), 14 from
+// level 8 (two points), else none.
+int skill_backstab_crit_floor(int level);
 char* training_name(int training);
 int tech_skill_money(int ts, int skill_level, int training);
 int tech_skill_effectiveness(int64_t obj, int ts, int64_t target_obj);
@@ -178,6 +197,9 @@ bool skill_steal_item(int64_t obj, int64_t target_obj, int64_t item_obj);
 bool skill_plant_item(int64_t obj, int64_t target_obj, int64_t item_obj);
 bool skill_disarm_trap(int64_t obj, int a2, int64_t target_obj);
 void skill_invocation_init(SkillInvocation* skill_invocation);
+// Card DG1, under `dodge rules`: the attacking weapon's DodgeShare for the
+// next Dodge roll, which uses it once and goes back to 100.
+void skill_dodge_share_set(int share);
 bool skill_invocation_recover(SkillInvocation* skill_invocation);
 bool skill_invocation_run(SkillInvocation* skill_invocation);
 int skill_invocation_difficulty(SkillInvocation* skill_invocation);

@@ -56,8 +56,9 @@ int item_effective_power(int64_t item_obj, int64_t parent_obj);
 int item_magic_tech_complexity(int64_t item_obj);
 int item_effective_power_ratio(int64_t item_obj, int64_t owner_obj);
 int item_adjust_magic(int64_t item_obj, int64_t owner_obj, int value);
-int sub_461620(int64_t item_obj, int64_t owner_obj, int64_t a3);
+int item_adjust_magic_target(int64_t item_obj, int64_t owner_obj, int64_t a3);
 int item_aptitude_crit_failure_chance(int64_t item_obj, int64_t owner_obj);
+int item_aptitude_cut(int strength);
 void item_inv_icon_size(int64_t item_id, int* width, int* height);
 bool item_transfer(int64_t item_obj, int64_t critter_obj);
 bool item_transfer_ex(int64_t item_obj, int64_t critter_obj, int inventory_location);
@@ -65,41 +66,64 @@ bool item_drop(int64_t item_obj);
 bool item_drop_nearby(int64_t item_obj);
 bool item_drop_ex(int64_t item_obj, int distance);
 int item_worth(int64_t item_id);
-bool sub_461F60(int64_t item_id);
+bool item_is_worthless(int64_t item_id);
 int item_cost(int64_t item_obj, int64_t seller_obj, int64_t buyer_obj, bool a4);
 int item_throwing_distance(int64_t item_obj, int64_t critter_obj);
 void item_damage_min_max(int64_t item_obj, int damage_type, int* min_damage, int* max_damage);
-int sub_462410(int64_t item_id, int* quantity_field_ptr);
+int item_stack_fields_get(int64_t item_id, int* quantity_field_ptr);
 int64_t item_find_by_name(int64_t obj, int name);
-int64_t sub_462540(int64_t parent_obj, int64_t item_prototype_obj, unsigned int flags);
+int64_t item_find_by_proto(int64_t parent_obj, int64_t item_prototype_obj, unsigned int flags);
 int64_t item_find_first_of_type(int64_t obj, int type);
 int64_t item_find_first_generic(int64_t obj, unsigned int flags);
 int64_t item_find_first(int64_t obj);
 int item_list_get(int64_t parent_obj, int64_t** items_ptr);
 void item_list_free(int64_t* list);
 int64_t item_find_first_matching_prototype(int64_t parent_obj, int64_t existing_item_obj);
-int64_t sub_462A30(int64_t obj, int64_t a2);
+int64_t item_find_hotkeyed_of_prototype(int64_t obj, int64_t a2);
 int item_count_items_matching_prototype(int64_t obj, int64_t a2);
-int sub_462C30(int64_t a1, int64_t a2);
+int item_check_usable(int64_t a1, int64_t a2);
 void item_use_on_obj(int64_t source_obj, int64_t item_obj, int64_t target_obj);
 void item_use_on_loc(int64_t obj, int64_t item_obj, int64_t target_loc);
+
+// CE (`real time restoratives`; zsogg, 2026-10-13): in real time a restorative
+// is drunk or applied standing still for its turn-based cost, and takes effect
+// when that time has passed. One used while the critter is still recovering
+// waits, and starts the moment it is ready. A step, or turn-based beginning,
+// cancels it and the item is kept. The real-time budget calls these.
+bool item_restorative_pending(int64_t obj);
+void item_restorative_ready(int64_t obj);
+void item_restorative_done(int64_t obj, bool completed);
+void item_restorative_forget_all(void);
 int item_get_keys(int64_t obj, int* key_ids);
-bool sub_463370(int64_t obj, int key_id);
-bool sub_463540(int64_t container_obj);
-void sub_463630(int64_t obj);
-void sub_463730(int64_t obj, bool a2);
-void sub_463860(int64_t obj, bool a2);
-void sub_4639E0(int64_t obj, bool a2);
-void sub_463B30(int64_t obj, bool a2);
-void sub_463C60(int64_t obj);
-void sub_463E20(int64_t obj);
-void sub_4640C0(int64_t obj);
+bool item_party_has_key(int64_t obj, int key_id);
+bool item_junk_pile_collapse(int64_t container_obj);
+// Five ways to empty an inventory, differing only in which items survive. In
+// the four that take one, `a2` picks how a surviving item reaches the ground:
+// true scatters it with `item_drop_at_loc`, false places it with
+// `object_drop`. Every caller in the tree passes true except the two that wipe
+// an inventory before refilling it.
+//
+// NOTE: Four of the five carry the same "...associatednum field on poop"
+// debug message, copied along with the code, so it names none of them.
+void item_inventory_mark_summoned(int64_t obj);
+void item_inventory_drop_all(int64_t obj, bool a2);
+// Drops everything, then destroys what was summoned or `OIF_NO_DISPLAY`, so
+// only lootable items are left behind. Used when a corpse decays.
+void item_inventory_drop_all_except_summoned(int64_t obj, bool a2);
+// Drops only `OF_INVULNERABLE` items - the ones that must outlive their owner -
+// and leaves the rest to be destroyed with it. Junk piles are skipped.
+void item_inventory_drop_invulnerable(int64_t obj, bool a2);
+// Destroys the whole inventory. `a2` spares `OIF_PERSISTENT` items.
+void item_inventory_destroy_all(int64_t obj, bool a2);
+void item_inventory_restock(int64_t obj);
+void item_inventory_restock_contents(int64_t obj);
+void item_inventory_respawn_schedule(int64_t obj);
 bool npc_respawn_timevent_process(TimeEvent* timeevent);
 int item_inventory_source(int64_t obj);
-bool sub_4642C0(int64_t obj, int64_t item_obj);
+bool item_inventory_contains(int64_t obj, int64_t item_obj);
 bool item_is_identified(int64_t obj);
 void item_identify_all(int64_t obj);
-void sub_464470(int64_t obj, int* a2, int* a3);
+void item_inventory_reparent(int64_t obj, int* a2, int* a3);
 int item_total_attack(int64_t critter_obj);
 int item_total_defence(int64_t critter_obj);
 int item_gold_get(int64_t obj);
@@ -107,16 +131,32 @@ bool item_gold_transfer(int64_t from_obj, int64_t to_obj, int qty, int64_t gold_
 int64_t item_gold_create(int amount, int64_t loc);
 int64_t item_wield_get(int64_t obj, int inventory_location);
 bool item_wield_set(int64_t item_obj, int inventory_location);
-bool sub_464C50(int64_t obj, int inventory_location);
-bool sub_464C80(int64_t item_obj);
-int sub_464D20(int64_t a1, int a2, int64_t a3);
-tig_art_id_t sub_465020(int64_t obj);
+bool item_unequip_location(int64_t obj, int inventory_location);
+bool item_unequip(int64_t item_obj);
+int item_check_wield(int64_t a1, int a2, int64_t a3);
+tig_art_id_t item_wield_art_id(int64_t obj);
 void item_wield_best(int64_t critter_obj, int inventory_location, int64_t target_obj);
+// CE: combat AI AI-6 F3. Whether the best weapon that reaches the target wins
+// over the best overall: always in stock; under `ai armor aware` only with a
+// positive score, i.e. a wielder trained with it. Pure.
+bool item_reaching_weapon_wins(bool armor_aware, int reaching_worth);
+// CE (combat AI, 2026-10-05): under `ai armor aware`, in turn-based, an NPC's
+// weapon must cost no more to attack with than a whole turn grants; an NPC
+// short of AP loses its turn (quirk 57). Shared by `item_wield_best`'s choice
+// and a follower's keeping of what it holds.
+bool item_weapon_affordable(bool armor_aware, bool turn_based, int attack_cost, int turn_points);
+// CE: combat AI AI-6 F3 (review 2026-11-08, weapons-4). Whether a weapon its
+// wielder scores `worth` with, at `effectiveness` (-1 untrained), can hurt the
+// target: trained and scoring above 0 - except a phantom, which any trained
+// weapon hurts by its criticals and on-hit spells. Under `follower conduct`
+// and `ai armor aware`, a follower holding one that cannot is chosen for
+// again, and gives it up only for one that can. Pure.
+bool item_weapon_hurts(int effectiveness, int worth, bool phantom);
 void item_wield_best_all(int64_t critter_obj, int64_t target_obj);
 void item_rewield(int64_t obj);
 bool item_in_rewield(void);
 int item_location_get(int64_t obj);
-int64_t sub_465690(int64_t obj, int inventory_location);
+int64_t item_inventory_find_in_location(int64_t obj, int inventory_location);
 void item_location_set(int64_t obj, int location);
 const char* ammunition_type_get_name(int ammo_type);
 int item_ammo_quantity_get(int64_t obj, int ammo_type);
@@ -138,14 +178,14 @@ bool item_inventory_slots_has_room_for(int64_t item_obj, int64_t parent_obj, int
 int item_find_free_inv_loc_for_insertion(int64_t item_obj, int64_t parent_obj);
 int item_check_insert(int64_t item_obj, int64_t parent_obj, int* inventory_location_ptr);
 void item_insert(int64_t item_obj, int64_t parent_obj, int inventory_location);
-void sub_466D60(int64_t obj);
+void item_notify_inventory_changed(int64_t obj);
 int item_check_remove(int64_t obj);
 void item_remove(int64_t item_obj);
-void sub_466E50(int64_t obj, int64_t loc);
+void item_drop_at_loc(int64_t obj, int64_t loc);
 void item_arrange_inventory(int64_t parent_obj, bool vertical);
 void item_error_msg(int64_t obj, int reason);
 void item_perform_identify_service(int64_t item_obj, int64_t npc_obj, int64_t pc_obj, int cost);
-void sub_467520(int64_t obj);
+void item_drop_hotkeyed_items(int64_t obj);
 bool item_decay_timeevent_process(TimeEvent* timeevent);
 bool item_can_decay(int64_t obj);
 void item_force_remove(int64_t item_obj, int64_t parent_obj);

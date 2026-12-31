@@ -4,26 +4,27 @@
 
 #include "game/a_name.h"
 #include "game/mes.h"
+#include "game/uap.h"
 
 static void name_missing_art_init(void);
 static bool name_missing_art_load(void);
 static bool name_missing_art_save(void);
-static int sub_41D390(void);
+static int name_missing_art_count(void);
 static void fix_missing_art(int num, int cnt, unsigned int* missing, int* anim_ptr, int* weapon_ptr);
-static tig_art_id_t sub_41DFC0(int type, int* extra);
-static tig_art_id_t sub_41E200(tig_art_id_t art_id);
-static int sub_41E960(int a1);
-static bool sub_41F190(TigMessage* msg);
-static void sub_41F240(void);
+static tig_art_id_t name_art_id_first(int type, int* extra);
+static tig_art_id_t name_art_id_next(tig_art_id_t art_id);
+static tig_art_id_t name_art_id_prev(tig_art_id_t art_id);
+static bool name_art_browser_message_filter(TigMessage* msg);
+static void name_art_browser_refresh(void);
 
 // 0x5A1064
-static const char* off_5A1064 = "art";
+static const char* name_art_dir = "art";
 
 // 0x5A1068
-static const char* off_5A1068 = "art\\missing.dat";
+static const char* name_missing_art_path = "art\\missing.dat";
 
 // 0x5A106C
-static int dword_5A106C[] = {
+static int name_check_bits[] = {
     1,
     2,
     4,
@@ -92,7 +93,7 @@ static TigArtWeaponType name_check_weapons[] = {
 };
 
 // 0x5A1150
-static TigArtAnim dword_5A1150[] = {
+static TigArtAnim name_check_fallback_anims[] = {
     TIG_ART_ANIM_WALK,
     TIG_ART_ANIM_WALK,
     TIG_ART_ANIM_STAND,
@@ -217,20 +218,33 @@ static bool name_initialized;
 // 0x5D5624
 static bool name_missing_art_initialized;
 
+// State of the modal art browser `name_art_browser_run` runs: it creates a window, spins
+// its own message loop until `name_browser_result` leaves 0 (RETURN sets 1,
+// ESC sets -1), then destroys the window and returns
+// `name_browser_selection` through its third argument. A/Z step the selection.
+//
+// Globals rather than locals for the usual reason - the message filter is a
+// separate callback with no user data, so the loop's state has to be reachable
+// from outside the frame that owns it. Fifth instance of that shape in the
+// tree, after magictech, anim_private, light and obj.c.
+//
 // 0x739E48
-static tig_window_handle_t dword_739E48;
+static tig_window_handle_t name_browser_window;
 
 // 0x739E4C
-static int dword_739E4C;
+static int name_browser_result;
 
 // 0x739E50
-static int* dword_739E50;
+// Carries `name_art_browser_run`'s first two arguments into its key handler,
+// which passes them straight to `name_art_id_first` to seed the selection:
+// the art type to browse and the per-type extra arguments.
+static int* name_browser_extra;
 
 // 0x739E54
-static int dword_739E54;
+static int name_browser_selection;
 
 // 0x739E58
-static int dword_739E58;
+static int name_browser_type;
 
 // 0x41CA40
 bool name_init(GameInitInfo* init_info)
@@ -373,7 +387,7 @@ bool name_init(GameInitInfo* init_info)
 
     name_initialized = true;
 
-    sub_4EBC40();
+    a_name_tile_variants_init();
     name_missing_art_init();
 
     return true;
@@ -427,7 +441,7 @@ void name_missing_art_init(void)
         for (idx = 0; idx < 19; idx++) {
             for (num = 0; num < num_critter_art; num++) {
                 if (tig_art_critter_id_create(num & 1, num / 2, 0, 0, 0, 4, name_check_anims[idx], name_check_weapons[idx], 0, &aid) != TIG_OK) {
-                    missing_critter_art[num] |= dword_5A106C[idx];
+                    missing_critter_art[num] |= name_check_bits[idx];
                     tig_debug_printf("Unable to create valid art id for critter %d (%s%c) using animation %d (%c%c)\n",
                         num,
                         name_body_type_strs[num / 2],
@@ -436,7 +450,7 @@ void name_missing_art_init(void)
                         name_weapon_type_codes[name_check_weapons[idx]],
                         'a' + name_check_anims[idx]);
                 } else if (tig_art_exists(aid) != TIG_OK) {
-                    missing_critter_art[num] |= dword_5A106C[idx];
+                    missing_critter_art[num] |= name_check_bits[idx];
                     tig_debug_printf("Missing art for critter %d (%s%c) using animation %d (%c%c)\n",
                         num,
                         name_body_type_strs[num / 2],
@@ -449,7 +463,7 @@ void name_missing_art_init(void)
 
             for (num = 0; num < num_monster_art; num++) {
                 if (tig_art_monster_id_create(num, 0, 0, 0, 4, name_check_anims[idx], name_check_weapons[idx], 0, &aid) != TIG_OK) {
-                    missing_monster_art[num] |= dword_5A106C[idx];
+                    missing_monster_art[num] |= name_check_bits[idx];
 
                     mes_file_entry.num = num;
                     mes_get_msg(name_monster_mes_file, &mes_file_entry);
@@ -461,7 +475,7 @@ void name_missing_art_init(void)
                         name_weapon_type_codes[name_check_weapons[idx]],
                         'a' + name_check_anims[idx]);
                 } else if (tig_art_exists(aid) != TIG_OK) {
-                    missing_monster_art[num] |= dword_5A106C[idx];
+                    missing_monster_art[num] |= name_check_bits[idx];
 
                     mes_file_entry.num = num;
                     mes_get_msg(name_monster_mes_file, &mes_file_entry);
@@ -477,7 +491,7 @@ void name_missing_art_init(void)
 
             for (num = 0; num < num_unique_npc_art; num++) {
                 if (tig_art_unique_npc_id_create(num, 0, 0, 4, name_check_anims[idx], name_check_weapons[idx], 0, &aid) != TIG_OK) {
-                    missing_unique_npc_art[num] |= dword_5A106C[idx];
+                    missing_unique_npc_art[num] |= name_check_bits[idx];
 
                     mes_file_entry.num = num;
                     mes_get_msg(name_unique_npc_mes_file, &mes_file_entry);
@@ -489,10 +503,13 @@ void name_missing_art_init(void)
                         name_weapon_type_codes[name_check_weapons[idx]],
                         'a' + name_check_anims[idx]);
                 } else if (tig_art_exists(aid) != TIG_OK) {
-                    missing_unique_npc_art[num] |= dword_5A106C[idx];
+                    missing_unique_npc_art[num] |= name_check_bits[idx];
 
                     mes_file_entry.num = num;
-                    mes_get_msg(name_monster_mes_file, &mes_file_entry);
+                    // FIX (porting bug #164): a unique NPC's name comes from its
+                    // own file (0x41CE60's third mes_get_msg); CE printed the
+                    // monster of the same number.
+                    mes_get_msg(name_unique_npc_mes_file, &mes_file_entry);
 
                     tig_debug_printf("Missing art for unique npc %d (%s) using animation %d (%c%c)\n",
                         num,
@@ -517,12 +534,12 @@ bool name_missing_art_load(void)
     int expected_cnt;
     int actual_cnt;
 
-    stream = tig_file_fopen(off_5A1068, "rb");
+    stream = tig_file_fopen(name_missing_art_path, "rb");
     if (stream == NULL) {
         return false;
     }
 
-    expected_cnt = sub_41D390();
+    expected_cnt = name_missing_art_count();
 
     if (tig_file_fread(&actual_cnt, sizeof(actual_cnt), 1, stream) != 1) {
         tig_file_fclose(stream);
@@ -544,7 +561,10 @@ bool name_missing_art_load(void)
         return false;
     }
 
-    if (tig_file_fread(missing_unique_npc_art, sizeof(*missing_unique_npc_art), num_unique_npc_art, stream) < (size_t)num_monster_art) {
+    // FIX (porting bug #167): the unique-NPC read is held to its own count
+    // (0x41D1F0 `num_unique_npc_art <= read`); CE compared it with the
+    // monster count.
+    if (tig_file_fread(missing_unique_npc_art, sizeof(*missing_unique_npc_art), num_unique_npc_art, stream) < (size_t)num_unique_npc_art) {
         tig_file_fclose(stream);
         return false;
     }
@@ -560,10 +580,10 @@ bool name_missing_art_save(void)
     int cnt;
     TigFile* stream;
 
-    cnt = sub_41D390();
-    tig_file_mkdir(off_5A1064);
+    cnt = name_missing_art_count();
+    tig_file_mkdir(name_art_dir);
 
-    stream = tig_file_fopen(off_5A1068, "wb");
+    stream = tig_file_fopen(name_missing_art_path, "wb");
     if (stream == NULL) {
         return false;
     }
@@ -594,7 +614,7 @@ bool name_missing_art_save(void)
 }
 
 // 0x41D390
-int sub_41D390(void)
+int name_missing_art_count(void)
 {
     int cnt = 0;
     TigFileList dir_list;
@@ -689,7 +709,10 @@ tig_art_id_t name_normalize_aid(tig_art_id_t aid)
             armor = 0;
             shield = 0;
             weapon = 0;
-            gender = 0;
+            // FIX (porting bug #163): the exploding critter is drawn MALE
+            // (0x41D510's critter branch sets the gender to 1 with the rest);
+            // CE set 0.
+            gender = 1;
         } else if (anim == TIG_ART_ANIM_STUNNED) {
             weapon = 1;
             shield = 0;
@@ -700,7 +723,18 @@ tig_art_id_t name_normalize_aid(tig_art_id_t aid)
                 weapon = 0;
                 shield = 0;
             } else if (anim == TIG_ART_ANIM_WALK) {
-                shield = 0;
+                // UAP (0x41D6AB, 0x41D78A, 0x41D858): a walking critter keeps
+                // its shield. Vanilla blanks it here because the shield-while-
+                // walking art is missing; UAP ships that art, so the workaround
+                // goes away.
+                //
+                // The compiler emitted this tail three times, which is why the
+                // worklist shows three 1-byte runs in this function - each is
+                // the same `jne` turned into a `jmp`. One edit here covers all
+                // three.
+                if (!uap_fixes_enabled()) {
+                    shield = 0;
+                }
             }
         }
 
@@ -730,9 +764,9 @@ tig_art_id_t name_normalize_aid(tig_art_id_t aid)
         break;
     case TIG_ART_TYPE_LIGHT:
         aid = tig_art_id_frame_set(aid, 0);
-        if (sub_504790(aid)) {
-            int v1 = sub_504700(aid);
-            aid = sub_504730(aid, v1 - v1 % 8);
+        if (tig_art_light_id_rotation_extended_get(aid)) {
+            int v1 = tig_art_light_id_rotation_get(aid);
+            aid = tig_art_light_id_rotation_set(aid, v1 - v1 % 8);
         } else {
             aid = tig_art_id_rotation_set(aid, 0);
         }
@@ -834,11 +868,11 @@ void fix_missing_art(int num, int cnt, unsigned int* missing, int* anim_ptr, int
     }
 
     for (idx = 0; idx < 19; idx++) {
-        if ((dword_5A106C[idx] & missing[num]) != 0
+        if ((name_check_bits[idx] & missing[num]) != 0
             && *anim_ptr == name_check_anims[idx]
             && (*anim_ptr != 21
                 || *weapon_ptr == name_check_weapons[idx])) {
-            *anim_ptr = dword_5A1150[idx];
+            *anim_ptr = name_check_fallback_anims[idx];
             if (*anim_ptr == 1) {
                 if ((missing[num] & 0x1) != 0) {
                     *weapon_ptr = 0;
@@ -971,9 +1005,9 @@ int name_resolve_path(tig_art_id_t aid, char* path, size_t maxlen)
         }
         return TIG_OK;
     case TIG_ART_TYPE_FACADE:
-        if (!a_name_facade_aid_to_fname(aid, path, maxlen)) {
-            return TIG_ERR_GENERIC;
-        }
+        // FIX (porting bug #165): the facade's result is not consulted
+        // (0x41DAE0, the only list type whose call is void); CE refused.
+        a_name_facade_aid_to_fname(aid, path, maxlen);
         return TIG_OK;
     case TIG_ART_TYPE_MONSTER:
         mes_file_entry.num = tig_art_monster_id_specie_get(aid);
@@ -1044,7 +1078,7 @@ int name_resolve_path(tig_art_id_t aid, char* path, size_t maxlen)
 }
 
 // 0x41DFC0
-tig_art_id_t sub_41DFC0(int type, int* extra)
+tig_art_id_t name_art_id_first(int type, int* extra)
 {
     tig_art_id_t aid = TIG_ART_ID_INVALID;
 
@@ -1135,8 +1169,8 @@ tig_art_id_t sub_41DFC0(int type, int* extra)
     }
 
     if (aid != TIG_ART_ID_INVALID) {
-        if (tig_art_exists(aid) != TIG_OK || sub_502E00(aid) != TIG_OK) {
-            aid = sub_41E200(aid);
+        if (tig_art_exists(aid) != TIG_OK || tig_art_palette_check(aid) != TIG_OK) {
+            aid = name_art_id_next(aid);
         }
     }
 
@@ -1144,7 +1178,7 @@ tig_art_id_t sub_41DFC0(int type, int* extra)
 }
 
 // 0x41E200
-tig_art_id_t sub_41E200(tig_art_id_t art_id)
+tig_art_id_t name_art_id_next(tig_art_id_t art_id)
 {
     if (art_id == TIG_ART_ID_INVALID) {
         return TIG_ART_ID_INVALID;
@@ -1161,7 +1195,8 @@ tig_art_id_t sub_41E200(tig_art_id_t art_id)
                 break;
             }
 
-            // TODO: Check.
+            // NOTE: Verified against 0x41E200: every roll path zeroes num,
+            // and the type==0/flippable path only clears flippable.
             if (type == 0) {
                 if (flippable) {
                     flippable = 0;
@@ -1191,9 +1226,15 @@ tig_art_id_t sub_41E200(tig_art_id_t art_id)
             int palette = tig_art_id_palette_get(art_id);
             int damaged = tig_art_id_damaged_get(art_id);
 
-            // TODO: Probably wrong, check.
+            // NOTE: Verified against 0x41E200. The damaged==0 path tries
+            // 1024 then 128 before the ladder (0x41E314 jmp 0x41E31D); an
+            // earlier transcription skipped the 128 attempt on that path.
             if (damaged == 0) {
                 if (tig_art_wall_id_create(num, p_piece, variation, 0, palette, 1024, &art_id) == TIG_OK) {
+                    break;
+                }
+
+                if (tig_art_wall_id_create(num, p_piece, variation, 0, palette, 128, &art_id) == TIG_OK) {
                     break;
                 }
             } else if (damaged == 1024) {
@@ -1409,7 +1450,7 @@ tig_art_id_t sub_41E200(tig_art_id_t art_id)
         }
 
         if (tig_art_exists(art_id) == TIG_OK
-            && sub_502E00(art_id) == TIG_OK) {
+            && tig_art_palette_check(art_id) == TIG_OK) {
             return art_id;
         }
 
@@ -1419,83 +1460,339 @@ tig_art_id_t sub_41E200(tig_art_id_t art_id)
     }
 }
 
+// The A key of the art browser: step an art id to the previous existing art.
+// The mirror of name_art_id_next: walk the palette, then num, then the type
+// fields, downwards; when no lower id exists, return TIG_ART_ID_INVALID.
+// Unlike name_art_id_next, the fallback creates in each case do not check
+// their return value in the original - every rung falls straight through to
+// the exists check below.
 // 0x41E960
-int sub_41E960(int a1)
+tig_art_id_t name_art_id_prev(tig_art_id_t art_id)
 {
-    // TODO: Incomplete.
+    int art_type = tig_art_type(art_id);
+
+    for (;;) {
+        if (art_id == TIG_ART_ID_INVALID) {
+            return TIG_ART_ID_INVALID;
+        }
+
+        switch (art_type) {
+        case TIG_ART_TYPE_TILE: {
+            int num = tig_art_tile_id_num1_get(art_id) - 1;
+            int type = tig_art_tile_id_type_get(art_id);
+            int flippable = tig_art_tile_id_flippable_get(art_id);
+
+            if (tig_art_tile_id_create(num, num, 0, 0, type, flippable, flippable, 0, &art_id) != TIG_OK) {
+                if (type == 0) {
+                    if (flippable == 0) {
+                        flippable = 1;
+                    } else {
+                        type = 1;
+                        flippable = 0;
+                    }
+
+                    num = 0;
+                } else if (flippable == 0) {
+                    flippable = 1;
+                    num = 0;
+                }
+            }
+
+            if (tig_art_tile_id_create(num, num, 0, 0, type, flippable, flippable, 0, &art_id) != TIG_OK) {
+                return TIG_ART_ID_INVALID;
+            }
+
+            break;
+        }
+        case TIG_ART_TYPE_WALL: {
+            int num = tig_art_wall_id_num_get(art_id);
+            int p_piece = tig_art_wall_id_p_piece_get(art_id);
+            int variation = tig_art_wall_id_variation_get(art_id);
+            int palette = tig_art_id_palette_get(art_id);
+            int damaged = tig_art_id_damaged_get(art_id);
+
+            if (damaged == 128) {
+                if (tig_art_wall_id_create(num, p_piece, variation, 0, palette, 1024, &art_id) == TIG_OK) {
+                    break;
+                }
+
+                if (tig_art_wall_id_create(num, p_piece, variation, 0, palette, 0, &art_id) == TIG_OK) {
+                    break;
+                }
+            } else if (damaged == 1024) {
+                if (tig_art_wall_id_create(num, p_piece, variation, 0, palette, 0, &art_id) == TIG_OK) {
+                    break;
+                }
+            }
+
+            if (palette != 0) {
+                tig_art_wall_id_create(num, p_piece, variation, 0, palette - 1, 128, &art_id);
+            } else if (variation != 0) {
+                tig_art_wall_id_create(num, p_piece, variation - 1, 0, 3, 128, &art_id);
+            } else if (p_piece != 0) {
+                tig_art_wall_id_create(num, p_piece - 1, 3, 0, 3, 128, &art_id);
+            } else if (num != 0) {
+                tig_art_wall_id_create(num - 1, 45, 3, 0, 3, 128, &art_id);
+            } else {
+                return TIG_ART_ID_INVALID;
+            }
+
+            break;
+        }
+        case TIG_ART_TYPE_CRITTER: {
+            int palette = tig_art_id_palette_get(art_id);
+            int gender = tig_art_critter_id_gender_get(art_id);
+            int body_type = tig_art_critter_id_body_type_get(art_id);
+            int armor = tig_art_critter_id_armor_get(art_id);
+
+            if (palette != 0) {
+                tig_art_critter_id_create(gender, body_type, armor, 0, 0, 3, 0, 0, palette - 1, &art_id);
+            } else if (gender != 0) {
+                tig_art_critter_id_create(gender - 1, body_type, armor, 0, 0, 3, 0, 0, 3, &art_id);
+            } else if (body_type != 0) {
+                tig_art_critter_id_create(1, body_type - 1, armor, 0, 0, 3, 0, 0, 3, &art_id);
+            } else if (armor != 0) {
+                tig_art_critter_id_create(1, 4, armor - 1, 0, 0, 3, 0, 0, 3, &art_id);
+            } else {
+                return TIG_ART_ID_INVALID;
+            }
+
+            break;
+        }
+        case TIG_ART_TYPE_PORTAL: {
+            int palette = tig_art_id_palette_get(art_id);
+            int type = tig_art_portal_id_type_get(art_id);
+            int num = tig_art_num_get(art_id);
+            int damaged = tig_art_id_damaged_get(art_id);
+
+            if (damaged != 512
+                || tig_art_portal_id_create(num, type, 0, 0, 0, palette, &art_id) != TIG_OK) {
+                if (palette != 0) {
+                    tig_art_portal_id_create(num, type, 512, 0, 0, palette - 1, &art_id);
+                } else if (type != 0) {
+                    tig_art_portal_id_create(num, type - 1, 512, 0, 0, 3, &art_id);
+                } else if (num != 0) {
+                    tig_art_portal_id_create(num - 1, 1, 512, 0, 0, 3, &art_id);
+                } else {
+                    return TIG_ART_ID_INVALID;
+                }
+            }
+
+            break;
+        }
+        case TIG_ART_TYPE_SCENERY: {
+            int type = tig_art_scenery_id_type_get(art_id);
+            int palette = tig_art_id_palette_get(art_id);
+            int num = tig_art_num_get(art_id);
+
+            if (palette != 0) {
+                tig_art_scenery_id_create(num, type, 0, 0, palette - 1, &art_id);
+            } else if (num != 0) {
+                tig_art_scenery_id_create(num - 1, type, 0, 0, 3, &art_id);
+            } else {
+                return TIG_ART_ID_INVALID;
+            }
+
+            break;
+        }
+        case TIG_ART_TYPE_INTERFACE: {
+            int palette = tig_art_id_palette_get(art_id);
+            int num = tig_art_num_get(art_id);
+
+            if (palette != 0) {
+                tig_art_interface_id_create(num, 0, 0, palette - 1, &art_id);
+            } else if (num != 0) {
+                tig_art_interface_id_create(num - 1, 0, 0, 3, &art_id);
+            } else {
+                return TIG_ART_ID_INVALID;
+            }
+
+            break;
+        }
+        case TIG_ART_TYPE_ITEM: {
+            int palette = tig_art_id_palette_get(art_id);
+            int num = tig_art_num_get(art_id);
+            int subtype = tig_art_item_id_subtype_get(art_id);
+            int type = tig_art_item_id_type_get(art_id);
+            int destroyed = tig_art_item_id_destroyed_get(art_id);
+            int disposition = tig_art_item_id_disposition_get(art_id);
+            int armor_coverage = tig_art_item_id_armor_coverage_get(art_id);
+
+            if (palette != 0) {
+                tig_art_item_id_create(num, disposition, 0, destroyed, subtype, type, armor_coverage, palette - 1, &art_id);
+            } else if (num != 0) {
+                tig_art_item_id_create(num - 1, disposition, 0, destroyed, subtype, type, armor_coverage, 3, &art_id);
+            } else if (subtype != 0) {
+                tig_art_item_id_create(19, disposition, 0, destroyed, subtype - 1, type, armor_coverage, 3, &art_id);
+            } else {
+                return TIG_ART_ID_INVALID;
+            }
+
+            break;
+        }
+        case TIG_ART_TYPE_CONTAINER: {
+            int type = tig_art_container_id_type_get(art_id);
+            int palette = tig_art_id_palette_get(art_id);
+            int num = tig_art_num_get(art_id);
+
+            if (palette != 0) {
+                tig_art_container_id_create(num, type, 0, 0, palette - 1, &art_id);
+            } else if (num != 0) {
+                tig_art_container_id_create(num - 1, type, 0, 0, 3, &art_id);
+            } else {
+                return TIG_ART_ID_INVALID;
+            }
+
+            break;
+        }
+        case TIG_ART_TYPE_LIGHT: {
+            int num = tig_art_num_get(art_id);
+
+            if (num == 0) {
+                return TIG_ART_ID_INVALID;
+            }
+
+            tig_art_light_id_create(num - 1, 0, 0, 0, &art_id);
+            break;
+        }
+        case TIG_ART_TYPE_MONSTER: {
+            int palette = tig_art_id_palette_get(art_id);
+            int specie = tig_art_monster_id_specie_get(art_id);
+
+            if (palette != 0) {
+                tig_art_monster_id_create(specie, 0, 0, 0, 3, 0, 0, palette - 1, &art_id);
+            } else if (specie != 0) {
+                tig_art_monster_id_create(specie - 1, 0, 0, 0, 3, 0, 0, 3, &art_id);
+            } else {
+                return TIG_ART_ID_INVALID;
+            }
+
+            break;
+        }
+        case TIG_ART_TYPE_UNIQUE_NPC: {
+            int palette = tig_art_id_palette_get(art_id);
+            int num = tig_art_num_get(art_id);
+
+            if (palette != 0) {
+                tig_art_unique_npc_id_create(num, 0, 0, 3, 0, 0, palette - 1, &art_id);
+            } else if (num != 0) {
+                tig_art_unique_npc_id_create(num - 1, 0, 0, 3, 0, 0, 3, &art_id);
+            } else {
+                return TIG_ART_ID_INVALID;
+            }
+
+            break;
+        }
+        case TIG_ART_TYPE_EYE_CANDY: {
+            int num = tig_art_num_get(art_id);
+            int type = tig_art_eye_candy_id_type_get(art_id);
+            int palette = tig_art_id_palette_get(art_id);
+
+            if (palette != 0) {
+                tig_art_eye_candy_id_create(num, 0, 0, 0, type, palette - 1, 4, &art_id);
+            } else if (type != 0) {
+                tig_art_eye_candy_id_create(num, 0, 0, 0, type - 1, 3, 4, &art_id);
+            } else if (num != 0) {
+                tig_art_eye_candy_id_create(num - 1, 0, 0, 0, 2, 3, 4, &art_id);
+            } else {
+                return TIG_ART_ID_INVALID;
+            }
+
+            break;
+        }
+        default:
+            break;
+        }
+
+        if (art_id == TIG_ART_ID_INVALID) {
+            return TIG_ART_ID_INVALID;
+        }
+
+        if (tig_art_exists(art_id) == TIG_OK
+            && tig_art_palette_check(art_id) == TIG_OK) {
+            return art_id;
+        }
+
+        if (art_id == TIG_ART_ID_INVALID) {
+            return TIG_ART_ID_INVALID;
+        }
+    }
 }
 
 // 0x41F090
-bool sub_41F090(int a1, int* a2, int* a3)
+bool name_art_browser_run(int type, int* extra, int* result)
 {
     TigWindowData window_data;
 
-    dword_739E58 = a1;
-    dword_739E50 = a2;
-    dword_739E54 = -1;
+    name_browser_type = type;
+    name_browser_extra = extra;
+    name_browser_selection = -1;
 
     window_data.rect.x = 40;
     window_data.rect.y = 40;
     window_data.rect.width = 100;
     window_data.rect.height = 100;
     window_data.flags = TIG_WINDOW_ALWAYS_ON_TOP | TIG_WINDOW_MODAL | TIG_WINDOW_MESSAGE_FILTER;
-    window_data.message_filter = sub_41F190;
+    window_data.message_filter = name_art_browser_message_filter;
     window_data.background_color = tig_color_make(30, 30, 30);
 
-    if (tig_window_create(&window_data, &dword_739E48) != TIG_OK) {
+    if (tig_window_create(&window_data, &name_browser_window) != TIG_OK) {
         return false;
     }
 
-    sub_41F240();
+    name_art_browser_refresh();
 
-    dword_739E4C = 0;
-    while (dword_739E4C == 0) {
+    name_browser_result = 0;
+    while (name_browser_result == 0) {
         tig_ping();
         tig_window_display();
     }
 
-    tig_window_destroy(dword_739E48);
+    tig_window_destroy(name_browser_window);
 
-    if (dword_739E4C != 1) {
+    if (name_browser_result != 1) {
         return false;
     }
 
-    *a3 = dword_739E54;
+    *result = name_browser_selection;
 
     return true;
 }
 
 // 0x41F190
-bool sub_41F190(TigMessage* msg)
+bool name_art_browser_message_filter(TigMessage* msg)
 {
     int v1;
 
+    // FIX: the original steps the browser on a key's release as well
+    // (0x41F190 tests only the message type and the key); CE acts on the
+    // press alone, once per key.
     if (msg->type == TIG_MESSAGE_KEYBOARD
         && msg->data.keyboard.pressed) {
         switch (msg->data.keyboard.key) {
         case SDLK_A:
-            if (dword_739E54 != -1) {
-                dword_739E54 = sub_41E960(dword_739E54);
-                sub_41F240();
+            if (name_browser_selection != -1) {
+                name_browser_selection = name_art_id_prev(name_browser_selection);
+                name_art_browser_refresh();
             }
             break;
         case SDLK_Z:
-            if (dword_739E54 == -1) {
-                dword_739E54 = sub_41DFC0(dword_739E58, dword_739E50);
-                sub_41F240();
+            if (name_browser_selection == -1) {
+                name_browser_selection = name_art_id_first(name_browser_type, name_browser_extra);
+                name_art_browser_refresh();
             } else {
-                v1 = sub_41E200(dword_739E54);
+                v1 = name_art_id_next(name_browser_selection);
                 if (v1 != -1) {
-                    dword_739E54 = v1;
+                    name_browser_selection = v1;
                 }
-                sub_41F240();
+                name_art_browser_refresh();
             }
             break;
         case SDLK_ESCAPE:
-            dword_739E4C = -1;
+            name_browser_result = -1;
             break;
         case SDLK_RETURN:
-            dword_739E4C = 1;
+            name_browser_result = 1;
             break;
         }
     }
@@ -1504,7 +1801,7 @@ bool sub_41F190(TigMessage* msg)
 }
 
 // 0x41F240
-void sub_41F240(void)
+void name_art_browser_refresh(void)
 {
     TigRect dst_rect;
     TigRect src_rect;
@@ -1516,20 +1813,25 @@ void sub_41F240(void)
     dst_rect.width = 80;
     dst_rect.height = 80;
 
-    tig_window_fill(dword_739E48, &dst_rect, tig_color_make(0, 0, 60));
+    tig_window_fill(name_browser_window, &dst_rect, tig_color_make(0, 0, 60));
 
-    if (dword_739E54 != TIG_ART_ID_INVALID) {
-        if (tig_art_frame_data(dword_739E54, &art_frame_data) == TIG_OK) {
+    if (name_browser_selection != TIG_ART_ID_INVALID) {
+        if (tig_art_frame_data(name_browser_selection, &art_frame_data) == TIG_OK) {
             src_rect.x = 0;
             src_rect.y = 0;
             src_rect.width = art_frame_data.width;
             src_rect.height = art_frame_data.height;
 
             if (art_frame_data.width > 80 || art_frame_data.height > 80) {
+                // FIX (porting bug #166): the scaled size is the blit's
+                // destination (0x41F240 sets both to 80 and one to the scaled
+                // value); CE scaled a dead local and blitted into 80x80.
+                dst_rect.width = 80;
+                dst_rect.height = 80;
                 if (80.0 / (double)art_frame_data.height < 80.0 / (double)art_frame_data.width) {
-                    art_frame_data.width = (int)((double)art_frame_data.width * (80.0 / (double)art_frame_data.height));
+                    dst_rect.width = (int)((double)art_frame_data.width * (80.0 / (double)art_frame_data.height));
                 } else {
-                    art_frame_data.height = (int)((double)art_frame_data.height * (80.0 / (double)art_frame_data.width));
+                    dst_rect.height = (int)((double)art_frame_data.height * (80.0 / (double)art_frame_data.width));
                 }
             } else {
                 dst_rect.width = art_frame_data.width;
@@ -1540,10 +1842,10 @@ void sub_41F240(void)
             dst_rect.y += (80 - dst_rect.height) / 2;
 
             art_blit_spec.flags = TIG_ART_BLT_PALETTE_ORIGINAL;
-            art_blit_spec.art_id = dword_739E54;
+            art_blit_spec.art_id = name_browser_selection;
             art_blit_spec.src_rect = &src_rect;
             art_blit_spec.dst_rect = &dst_rect;
-            tig_window_blit_art(dword_739E48, &art_blit_spec);
+            tig_window_blit_art(name_browser_window, &art_blit_spec);
         }
     }
 }

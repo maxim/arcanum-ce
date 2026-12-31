@@ -3,12 +3,16 @@
 #include <stdio.h>
 
 #include "game/anim.h"
+#include "game/ce_mods.h"
 #include "game/critter.h"
 #include "game/description.h"
 #include "game/descriptions.h"
 #include "game/effect.h"
+#include "game/feature.h"
+#include "game/fresh_stock.h"
 #include "game/gamelib.h"
 #include "game/gsound.h"
+#include "game/item.h"
 #include "game/jumppoint.h"
 #include "game/light.h"
 #include "game/light_scheme.h"
@@ -95,16 +99,17 @@ static bool map_save_objects(void);
 static bool map_save_difs(void);
 static bool map_save_dynamic(void);
 static void map_load_postprocess(void);
+static void map_fresh_shop_stock(void);
 static bool map_load_mobile(const char* base_path, const char* save_path);
 static bool map_load_dynamic(const char* name);
 static void map_load_extension(const char* base_path);
 static void map_disable_objects(void);
 static void map_obfuscate_name(char* str);
-static bool sub_411880(char** str, char* token);
+static bool map_read_token(char** str, char* token);
 static void map_apply_obj_patch(int64_t obj, char* str);
 
 // 0x59F058
-static const char* off_59F058[MAP_TYPE_COUNT] = {
+static const char* map_type_names[MAP_TYPE_COUNT] = {
     /*         MAP_TYPE_NONE */ "NONE",
     /*    MAP_TYPE_START_MAP */ "START_MAP",
     /* MAP_TYPE_SHOPPING_MAP */ "SHOPPING_MAP",
@@ -132,25 +137,34 @@ static MapModule map_modules[MAP_MODULE_COUNT] = {
 };
 
 // 0x59F3DC
-static char off_59F3DC[] = "*** Deleted Map ***";
+static char map_deleted_map_name[] = "*** Deleted Map ***";
 
 // 0x5D11E0
 static int64_t map_starting_loc;
 
+// A double-close latch, not an "is open" flag - note the sense. `map_close`
+// does its work only `if (!map_closed)` and sets it; `map_open` clears it.
+//
 // 0x5D11E8
-static bool dword_5D11E8;
+static bool map_closed;
 
+// Read only by 0x412910, which nothing calls in the original: it passes this
+// as `is_start_map` to map_list_info_add. CE does not carry that function.
+//
 // 0x5D11EC
-static bool dword_5D11EC;
+static bool map_is_start_map;
 
 // 0x5D11D0
 static bool map_gender_check_enabled;
 
 // 0x5D11D8
-static int dword_5D11D8;
+static int map_list_mes_file;
 
+// Whether `map_init` has run. It early-returns true when already set, and
+// `map_save` refuses when it is not - so this gates saving, not just setup.
+//
 // 0x5D11F0
-static bool dword_5D11F0;
+static bool map_initialized;
 
 // 0x5D11F4
 static char* map_save_path;
@@ -173,19 +187,28 @@ static bool map_in_map_clear_objects;
 // 0x5D120C
 static int map_list_info_count;
 
+// The open map's index in `map_list_info`, **one-based**: `map_open` stores
+// `map_list_info_find(...) + 1`, so 0 means "not a listed map". Returned as-is
+// by `map_current_map`, and compared directly against `map_type_to_map_index`
+// entries, which are in the same one-based space.
+//
 // 0x5D1210
-static int dword_5D1210;
+static int map_current_map_index;
 
 // 0x5D1214
-static int dword_5D1214[MAP_TYPE_COUNT];
+static int map_type_to_map_index[MAP_TYPE_COUNT];
 
 // 0x5D1220
-static int dword_5D1220;
+static int map_jumppoint_depth;
+
+// CE: the ids mobile.des already holds, read by map_save_difs.
+static ObjectID* map_des_known;
+static int map_des_known_capacity;
 
 // 0x40EA90
 bool map_init(GameInitInfo* init_info)
 {
-    if (dword_5D11F0) {
+    if (map_initialized) {
         return true;
     }
 
@@ -216,9 +239,9 @@ bool map_init(GameInitInfo* init_info)
     }
 
     map_gender_check_enabled = 0;
-    dword_5D11F0 = true;
+    map_initialized = true;
     map_editor = init_info->editor;
-    dword_5D11EC = false;
+    map_is_start_map = false;
 
     return true;
 }
@@ -229,13 +252,13 @@ void map_reset(void)
     tig_timestamp_t reset_start;
     tig_timestamp_t start;
 
-    if (dword_5D11F0) {
+    if (map_initialized) {
         tig_debug_printf("\nmap_reset: Resetting...\n");
         tig_timer_now(&reset_start);
 
         tig_debug_printf("map_reset: clearing magictech...");
         tig_timer_now(&start);
-        sub_457100();
+        magictech_reset_run_infos();
         tig_debug_printf("done. Time (ms): %d\n", tig_timer_elapsed(start));
 
         tig_debug_printf("map_reset: interrupting anims...");
@@ -246,7 +269,7 @@ void map_reset(void)
         tig_debug_printf("map_reset: closing map...");
         tig_timer_now(&start);
         map_close();
-        dword_5D1210 = 0;
+        map_current_map_index = 0;
         tig_debug_printf("done. Time (ms): %d\n", tig_timer_elapsed(start));
 
         for (int index = 0; index < MAP_MODULE_COUNT; index++) {
@@ -258,7 +281,7 @@ void map_reset(void)
             }
         }
 
-        dword_5D11EC = false;
+        map_is_start_map = false;
 
         tig_debug_printf("map_reset: Done.  Total time: %d ms.\n", tig_timer_elapsed(reset_start));
     }
@@ -317,7 +340,7 @@ void map_mod_unload(void)
 // 0x40EDC0
 void map_exit(void)
 {
-    if (dword_5D11F0) {
+    if (map_initialized) {
         map_close();
     }
 
@@ -330,16 +353,25 @@ void map_exit(void)
     FREE(map_base_path);
     FREE(map_save_path);
     FREE(map_list_info);
+    if (map_des_known != NULL) {
+        FREE(map_des_known);
+        map_des_known = NULL;
+        map_des_known_capacity = 0;
+    }
 
-    dword_5D11F0 = false;
+    map_initialized = false;
 }
 
 // 0x40EE20
 void map_ping(unsigned int time)
 {
-    for (int index = 0; index < MAP_MODULE_COUNT; index++) {
-        if (map_modules[index].ping_func != NULL) {
-            map_modules[index].ping_func(time);
+    // FIX (porting bug #158): nothing is pinged before map_init (0x40EE20
+    // tests the initialised flag first); CE pinged regardless.
+    if (map_initialized) {
+        for (int index = 0; index < MAP_MODULE_COUNT; index++) {
+            if (map_modules[index].ping_func != NULL) {
+                map_modules[index].ping_func(time);
+            }
         }
     }
 }
@@ -355,13 +387,19 @@ bool map_save(TigFile* stream)
     tig_debug_printf("\nmap_save()\n");
     tig_timer_now(&save_start);
 
-    if (!dword_5D11F0) {
+    if (!map_initialized) {
         return false;
     }
 
     tig_debug_printf("map_save: flushing map...");
     tig_timer_now(&start);
-    map_flush(1);
+    // FIX: a sector or dynamic file that failed to write fails the save here,
+    // before the stream is staged, instead of committing a slot whose maps
+    // folder holds the previous save's files (review 2026-10-22, finding 1).
+    if (!map_flush(1)) {
+        tig_debug_printf("map_save(): error flushing map.\n");
+        return false;
+    }
     tig_debug_printf("done.  Time (ms): %d\n", tig_timer_elapsed(start));
 
     tig_debug_printf("map_save: saving map names...");
@@ -405,8 +443,8 @@ bool map_save(TigFile* stream)
             int pos;
             tig_file_fgetpos(stream, &pos);
             tig_debug_printf(" wrote to: %lu, Total: (%lu), Time (ms): %d\n",
-                pos,
-                pos - start_pos,
+                (unsigned long)pos,
+                (unsigned long)(pos - start_pos),
                 tig_timer_elapsed(start));
             start_pos = pos;
 
@@ -433,7 +471,7 @@ bool map_load(GameLoadInfo* load_info)
     tig_debug_printf("\nmap_load\n");
     tig_timer_now(&load_start);
 
-    if (!dword_5D11F0) {
+    if (!map_initialized) {
         return false;
     }
 
@@ -477,21 +515,24 @@ bool map_load(GameLoadInfo* load_info)
 
             if (tig_file_fread(&sentinel, sizeof(sentinel), 1, load_info->stream) != 1) {
                 tig_debug_printf("map_load: ERROR: Load Sentinel Failed to Load!\n");
-                // FIXME: Missing map_close?
+                // NOTE: Verified against 0x40F2E9/0x40F2F5 - the original
+                // also returns false without map_close (0x4106D0); original
+                // leak, not a transcription omission.
                 return false;
             }
 
             if (sentinel != SENTINEL) {
                 tig_debug_printf("map_load: ERROR: Load Sentinel Failed to Match!\n");
-                // FIXME: Missing map_close?
+                // NOTE: Verified against 0x40F2F0/0x40F2F5 - original returns
+                // false without map_close (0x4106D0).
                 return false;
             }
 
             int pos;
             tig_file_fgetpos(load_info->stream, &pos);
             tig_debug_printf(" read to: %lu, Total: (%lu), Time (ms): %d\n",
-                pos,
-                start_pos - pos,
+                (unsigned long)pos,
+                (unsigned long)(start_pos - pos),
                 tig_timer_elapsed(start));
             start_pos = pos;
         }
@@ -510,8 +551,11 @@ bool map_load(GameLoadInfo* load_info)
 // 0x40F320
 void map_update_view(ViewOptions* view_options)
 {
-    if (dword_5D11F0) {
-        for (int index = MAP_MODULE_COUNT - 1; index >= 0; index--) {
+    if (map_initialized) {
+        // FIX (porting bug #159): the modules are updated in table order
+        // (0x40F320 walks the table upward from scroll to JumpPoint); CE
+        // walked it backwards.
+        for (int index = 0; index < MAP_MODULE_COUNT; index++) {
             if (map_modules[index].update_view_func != NULL) {
                 map_modules[index].update_view_func(view_options);
             }
@@ -527,7 +571,7 @@ bool map_new(MapNewInfo* new_map_info)
     TigFile* stream;
     MapProperties map_properties;
 
-    if (!dword_5D11F0) {
+    if (!map_initialized) {
         return false;
     }
 
@@ -589,7 +633,7 @@ bool map_open(const char* base_path, const char* save_path, bool a3)
     int map;
     MapNewInfo new_map_info;
 
-    if (!dword_5D11F0) {
+    if (!map_initialized) {
         return false;
     }
 
@@ -640,14 +684,16 @@ bool map_open(const char* base_path, const char* save_path, bool a3)
         }
 
         if (tig_file_fgets(tmp, 80, stream) == NULL) {
-            // FIXME: Leaking stream.
+            // NOTE: Verified against 0x40F6D9 - original returns false
+            // without fclose; original leak.
             tig_debug_printf("Error reading map start location (x) file %s\n", path);
             return false;
         }
         x = SDL_strtoll(tmp, NULL, 10);
 
         if (tig_file_fgets(tmp, 80, stream) == NULL) {
-            // FIXME: Leaking stream.
+            // NOTE: Verified against 0x40F71F - original returns false
+            // without fclose; original leak.
             tig_debug_printf("Error reading map start location (y) file %s\n", path);
             return false;
         }
@@ -700,7 +746,7 @@ bool map_open(const char* base_path, const char* save_path, bool a3)
     tig_timer_now(&timestamp);
     if (!terrain_open(map_base_path, map_save_path)) {
         new_map_info.base_path = map_base_path;
-        new_map_info.save_path = map_base_path; // FIXME: Using base path as save path.
+        new_map_info.save_path = map_base_path; // NOTE: Verified against 0x40F941/0x40F945 - the original really stores map_base_path (0x5D11F8) into save_path here, unlike the jumppoint branch (0x40FA26 uses 0x5D11F4).
         new_map_info.base_terrain_type = map_properties.base_terrain_type;
         new_map_info.width = map_properties.width >> 6;
         new_map_info.height = map_properties.height >> 6;
@@ -748,11 +794,11 @@ bool map_open(const char* base_path, const char* save_path, bool a3)
     sector_limits_set(map_properties.width >> 6, map_properties.height >> 6);
     sector_map_name_set(base_path, save_path);
     location_origin_set(location_center_get());
-    dword_5D1210 = 0;
+    map_current_map_index = 0;
     pch = strrchr(base_path, '\\');
     map = map_list_info_find(pch != NULL ? pch + 1 : base_path);
     if (map != -1) {
-        dword_5D1210 = map + 1;
+        map_current_map_index = map + 1;
     }
     duration = tig_timer_elapsed(timestamp);
     tig_debug_printf("done.  Time (ms): %d\n", duration);
@@ -772,9 +818,9 @@ bool map_open(const char* base_path, const char* save_path, bool a3)
     tig_debug_printf("map_open: map_gender_check()...");
     tig_timer_now(&timestamp);
     map_gender_check();
-    dword_5D11EC = false;
-    if (dword_5D1210 != 0 && dword_5D1214[MAP_TYPE_START_MAP] == dword_5D1210) {
-        dword_5D11EC = true;
+    map_is_start_map = false;
+    if (map_current_map_index != 0 && map_type_to_map_index[MAP_TYPE_START_MAP] == map_current_map_index) {
+        map_is_start_map = true;
     }
     duration = tig_timer_elapsed(timestamp);
     tig_debug_printf("done.  Time (ms): %d\n", duration);
@@ -782,8 +828,13 @@ bool map_open(const char* base_path, const char* save_path, bool a3)
     duration = tig_timer_elapsed(start_timestamp);
     tig_debug_printf("map_open(): Done.  Total time: %d ms.\n", duration);
 
-    dword_5D11E8 = false;
+    map_closed = false;
     map_valid = true;
+
+    // CE (`fresh shop stock`, 2026-11-15): after the map is valid. Run before
+    // it, each restock's new objects asked to lock sectors of a map not yet
+    // valid: about 3,800 "Attempt to lock a sector" errors a map open.
+    map_fresh_shop_stock();
 
     return true;
 }
@@ -795,7 +846,7 @@ bool map_open_in_game(int map, bool a2, bool a3)
     char base_path[TIG_MAX_PATH];
     char save_path[TIG_MAX_PATH];
 
-    if (!dword_5D11F0) {
+    if (!map_initialized) {
         return false;
     }
 
@@ -811,7 +862,8 @@ bool map_open_in_game(int map, bool a2, bool a3)
     if (!obj_validate_system(1)) {
         tig_debug_println("Object system validate failed pre-load in map_open_in_game.");
         tig_message_post_quit(0);
-        // FIXME: Execution continues after quit.
+        // NOTE: Verified against 0x40FCE5-0x40FCF9 - the original posts quit
+        // and falls through into the rest of the load; faithfully transcribed.
     }
 
     snprintf(base_path, sizeof(base_path),
@@ -836,8 +888,8 @@ bool map_open_in_game(int map, bool a2, bool a3)
         map_precache_sectors(map_starting_loc);
     }
 
-    sub_45C580();
-    sub_4605C0();
+    timeevent_map_open();
+    ui_reset_interface();
 
     if (!obj_validate_system(1)) {
         tig_debug_println("Object system validate failed post-load in map_open_in_game.");
@@ -872,7 +924,10 @@ void map_precache_sectors(int64_t loc)
 }
 
 // 0x40FED0
-void sub_40FED0(void)
+// NOTE: Empty hook, bare `ret` in the original too. Called from the main
+// menu's outside-game branch right before gamelib_draw, and when the local PC
+// enters turn-based combat right before combat_turn_based_start.
+void map_draw_hook(void)
 {
 }
 
@@ -891,14 +946,16 @@ bool map_get_name(int map, char** name)
 // 0x40FF40
 int map_current_map(void)
 {
-    return dword_5D1210;
+    return map_current_map_index;
 }
 
 // 0x40FF50
 int map_by_type(int map_type)
 {
-    if (map_type >= 0 && map_type < MAP_TYPE_COUNT) {
-        return dword_5D1214[map_type];
+    // FIX (porting bug #160): type 0 is refused with the rest (0x40FF54
+    // `test eax,eax; jle` to the zero return); CE accepted it.
+    if (map_type > 0 && map_type < MAP_TYPE_COUNT) {
+        return map_type_to_map_index[map_type];
     } else {
         return 0;
     }
@@ -949,33 +1006,47 @@ bool map_is_clearing_objects(void)
 }
 
 // 0x410070
-void map_flush(unsigned int flags)
+//
+// FIX: returns whether everything flushed was written. The original is `void`
+// and only logs, so `map_save` could not fail on a bad `.dif` or dynamic
+// file and the four-file save transaction committed a slot holding stale
+// sectors (review 2026-10-22, finding 1). Every step still runs; only the
+// verdict is new, and only `map_save` acts on it.
+bool map_flush(unsigned int flags)
 {
     char path[TIG_MAX_PATH];
     TigFile* stream;
+    bool ok = true;
 
     wallcheck_flush();
 
     if (!map_save_preprocess()) {
         tig_debug_println("Error: map_save_preprocess failed in map_flush.");
+        ok = false;
     }
 
     if (map_editor) {
         if (!map_save_objects()) {
             tig_debug_println("Error: map_save_objects failed in map_flush.");
+            ok = false;
         }
     } else {
         if (!map_save_difs()) {
             tig_debug_println("Error: map_save_difs failed in map_flush.");
+            ok = false;
         }
 
         if (!map_save_dynamic()) {
             tig_debug_println("Error: map_save_dynamic failed in map_flush.");
+            ok = false;
         }
     }
 
     map_load_postprocess();
-    sector_flush(flags);
+    if (!sector_flush(flags)) {
+        tig_debug_println("Error: sector_flush failed in map_flush.");
+        ok = false;
+    }
     jumppoint_flush();
     terrain_flush();
     townmap_flush();
@@ -986,9 +1057,12 @@ void map_flush(unsigned int flags)
             stream = tig_file_fopen(path, "wt");
             if (stream != NULL) {
                 tig_file_fprintf(stream,
-                    "%I64d\n%I64d\n",
-                    LOCATION_GET_X(map_starting_loc),
-                    LOCATION_GET_Y(map_starting_loc));
+                    "%lld\n%lld\n",
+                    (long long)LOCATION_GET_X(map_starting_loc),
+                    (long long)LOCATION_GET_Y(map_starting_loc));
+                // FIX (porting bug #155): the file is closed (0x410195, right
+                // after the fprintf at 0x41018F); CE leaked the handle.
+                tig_file_fclose(stream);
             } else {
                 tig_debug_printf("Error could not open map start location file for writing %s\n", path);
             }
@@ -996,6 +1070,8 @@ void map_flush(unsigned int flags)
             tig_file_remove(path);
         }
     }
+
+    return ok;
 }
 
 // 0x4101D0
@@ -1004,9 +1080,9 @@ void map_process_jumppoint(int64_t loc, int64_t obj)
     JumpPoint jumppoint;
     TeleportData teleport_data;
 
-    if (dword_5D1220 < 9) {
+    if (map_jumppoint_depth < 9) {
         if (jumppoint_get(loc, &jumppoint)) {
-            dword_5D1220++;
+            map_jumppoint_depth++;
 
             teleport_data.flags = 0;
             teleport_data.obj = obj;
@@ -1014,7 +1090,7 @@ void map_process_jumppoint(int64_t loc, int64_t obj)
             teleport_data.map = jumppoint.dst_map;
             teleport_do(&teleport_data);
 
-            dword_5D1220--;
+            map_jumppoint_depth--;
         }
     }
 }
@@ -1037,7 +1113,7 @@ void map_starting_loc_get(int64_t* loc_ptr)
 void map_starting_loc_set(int64_t loc)
 {
     map_starting_loc = loc;
-    dword_5D11EC = true;
+    map_is_start_map = true;
 }
 
 // 0x4102C0
@@ -1052,6 +1128,47 @@ void map_paths(char** base_path_ptr, char** save_path_ptr)
     }
 }
 
+// CE: the bundle signature recorded beside a map's object cache when it was
+// built, "" when there is no record (ce_mods.h).
+static void map_cache_signature_read(const char* cache_path, char* buffer, size_t size)
+{
+    char path[TIG_MAX_PATH];
+    TigFile* stream;
+    char* end;
+
+    buffer[0] = '\0';
+    snprintf(path, sizeof(path), "%s.cemods", cache_path);
+    stream = tig_file_fopen(path, "rt");
+    if (stream == NULL) {
+        return;
+    }
+    if (tig_file_fgets(buffer, (int)size, stream) == NULL) {
+        buffer[0] = '\0';
+    }
+    tig_file_fclose(stream);
+    end = buffer + strlen(buffer);
+    while (end > buffer && (end[-1] == '\n' || end[-1] == '\r')) {
+        *--end = '\0';
+    }
+}
+
+// CE: record the signature the cache was built with. Written only when a
+// bundle is involved, now or at the last build, so stock play writes nothing.
+static void map_cache_signature_write(const char* cache_path, const char* signature)
+{
+    char path[TIG_MAX_PATH];
+    TigFile* stream;
+
+    snprintf(path, sizeof(path), "%s.cemods", cache_path);
+    stream = tig_file_fopen(path, "wt");
+    if (stream == NULL) {
+        tig_debug_printf("Error creating file %s\n", path);
+        return;
+    }
+    tig_file_fputs(signature, stream);
+    tig_file_fclose(stream);
+}
+
 // 0x4102F0
 bool map_preprocess_mobile(const char* name)
 {
@@ -1063,17 +1180,31 @@ bool map_preprocess_mobile(const char* name)
     TigFileList file_list;
     unsigned int index;
     int64_t obj;
+    char signature[CE_MODS_SIGNATURE_MAX];
+    char recorded[CE_MODS_SIGNATURE_MAX];
 
     if (!gamelib_mod_guid_get(&guid)) {
         tig_debug_printf("Attempt to retrieve mod GUID when no mod is loaded\n");
-        return true;
+        // FIX (porting bug #154): no module, no preprocessing - the original
+        // returns 0 here (0x4102F0, after the print). CE returned true.
+        return false;
     }
 
-    strcpy(path, "maps\\");
-    strcat(path, name);
+    // FIX: one bounded write; the map name comes from the module's own data
+    // (review 2026-10-22, finding 5).
+    snprintf(path, sizeof(path), "maps\\%s", name);
     map_obfuscate_name(&(path[5]));
 
-    if (tig_file_exists(path, NULL)) {
+    // CE: a change in the bundles that place objects on this map rebuilds
+    // its cache, as modkit's install deletes it (ce_mods.h).
+    signature[0] = '\0';
+    recorded[0] = '\0';
+    if (ce_mods_found_count != 0) {
+        ce_mods_map_signature(name, signature, sizeof(signature));
+        map_cache_signature_read(path, recorded, sizeof(recorded));
+    }
+
+    if (strcmp(signature, recorded) == 0 && tig_file_exists(path, NULL)) {
         stream = tig_file_fopen(path, "rb");
         if (stream == NULL) {
             tig_debug_printf("Error opening file %s\n", path);
@@ -1081,15 +1212,24 @@ bool map_preprocess_mobile(const char* name)
         }
 
         if (tig_file_fread(&file_guid, sizeof(file_guid), 1, stream) != 1) {
-            // FIXME: Leaking `stream`.
+            // NOTE: Verified against 0x40F3DC - original returns false without
+            // fclose; original leak.
             tig_debug_printf("Error reading GUID from file %s\n", path);
             return false;
         }
 
         tig_file_fclose(stream);
 
+        // FIX (porting bug #154): a matching GUID is final only when it is
+        // not all zeroes - the original tests the sixteen bytes after the
+        // compare and rewrites the file for a zero one. CE's memcmp alone
+        // returned early for it.
         if (tig_guid_is_equal(&file_guid, &guid)) {
-            return true;
+            for (index = 0; index < sizeof(guid); index++) {
+                if (((const uint8_t*)&guid)[index] != 0) {
+                    return true;
+                }
+            }
         }
     }
 
@@ -1102,33 +1242,36 @@ bool map_preprocess_mobile(const char* name)
     }
 
     if (tig_file_fwrite(&guid, sizeof(guid), 1, stream) != 1) {
-        // FIXME: Leaking `stream`.
+        // NOTE: Verified against 0x40F4FB - original returns false without
+        // fclose; original leak.
         tig_debug_printf("Error writing mod GUID to file %s\n", path);
         return false;
     }
 
-    strcpy(path, "maps\\");
-    strcat(path, name);
-    strcat(path, "\\");
+    // FIX: bounded, and each listed file name is copied into what is left of
+    // the buffer (review 2026-10-22, finding 5).
+    snprintf(path, sizeof(path), "maps\\%s\\", name);
 
     pch = &(path[strlen(path)]);
-    strcpy(pch, "*.mob");
+    SDL_strlcpy(pch, "*.mob", sizeof(path) - (pch - path));
 
     tig_file_list_create(&file_list, path);
 
     for (index = 0; index < file_list.count; index++) {
-        strcpy(pch, file_list.entries[index].path);
+        SDL_strlcpy(pch, file_list.entries[index].path, sizeof(path) - (pch - path));
         if (!objf_solitary_read(&obj, path)) {
-            // FIXME: Leaking `stream`.
+            // NOTE: Verified against 0x410678 - original destroys the file
+            // list but returns false without fclose; original leak.
             tig_file_list_destroy(&file_list);
             tig_debug_printf("Error reading object %s\n", path);
             return false;
         }
 
         if (!obj_write(stream, obj)) {
-            // FIXME: Leaking `stream`.
+            // NOTE: Verified against 0x4106A1 - original destroys the file
+            // list but returns false without fclose; original leak.
             tig_file_list_destroy(&file_list);
-            tig_debug_printf("Error writing object to mobile objects file.\n", path);
+            tig_debug_printf("Error writing object to mobile objects file.\n");
             return false;
         }
 
@@ -1137,6 +1280,14 @@ bool map_preprocess_mobile(const char* name)
 
     tig_file_list_destroy(&file_list);
     tig_file_fclose(stream);
+
+    // CE: see ce_mods.h. `path` holds the last object read; rebuild the name.
+    if (signature[0] != '\0' || recorded[0] != '\0') {
+        snprintf(path, sizeof(path), "maps\\%s", name);
+        map_obfuscate_name(&(path[5]));
+        map_cache_signature_write(path, signature);
+        tig_debug_printf("Map %s: object cache rebuilt for bundles \"%s\"\n", name, signature);
+    }
     return true;
 }
 
@@ -1145,8 +1296,8 @@ void map_close(void)
 {
     int index;
 
-    if (!dword_5D11E8) {
-        dword_5D11E8 = true;
+    if (!map_closed) {
+        map_closed = true;
 
         wallcheck_flush();
         gsound_flush();
@@ -1188,8 +1339,11 @@ bool map_save_objects(void)
 
     if (obj_inst_first(&obj, &iter)) {
         do {
+            // FIX (porting bug #161): the editor writes the objects WITHOUT
+            // the dynamic flag (0x4107C7 `test ah,0x20; jne` past the write),
+            // as map_save_difs tests it; CE had the test inverted.
             if (!object_is_static(obj)
-                && (obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_DYNAMIC)
+                && (obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_DYNAMIC) == 0
                 && obj_is_modified(obj)) {
                 if (!objf_solitary_write(obj, map_save_path, ".mob")) {
                     return false;
@@ -1213,6 +1367,8 @@ bool map_save_difs(void)
     int64_t obj;
     int iter;
     ObjectID oid;
+    int known_cnt;
+    int known;
 
     snprintf(path1, sizeof(path1), "%s\\mobile.md", map_save_path);
     stream1 = tig_file_fopen(path1, "wb");
@@ -1223,6 +1379,26 @@ bool map_save_difs(void)
     }
 
     snprintf(path2, sizeof(path2), "%s\\mobile.des", map_save_path);
+
+    // FIX: a destroyed object stays in the pool, still modified, until the
+    // map is reloaded, so every flush in a session appended its id again:
+    // half of a long campaign's mobile.des was repeats (HW1). The loader
+    // only deallocates what it lists, so skipping an id already there
+    // changes nothing it does.
+    known_cnt = 0;
+    if (tig_file_exists(path2, NULL)) {
+        stream2 = tig_file_fopen(path2, "rb");
+        if (stream2 != NULL) {
+            known_cnt = tig_file_filelength(stream2) / (int)sizeof(ObjectID);
+            if (known_cnt > map_des_known_capacity) {
+                map_des_known = (ObjectID*)REALLOC(map_des_known, sizeof(*map_des_known) * known_cnt);
+                map_des_known_capacity = known_cnt;
+            }
+            known_cnt = (int)tig_file_fread(map_des_known, sizeof(ObjectID), known_cnt, stream2);
+            tig_file_fclose(stream2);
+        }
+    }
+
     stream2 = tig_file_fopen(path2, "ab");
     if (stream2 == NULL) {
         tig_file_fclose(stream1);
@@ -1240,6 +1416,18 @@ bool map_save_difs(void)
                 && obj_is_modified(obj)) {
                 oid = obj_get_id(obj);
                 if ((obj_field_int32_get(obj, OBJ_F_FLAGS) & (OF_EXTINCT | OF_DESTROYED)) != 0) {
+                    // shortcut: a linear scan per destroyed object; a flush
+                    // is a save or a map change, and the measured file holds
+                    // under 2,000 unique ids. Sort it if that ever shows.
+                    for (known = 0; known < known_cnt; known++) {
+                        if (objid_is_equal(map_des_known[known], oid)) {
+                            break;
+                        }
+                    }
+                    if (known < known_cnt) {
+                        continue;
+                    }
+
                     if (tig_file_fwrite(&oid, sizeof(oid), 1, stream2) != 1) {
                         tig_file_fclose(stream2);
                         tig_file_fclose(stream1);
@@ -1356,6 +1544,61 @@ void map_load_postprocess(void)
     }
 }
 
+// CE (`fresh shop stock`; zsogg, 2026-11-05): restock each shop whose stock
+// is still the module's own (`fresh_stock_wanted`), once the map has loaded.
+// The containers are gathered first: a restock creates objects, which the
+// instance walk must not see change under it.
+#define MAP_FRESH_SHOPS_MAX 256
+
+static void map_fresh_shop_stock(void)
+{
+    int64_t shops[MAP_FRESH_SHOPS_MAX];
+    int count = 0;
+    int64_t obj;
+    int iter;
+    int index;
+
+    if (map_editor || !feature_enabled(FEATURE_FRESH_SHOP_STOCK)) {
+        return;
+    }
+
+    if (obj_inst_first(&obj, &iter)) {
+        do {
+            int64_t container;
+            bool listed;
+
+            if (obj_field_int32_get(obj, OBJ_F_TYPE) != OBJ_TYPE_NPC) {
+                continue;
+            }
+            container = critter_substitute_inventory_get(obj);
+            if (container == OBJ_HANDLE_NULL) {
+                continue;
+            }
+            listed = obj_field_int32_get(container, OBJ_F_TYPE) == OBJ_TYPE_CONTAINER;
+            if (!fresh_stock_wanted(listed,
+                    listed ? obj_field_int32_get(container, OBJ_F_CONTAINER_INVENTORY_SOURCE) : 0,
+                    listed ? obj_field_int32_get(container, OBJ_F_CONTAINER_FLAGS) : 0,
+                    obj_is_modified(container),
+                    critter_is_dead(obj),
+                    critter_pc_leader_get(obj) != OBJ_HANDLE_NULL)) {
+                continue;
+            }
+            for (index = 0; index < count && shops[index] != container; index++) {
+            }
+            if (index == count && count < MAP_FRESH_SHOPS_MAX) {
+                shops[count++] = container;
+            }
+        } while (obj_inst_next(&obj, &iter));
+    }
+
+    for (index = 0; index < count; index++) {
+        item_inventory_restock_contents(shops[index]);
+    }
+    if (count != 0) {
+        tig_debug_printf("fresh shop stock: %d shop(s) restocked\n", count);
+    }
+}
+
 // 0x410D10
 bool map_load_mobile(const char* base_path, const char* save_path)
 {
@@ -1408,13 +1651,19 @@ bool map_load_mobile(const char* base_path, const char* save_path)
                 return false;
             }
         }
+        tig_file_list_destroy(&file_list);
+
+        // FIX (porting bug #162): the editor's load ends here; the packed
+        // file below is the game's branch (0x410D10 `if (map_editor == 0)`).
+        // CE fell through and failed on a file the editor never has.
+        return true;
     }
 
-    strcpy(path2, base_path);
+    // FIX: bounded (review 2026-10-22, finding 5).
+    snprintf(path2, sizeof(path2), "%s", base_path);
     map_obfuscate_name(&(path2[5]));
 
-    strcpy(path3, save_path);
-    strcat(path3, "\\");
+    snprintf(path3, sizeof(path3), "%s\\", save_path);
     fname = &(path3[strlen(path3)]);
 
     stream = tig_file_fopen(path2, "rb");
@@ -1558,6 +1807,10 @@ bool map_load_dynamic(const char* name)
         if (tig_file_feof(stream) == 0) {
             tig_file_fclose(stream);
             tig_debug_printf("Error reading mobile dynamic objects from file %s\n", path);
+            // FIX (porting bug #157): a read that stops short of the end
+            // fails the load (0x411450: fclose, print, `return 0`). CE went
+            // on to a second fclose and returned true.
+            return false;
         }
 
         tig_file_fclose(stream);
@@ -1582,7 +1835,7 @@ void map_clear_objects(void)
         if (obj_inst_first(&obj, &iter)) {
             do {
                 if (!object_is_static(obj)) {
-                    sub_43CF70(obj);
+                    object_remove_from_sector(obj);
                     object_delete(obj);
                 }
             } while (obj_inst_next(&obj, &iter));
@@ -1606,8 +1859,8 @@ void map_load_extension(const char* base_path)
     int music_scheme_idx;
     int ambient_scheme_idx;
 
-    strcpy(tmp, base_path);
-    strcat(tmp, "\\mapinfo.txt");
+    // FIX: bounded (review 2026-10-22, finding 5).
+    snprintf(tmp, sizeof(tmp), "%s\\mapinfo.txt", base_path);
 
     stream = tig_file_fopen(tmp, "rt");
     if (stream == NULL) {
@@ -1620,11 +1873,11 @@ void map_load_extension(const char* base_path)
         tig_str_parse_set_separator(':');
         tig_str_parse_str_value(&str, key);
 
-        if (SDL_strcasecmp(key, "LightScheme") == 0) {
+        if (tig_strcasecmp(key, "LightScheme") == 0) {
             tig_str_parse_value(&str, &light_scheme);
             light_scheme_set_map_default(light_scheme);
             light_scheme_set(LIGHT_SCHEME_MAP_DEFAULT, light_scheme_get_hour());
-        } else if (SDL_strcasecmp(key, "SoundScheme") == 0) {
+        } else if (tig_strcasecmp(key, "SoundScheme") == 0) {
             tig_str_parse_set_separator(',');
             tig_str_parse_value(&str, &music_scheme_idx);
             tig_str_parse_value(&str, &ambient_scheme_idx);
@@ -1689,7 +1942,7 @@ void map_obfuscate_name(char* str)
 }
 
 // 0x411880
-bool sub_411880(char** str, char* token)
+bool map_read_token(char** str, char* token)
 {
     if (token == NULL) {
         return false;
@@ -1737,21 +1990,21 @@ void map_apply_obj_patch(int64_t obj, char* str)
     // Consume semicolon.
     str++;
 
-    while (sub_411880(&str, key)) {
-        if (SDL_strcasecmp(key, "internal_name") == 0) {
-            sub_411880(&str, value);
+    while (map_read_token(&str, key)) {
+        if (tig_strcasecmp(key, "internal_name") == 0) {
+            map_read_token(&str, value);
             obj_field_int32_set(obj, OBJ_F_NAME, atoi(value));
-        } else if (SDL_strcasecmp(key, "known_name") == 0) {
-            sub_411880(&str, value);
+        } else if (tig_strcasecmp(key, "known_name") == 0) {
+            map_read_token(&str, value);
             obj_field_int32_set(obj, OBJ_F_DESCRIPTION, atoi(value));
-        } else if (SDL_strcasecmp(key, "alignment") == 0) {
-            sub_411880(&str, value);
+        } else if (tig_strcasecmp(key, "alignment") == 0) {
+            map_read_token(&str, value);
             stat_base_set(obj, STAT_ALIGNMENT, atoi(value));
-        } else if (SDL_strcasecmp(key, "origin") == 0) {
-            sub_411880(&str, value);
+        } else if (tig_strcasecmp(key, "origin") == 0) {
+            map_read_token(&str, value);
             obj_field_int32_set(obj, OBJ_F_NPC_ORIGIN, atoi(value));
-        } else if (SDL_strcasecmp(key, "notify_npc") == 0) {
-            sub_411880(&str, value);
+        } else if (tig_strcasecmp(key, "notify_npc") == 0) {
+            map_read_token(&str, value);
             switch (obj_field_int32_get(obj, OBJ_F_TYPE)) {
             case OBJ_TYPE_PORTAL:
                 obj_field_int32_set(obj, OBJ_F_PORTAL_NOTIFY_NPC, atoi(value));
@@ -1760,168 +2013,168 @@ void map_apply_obj_patch(int64_t obj, char* str)
                 obj_field_int32_set(obj, OBJ_F_CONTAINER_NOTIFY_NPC, atoi(value));
                 break;
             }
-        } else if (SDL_strcasecmp(key, "magic_hit_adjust") == 0) {
-            sub_411880(&str, value);
+        } else if (tig_strcasecmp(key, "magic_hit_adjust") == 0) {
+            map_read_token(&str, value);
             obj_field_int32_set(obj, OBJ_F_WEAPON_MAGIC_HIT_ADJ, atoi(value));
-        } else if (SDL_strcasecmp(key, "obj_flag") == 0) {
+        } else if (tig_strcasecmp(key, "obj_flag") == 0) {
             flags = obj_field_int32_get(obj, OBJ_F_FLAGS);
-            sub_411880(&str, value);
+            map_read_token(&str, value);
             if (value[0] == '!') {
                 for (index = 0; index < OF_COUNT; index++) {
-                    if (SDL_strcasecmp(&(value[1]), obj_flags_of[index]) == 0) {
+                    if (tig_strcasecmp(&(value[1]), obj_flags_of[index]) == 0) {
                         flags &= ~(1 << index);
                         break;
                     }
                 }
             } else {
                 for (index = 0; index < OF_COUNT; index++) {
-                    if (SDL_strcasecmp(value, obj_flags_of[index]) == 0) {
+                    if (tig_strcasecmp(value, obj_flags_of[index]) == 0) {
                         flags |= 1 << index;
                         break;
                     }
                 }
             }
             obj_field_int32_set(obj, OBJ_F_FLAGS, flags);
-        } else if (SDL_strcasecmp(key, "portal_flag") == 0) {
+        } else if (tig_strcasecmp(key, "portal_flag") == 0) {
             flags = obj_field_int32_get(obj, OBJ_F_PORTAL_FLAGS);
-            sub_411880(&str, value);
+            map_read_token(&str, value);
             if (value[0] == '!') {
                 for (index = 0; index < OPF_COUNT; index++) {
-                    if (SDL_strcasecmp(&(value[1]), obj_flags_opf[index]) == 0) {
+                    if (tig_strcasecmp(&(value[1]), obj_flags_opf[index]) == 0) {
                         flags &= ~(1 << index);
                         break;
                     }
                 }
             } else {
                 for (index = 0; index < OPF_COUNT; index++) {
-                    if (SDL_strcasecmp(value, obj_flags_opf[index]) == 0) {
+                    if (tig_strcasecmp(value, obj_flags_opf[index]) == 0) {
                         flags |= 1 << index;
                         break;
                     }
                 }
             }
             obj_field_int32_set(obj, OBJ_F_PORTAL_FLAGS, flags);
-        } else if (SDL_strcasecmp(key, "item_flag") == 0) {
+        } else if (tig_strcasecmp(key, "item_flag") == 0) {
             flags = obj_field_int32_get(obj, OBJ_F_ITEM_FLAGS);
-            sub_411880(&str, value);
+            map_read_token(&str, value);
             if (value[0] == '!') {
                 for (index = 0; index < OIF_COUNT; index++) {
-                    if (SDL_strcasecmp(&(value[1]), obj_flags_oif[index]) == 0) {
+                    if (tig_strcasecmp(&(value[1]), obj_flags_oif[index]) == 0) {
                         flags &= ~(1 << index);
                         break;
                     }
                 }
             } else {
                 for (index = 0; index < OIF_COUNT; index++) {
-                    if (SDL_strcasecmp(value, obj_flags_oif[index]) == 0) {
+                    if (tig_strcasecmp(value, obj_flags_oif[index]) == 0) {
                         flags |= 1 << index;
                         break;
                     }
                 }
             }
             obj_field_int32_set(obj, OBJ_F_ITEM_FLAGS, flags);
-        } else if (SDL_strcasecmp(key, "critter_flag") == 0) {
+        } else if (tig_strcasecmp(key, "critter_flag") == 0) {
             flags = obj_field_int32_get(obj, OBJ_F_CRITTER_FLAGS);
-            sub_411880(&str, value);
+            map_read_token(&str, value);
             if (value[0] == '!') {
                 for (index = 0; index < OCF_COUNT; index++) {
-                    if (SDL_strcasecmp(&(value[1]), obj_flags_ocf[index]) == 0) {
+                    if (tig_strcasecmp(&(value[1]), obj_flags_ocf[index]) == 0) {
                         flags &= ~(1 << index);
                         break;
                     }
                 }
             } else {
                 for (index = 0; index < OCF_COUNT; index++) {
-                    if (SDL_strcasecmp(value, obj_flags_ocf[index]) == 0) {
+                    if (tig_strcasecmp(value, obj_flags_ocf[index]) == 0) {
                         flags |= 1 << index;
                         break;
                     }
                 }
             }
             obj_field_int32_set(obj, OBJ_F_CRITTER_FLAGS, flags);
-        } else if (SDL_strcasecmp(key, "npc_flag") == 0) {
+        } else if (tig_strcasecmp(key, "npc_flag") == 0) {
             flags = obj_field_int32_get(obj, OBJ_F_NPC_FLAGS);
-            sub_411880(&str, value);
+            map_read_token(&str, value);
             if (value[0] == '!') {
                 for (index = 0; index < ONF_COUNT; index++) {
-                    if (SDL_strcasecmp(&(value[1]), obj_flags_onf[index]) == 0) {
+                    if (tig_strcasecmp(&(value[1]), obj_flags_onf[index]) == 0) {
                         flags &= ~(1 << index);
                         break;
                     }
                 }
             } else {
                 for (index = 0; index < ONF_COUNT; index++) {
-                    if (SDL_strcasecmp(value, obj_flags_onf[index]) == 0) {
+                    if (tig_strcasecmp(value, obj_flags_onf[index]) == 0) {
                         flags |= 1 << index;
                         break;
                     }
                 }
             }
             obj_field_int32_set(obj, OBJ_F_NPC_FLAGS, flags);
-        } else if (SDL_strcasecmp(key, "training") == 0) {
+        } else if (tig_strcasecmp(key, "training") == 0) {
             int training;
 
-            sub_411880(&str, value);
+            map_read_token(&str, value);
             for (training = 0; training < TRAINING_COUNT; training++) {
-                if (SDL_strcasecmp(value, training_lookup_keys_tbl[training]) == 0) {
-                    sub_411880(&str, value);
+                if (tig_strcasecmp(value, training_lookup_keys_tbl[training]) == 0) {
+                    map_read_token(&str, value);
 
                     for (index = 0; index < BASIC_SKILL_COUNT; index++) {
-                        if (SDL_strcasecmp(value, basic_skill_lookup_keys_tbl[index]) == 0) {
+                        if (tig_strcasecmp(value, basic_skill_lookup_keys_tbl[index]) == 0) {
                             basic_skill_training_set(obj, index, training);
                         }
                     }
 
                     for (index = 0; index < TECH_SKILL_COUNT; index++) {
-                        if (SDL_strcasecmp(value, tech_skill_lookup_keys_tbl[index]) == 0) {
+                        if (tig_strcasecmp(value, tech_skill_lookup_keys_tbl[index]) == 0) {
                             tech_skill_training_set(obj, index, training);
                         }
                     }
                 }
             }
-        } else if (SDL_strcasecmp(key, "script") == 0) {
+        } else if (tig_strcasecmp(key, "script") == 0) {
             Script scr;
             int sap;
 
-            sub_411880(&str, value);
+            map_read_token(&str, value);
             sap = atoi(value);
 
-            sub_411880(&str, value);
+            map_read_token(&str, value);
             scr.num = atoi(value);
 
             if (script_load_hdr(&scr)) {
                 obj_arrayfield_script_set(obj, OBJ_F_SCRIPTS_IDX, sap, &scr);
             }
-        } else if (SDL_strcasecmp(key, "daystand") == 0) {
+        } else if (tig_strcasecmp(key, "daystand") == 0) {
             int64_t x;
             int64_t y;
 
-            sub_411880(&str, value);
+            map_read_token(&str, value);
             x = SDL_strtoll(value, NULL, 10);
 
-            sub_411880(&str, value);
+            map_read_token(&str, value);
             y = SDL_strtoll(value, NULL, 10);
 
             obj_field_int64_set(obj, OBJ_F_NPC_STANDPOINT_DAY, LOCATION_MAKE(x, y));
-        } else if (SDL_strcasecmp(key, "nightstand") == 0) {
+        } else if (tig_strcasecmp(key, "nightstand") == 0) {
             int64_t x;
             int64_t y;
 
-            sub_411880(&str, value);
+            map_read_token(&str, value);
             x = SDL_strtoll(value, NULL, 10);
 
-            sub_411880(&str, value);
+            map_read_token(&str, value);
             y = SDL_strtoll(value, NULL, 10);
 
             obj_field_int64_set(obj, OBJ_F_NPC_STANDPOINT_NIGHT, LOCATION_MAKE(x, y));
-        } else if (SDL_strcasecmp(key, "magic_tech_complexity") == 0) {
-            sub_411880(&str, value);
+        } else if (tig_strcasecmp(key, "magic_tech_complexity") == 0) {
+            map_read_token(&str, value);
             obj_field_int32_set(obj, OBJ_F_ITEM_MAGIC_TECH_COMPLEXITY, atoi(value));
-        } else if (SDL_strcasecmp(key, "level_scheme") == 0) {
-            sub_411880(&str, value);
+        } else if (tig_strcasecmp(key, "level_scheme") == 0) {
+            map_read_token(&str, value);
             obj_field_int32_set(obj, OBJ_F_CRITTER_AUTO_LEVEL_SCHEME, atoi(value));
-        } else if (SDL_strcasecmp(key, "faction") == 0) {
-            sub_411880(&str, value);
+        } else if (tig_strcasecmp(key, "faction") == 0) {
+            map_read_token(&str, value);
             obj_field_int32_set(obj, OBJ_F_NPC_FACTION, atoi(value));
         } else {
             tig_debug_printf("map_apply_obj_patch: Unknown attribute %s.\n", str);
@@ -1934,6 +2187,33 @@ void map_apply_obj_patch(int64_t obj, char* str)
 void map_enable_gender_check(void)
 {
     map_gender_check_enabled = true;
+}
+
+/**
+ * Reports one gender/description mismatch found by `map_gender_check`.
+ *
+ * FIX: The four call sites this replaces each passed a format string with *two*
+ * `%I64d` conversions but only one argument, the packed location. The original
+ * pushes two zero-extended 64-bit values - the location's low half and its high
+ * half, that is its x and y (0x4124A4-0x4124A9) - so the second conversion in
+ * CE was reading whatever followed in the varargs list.
+ *
+ * `%I64d` is a Microsoft spelling with no meaning to glibc, which parses it as
+ * the GNU `%I` flag plus a field width of 64, so the numbers also came out
+ * padded across 64 columns. `%lld` is what the original prints on MSVC and is
+ * correct everywhere CE builds.
+ *
+ * NOTE: `%I64d` is used in about ten other `tig_debug_printf` calls across
+ * `sector.c`, `anim.c` and `map.c`. Those have the right argument counts, so
+ * they only mis-format rather than reading garbage - see HANDOFF.
+ */
+static void map_gender_check_report(const char* what, const char* name, int64_t location)
+{
+    tig_debug_printf("%s: %s at location %lld %lld\n",
+        what,
+        name,
+        (long long)location_get_x(location),
+        (long long)location_get_y(location));
 }
 
 // 0x412390
@@ -1953,45 +2233,56 @@ void map_gender_check(void)
             if (obj_field_int32_get(obj, OBJ_F_TYPE) == OBJ_TYPE_NPC) {
                 const int description = obj_field_int32_get(obj, OBJ_F_DESCRIPTION);
                 if (description >= BP_NPC_BEGIN && description < BP_NPC_END) {
-                    const int actual_gender = stat_base_get(obj, STAT_GENDER);
-                    const int expected_gender = description % GENDER_COUNT;
-                    if (actual_gender == GENDER_MALE && expected_gender == GENDER_FEMALE) {
+                    // FIX (porting bug #156): the original reads the stat's level
+                    // (0x412418 call 0x4B0490, stat_level_get), not its base.
+                    const int actual_gender = stat_level_get(obj, STAT_GENDER);
+
+                    // FIX: The description number's parity says which gender the
+                    // description is written for, but with the *opposite*
+                    // convention to `Gender`: odd is female, even is male. The
+                    // original tests `description % 2 != 0` for female
+                    // (0x412434) and `== 0` for male (0x412479).
+                    //
+                    // Comparing that parity against `GENDER_FEMALE` directly, as
+                    // this did, inverted the first branch: it reported a male
+                    // critter carrying a *male* description and could never
+                    // catch the male-with-female-description case the message
+                    // names. The `FIXME: Wrong condition above` note was
+                    // attached to the second branch, which matches the binary.
+                    const bool description_is_female = (description % GENDER_COUNT) != 0;
+
+                    if (actual_gender == GENDER_MALE && description_is_female) {
                         object_examine(obj, obj, name);
 
                         location = obj_field_int64_get(obj, OBJ_F_LOCATION);
-                        tig_debug_printf("Male character with female description: %s at location %I64d %I64d\n",
-                            name,
-                            location);
-                    } else if (actual_gender == GENDER_FEMALE && expected_gender == GENDER_FEMALE) {
-                        // FIXME: Wrong condition above.
+                        map_gender_check_report("Male character with female description", name, location);
+                    } else if (actual_gender == GENDER_FEMALE && !description_is_female) {
                         object_examine(obj, obj, name);
 
                         location = obj_field_int64_get(obj, OBJ_F_LOCATION);
-                        tig_debug_printf("Female character with male description: %s at location %I64d %I64d\n",
-                            name,
-                            location);
+                        map_gender_check_report("Female character with male description", name, location);
                     }
                 }
 
                 const int unknown_description = obj_field_int32_get(obj, OBJ_F_CRITTER_DESCRIPTION_UNKNOWN);
                 if (unknown_description >= BP_NPC_BEGIN && unknown_description < BP_NPC_END) {
-                    const int actual_gender = stat_base_get(obj, STAT_GENDER);
-                    const int expected_gender = unknown_description % GENDER_COUNT;
-                    if (actual_gender == GENDER_MALE && expected_gender == GENDER_FEMALE) {
+                    // FIX (porting bug #156): as above (0x4124F9 call 0x4B0490).
+                    const int actual_gender = stat_level_get(obj, STAT_GENDER);
+
+                    // FIX: See the note on the description branch above - same
+                    // inverted parity test, same fix.
+                    const bool description_is_female = (unknown_description % GENDER_COUNT) != 0;
+
+                    if (actual_gender == GENDER_MALE && description_is_female) {
                         object_examine(obj, obj, name);
 
                         location = obj_field_int64_get(obj, OBJ_F_LOCATION);
-                        tig_debug_printf("Male character with female unknown description: %s at location %I64d %I64d\n",
-                            name,
-                            location);
-                    } else if (actual_gender == GENDER_FEMALE && expected_gender == GENDER_FEMALE) {
-                        // FIXME: Wrong condition above.
+                        map_gender_check_report("Male character with female unknown description", name, location);
+                    } else if (actual_gender == GENDER_FEMALE && !description_is_female) {
                         object_examine(obj, obj, name);
 
                         location = obj_field_int64_get(obj, OBJ_F_LOCATION);
-                        tig_debug_printf("Female character with male unknown description: %s at location %I64d %I64d\n",
-                            name,
-                            location);
+                        map_gender_check_report("Female character with male unknown description", name, location);
                     }
                 }
             }
@@ -2004,14 +2295,14 @@ bool map_list_info_load(void)
 {
     MesFileEntry mes_file_entry;
 
-    if (!mes_load("Rules\\MapList.mes", &dword_5D11D8)) {
+    if (!mes_load("Rules\\MapList.mes", &map_list_mes_file)) {
         return false;
     }
 
     tig_str_parse_set_separator(',');
 
     mes_file_entry.num = 5000;
-    while (mes_search(dword_5D11D8, &mes_file_entry)) {
+    while (mes_search(map_list_mes_file, &mes_file_entry)) {
         char* str = mes_file_entry.str;
         tig_str_parse_str_value(&str, map_list_info[map_list_info_count].name);
 
@@ -2019,7 +2310,7 @@ bool map_list_info_load(void)
         // overrun `MAP_NAME_LENGTH` and crash before this check
         if (strlen(map_list_info[map_list_info_count].name) >= MAP_NAME_LENGTH) {
             tig_debug_println("ERROR: Map name is too long");
-            mes_unload(dword_5D11D8);
+            mes_unload(map_list_mes_file);
             return false;
         }
 
@@ -2028,8 +2319,8 @@ bool map_list_info_load(void)
 
         if (str != NULL) {
             int type;
-            if (tig_str_match_named_str_to_list(&str, "Type:", off_59F058, MAP_TYPE_COUNT, &type)) {
-                dword_5D1214[type] = map_list_info_count + 1;
+            if (tig_str_match_named_str_to_list(&str, "Type:", map_type_names, MAP_TYPE_COUNT, &type)) {
+                map_type_to_map_index[type] = map_list_info_count + 1;
             }
         }
 
@@ -2056,7 +2347,7 @@ bool map_list_info_load(void)
         mes_file_entry.num++;
     }
 
-    mes_unload(dword_5D11D8);
+    mes_unload(map_list_mes_file);
     return true;
 }
 
@@ -2064,7 +2355,7 @@ bool map_list_info_load(void)
 int map_list_info_find(const char* name)
 {
     for (int index = 0; index < map_list_info_count; index++) {
-        if (SDL_strcasecmp(map_list_info[index].name, name) == 0) {
+        if (tig_strcasecmp(map_list_info[index].name, name) == 0) {
             return index;
         }
     }
@@ -2082,10 +2373,10 @@ bool map_list_info_set(int index, const char* name, int64_t x, int64_t y, bool i
     map_list_info[index].area = area;
 
     if (is_start_map) {
-        dword_5D1214[MAP_TYPE_START_MAP] = index + 1;
+        map_type_to_map_index[MAP_TYPE_START_MAP] = index + 1;
     } else {
-        if (dword_5D1214[MAP_TYPE_START_MAP] == index + 1) {
-            dword_5D1214[MAP_TYPE_START_MAP] = 0;
+        if (map_type_to_map_index[MAP_TYPE_START_MAP] == index + 1) {
+            map_type_to_map_index[MAP_TYPE_START_MAP] = 0;
         }
     }
 
@@ -2102,7 +2393,7 @@ bool map_list_info_add(const char* name, int64_t x, int64_t y, bool is_start_map
         return map_list_info_set(index, name, x, y, is_start_map, map_list_info[index].worldmap, map_list_info[index].area);
     }
 
-    index = map_list_info_find(off_59F3DC);
+    index = map_list_info_find(map_deleted_map_name);
     if (index != -1) {
         return map_list_info_set(index, name, x, y, is_start_map, -1, 0);
     }

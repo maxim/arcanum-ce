@@ -15,6 +15,7 @@
 #include "game/script_name.h"
 #include "game/stat.h"
 #include "game/tb.h"
+#include "game/uap.h"
 #include "ui/charedit_ui.h"
 #include "ui/intgame.h"
 #include "ui/inven_ui.h"
@@ -37,8 +38,8 @@ typedef struct DialogUiEntry {
     /* 185F */ char field_185F;
 } DialogUiEntry;
 
-static DialogUiEntry* sub_567420(int64_t obj);
-static void sub_5679C0(DialogUiEntry* entry);
+static DialogUiEntry* dialog_ui_entry_get(int64_t obj);
+static void dialog_ui_entry_end(DialogUiEntry* entry);
 static bool dialog_ui_process_option(DialogUiEntry* entry, int option);
 static bool dialog_ui_message_filter(TigMessage* msg);
 static void dialog_ui_execute_script(DialogUiEntry* entry, int line);
@@ -49,7 +50,7 @@ static void dialog_ui_speech_start(int64_t npc_obj, int64_t pc_obj, int speech_i
 static void dialog_ui_speech_stop(void);
 
 // 0x66DAB8
-static DialogUiEntry stru_66DAB8[8];
+static DialogUiEntry dialog_ui_entries[8];
 
 // 0x67B960
 static tig_sound_handle_t dialog_ui_speech_handle;
@@ -65,8 +66,8 @@ bool dialog_ui_init(GameInitInfo* init_info)
     (void)init_info;
 
     for (index = 0; index < MAX_ENTRIES; index++) {
-        stru_66DAB8[index].field_1850 = false;
-        stru_66DAB8[index].slot = index;
+        dialog_ui_entries[index].field_1850 = false;
+        dialog_ui_entries[index].slot = index;
     }
 
     script_set_callbacks(dialog_ui_start_dialog, dialog_ui_float_line);
@@ -94,8 +95,8 @@ void dialog_ui_reset(void)
     }
 
     for (index = 0; index < MAX_ENTRIES; index++) {
-        if (stru_66DAB8[index].field_1850) {
-            sub_5679C0(&(stru_66DAB8[index]));
+        if (dialog_ui_entries[index].field_1850) {
+            dialog_ui_entry_end(&(dialog_ui_entries[index]));
         }
     }
 }
@@ -103,15 +104,18 @@ void dialog_ui_reset(void)
 // 0x567400
 bool dialog_ui_is_in_dialog(int64_t obj)
 {
-    return sub_567420(obj)->field_1850;
+    return dialog_ui_entry_get(obj)->field_1850;
 }
 
 // 0x567420
-DialogUiEntry* sub_567420(int64_t obj)
+// NOTE: The original indexes by obj through a multiplayer lookup (0x4A2B10)
+// when the net is active; CE keeps only the single-player path (index 0),
+// consistent with multiplayer being out of scope.
+DialogUiEntry* dialog_ui_entry_get(int64_t obj)
 {
-    int index = 0;
+    (void)obj;
 
-    return &(stru_66DAB8[index]);
+    return &(dialog_ui_entries[0]);
 }
 
 // 0x567460
@@ -144,7 +148,7 @@ void dialog_ui_start_dialog(int64_t pc_obj, int64_t npc_obj, int script_num, int
         combat_critter_deactivate_combat_mode(pc_obj);
     }
 
-    entry = sub_567420(pc_obj);
+    entry = dialog_ui_entry_get(pc_obj);
 
     if (script_num != 0 && script_name_build_dlg_name(script_num, path, sizeof(path))) {
         if (!dialog_load(path, &(entry->dlg))) {
@@ -156,26 +160,26 @@ void dialog_ui_start_dialog(int64_t pc_obj, int64_t npc_obj, int script_num, int
         entry->state.npc_obj = npc_obj;
         entry->state.num = num;
         entry->state.script_num = script_num;
-        if (!sub_412FD0(&(entry->state))) {
+        if (!dialog_begin(&(entry->state))) {
             dialog_unload(entry->dlg);
             return;
         }
 
-        if (entry->state.field_17E8 == 4) {
+        if (entry->state.status == DIALOG_STATUS_FLOAT_AND_END) {
             dialog_ui_npc_say(entry->state.npc_obj,
                 entry->state.pc_obj,
                 TB_TYPE_WHITE,
                 TB_EXPIRE_DEFAULT,
                 entry->state.reply,
                 entry->state.speech_id);
-            sub_413280(&(entry->state));
+            dialog_end(&(entry->state));
             dialog_unload(entry->dlg);
             return;
         }
 
         if (player_is_local_pc_obj(pc_obj)) {
             if (!intgame_dialog_begin(dialog_ui_message_filter)) {
-                sub_413280(&(entry->state));
+                dialog_end(&(entry->state));
                 dialog_unload(entry->dlg);
                 return;
             }
@@ -183,13 +187,13 @@ void dialog_ui_start_dialog(int64_t pc_obj, int64_t npc_obj, int script_num, int
             dialog_ui_local_pc_dialog_active = true;
 
             if (!intgame_is_compact_interface()) {
-                sub_57CD60(pc_obj, npc_obj, str);
+                tb_ui_build_examine_text(pc_obj, npc_obj, str);
                 intgame_examine_object(pc_obj, npc_obj, str);
                 object_hover_obj_set(npc_obj);
             }
         }
 
-        sub_424070(pc_obj, 3, 0, true);
+        anim_interrupt_all_goals_of_obj(pc_obj, 3, 0, true);
         anim_goal_rotate(pc_obj, object_rot(pc_obj, npc_obj));
 
         if (critter_is_concealed(pc_obj)) {
@@ -206,7 +210,7 @@ void dialog_ui_start_dialog(int64_t pc_obj, int64_t npc_obj, int script_num, int
 
         dialog_ui_display(entry);
     } else {
-        sub_5681C0(pc_obj, npc_obj);
+        dialog_ui_say_npc_greeting(pc_obj, npc_obj);
     }
 }
 
@@ -217,7 +221,7 @@ void dialog_ui_end_dialog(int64_t obj, int a2)
 
     (void)a2;
 
-    entry = sub_567420(obj);
+    entry = dialog_ui_entry_get(obj);
     if (!entry->field_1850) {
         return;
     }
@@ -233,11 +237,11 @@ void dialog_ui_end_dialog(int64_t obj, int a2)
 
     tb_expire_in(entry->state.npc_obj, TB_EXPIRE_DEFAULT);
 
-    sub_413280(&(entry->state));
+    dialog_end(&(entry->state));
 }
 
 // 0x5679C0
-void sub_5679C0(DialogUiEntry* entry)
+void dialog_ui_entry_end(DialogUiEntry* entry)
 {
     if (!entry->field_1850) {
         return;
@@ -247,7 +251,7 @@ void sub_5679C0(DialogUiEntry* entry)
 
     dialog_unload(entry->dlg);
 
-    sub_413280(&(entry->state));
+    dialog_end(&(entry->state));
 }
 
 // 0x567A10
@@ -259,7 +263,7 @@ bool dialog_ui_is_local_pc_in_dialog(void)
 // 0x567A20
 void dialog_ui_notify_dialog_ended(int64_t obj)
 {
-    sub_567420(obj)->field_1850 = false;
+    dialog_ui_entry_get(obj)->field_1850 = false;
     if (player_is_local_pc_obj(obj)) {
         intgame_dialog_end();
         dialog_ui_local_pc_dialog_active = false;
@@ -269,7 +273,7 @@ void dialog_ui_notify_dialog_ended(int64_t obj)
 // 0x567A60
 void dialog_ui_notify_dialog_started(int64_t obj)
 {
-    sub_567420(obj)->field_1850 = true;
+    dialog_ui_entry_get(obj)->field_1850 = true;
     if (player_is_local_pc_obj(obj)) {
         if (intgame_dialog_begin(dialog_ui_message_filter)) {
             dialog_ui_local_pc_dialog_active = true;
@@ -290,27 +294,27 @@ bool dialog_ui_process_option(DialogUiEntry* entry, int option)
         entry->state.options[option]);
     tb_remove(entry->state.npc_obj);
     dialog_ui_speech_stop();
-    sub_413130(&(entry->state), option);
+    dialog_select_option(&(entry->state), option);
 
-    switch (entry->state.field_17E8) {
-    case 0:
+    switch (entry->state.status) {
+    case DIALOG_STATUS_CONTINUE:
         dialog_ui_display(entry);
         break;
-    case 1:
+    case DIALOG_STATUS_RETURN_TO_SCRIPT:
         dialog_ui_end_dialog(entry->state.pc_obj, 0);
         dialog_ui_execute_script(entry, 0);
         break;
-    case 2:
+    case DIALOG_STATUS_RUN_SCRIPT_LINE:
         dialog_ui_end_dialog(entry->state.pc_obj, 0);
-        dialog_ui_execute_script(entry, entry->state.field_17EC);
+        dialog_ui_execute_script(entry, entry->state.status_num);
         break;
-    case 3:
+    case DIALOG_STATUS_BARTER:
         if (is_pc) {
             intgame_dialog_clear();
             inven_ui_open(entry->state.pc_obj, entry->state.npc_obj, INVEN_UI_MODE_BARTER);
         }
         break;
-    case 4:
+    case DIALOG_STATUS_FLOAT_AND_END:
         dialog_ui_npc_say(entry->state.npc_obj,
             entry->state.pc_obj,
             TB_TYPE_WHITE,
@@ -319,31 +323,40 @@ bool dialog_ui_process_option(DialogUiEntry* entry, int option)
             entry->state.speech_id);
         dialog_ui_end_dialog(entry->state.pc_obj, 0);
         break;
-    case 5:
+    case DIALOG_STATUS_CHAREDIT:
         if (is_pc) {
             intgame_dialog_clear();
-            charedit_open(entry->state.npc_obj, CHAREDIT_MODE_PASSIVE);
+            // UAP (0x567FA9): the dialog-driven character editor opens in the
+            // editable mode, the same PASSIVE -> ACTIVE swap 4f1bb76 made for
+            // the follower context menu. Both halves of "distribute their
+            // character points yourself" (changelog line 686) - a follower can
+            // be levelled either from the context menu or from a dialog option
+            // whose result code is DIALOG_STATUS_CHAREDIT.
+            charedit_open(entry->state.npc_obj,
+                uap_fixes_enabled()
+                    ? CHAREDIT_MODE_ACTIVE
+                    : CHAREDIT_MODE_PASSIVE);
         }
         break;
-    case 6:
+    case DIALOG_STATUS_WORLDMAP:
         if (is_pc) {
             intgame_dialog_clear();
             wmap_ui_open();
         }
         break;
-    case 7:
+    case DIALOG_STATUS_SCHEMATICS:
         if (is_pc) {
             intgame_dialog_clear();
             schematic_ui_toggle(entry->state.npc_obj, entry->state.pc_obj);
         }
         break;
-    case 8:
+    case DIALOG_STATUS_IDENTIFY:
         if (is_pc) {
             intgame_dialog_clear();
             ui_show_inven_npc_identify(entry->state.pc_obj, entry->state.npc_obj);
         }
         break;
-    case 9:
+    case DIALOG_STATUS_REPAIR:
         if (is_pc) {
             intgame_dialog_clear();
             inven_ui_open(entry->state.pc_obj, entry->state.npc_obj, INVEN_UI_MODE_NPC_REPAIR);
@@ -361,27 +374,27 @@ bool dialog_ui_message_filter(TigMessage* msg)
     int option;
     int player;
 
-    entry = sub_567420(player_get_local_pc_obj());
+    entry = dialog_ui_entry_get(player_get_local_pc_obj());
 
     option = intgame_dialog_get_option(msg);
     if (option == -1) {
-        sub_5517A0(msg);
+        intgame_msg_is_over_iso_window(msg);
         return true;
     }
 
     if (!dialog_ui_process_option(entry, option)) {
-        sub_5517A0(msg);
+        intgame_msg_is_over_iso_window(msg);
     }
 
     return true;
 }
 
 // 0x5681C0
-void sub_5681C0(int64_t pc_obj, int64_t npc_obj)
+void dialog_ui_say_npc_greeting(int64_t pc_obj, int64_t npc_obj)
 {
     char text[1000];
 
-    sub_4132A0(npc_obj, pc_obj, text);
+    dialog_copy_npc_greeting_msg(npc_obj, pc_obj, text);
     dialog_ui_npc_say(npc_obj, pc_obj, TB_TYPE_WHITE, TB_EXPIRE_DEFAULT, text, -1);
 }
 
@@ -432,8 +445,8 @@ void dialog_ui_npc_say(int64_t npc_obj, int64_t pc_obj, int type, int expires_in
 {
     if (pc_obj != OBJ_HANDLE_NULL
         && !critter_is_dead(npc_obj)
-        && !sub_423300(npc_obj, NULL)) {
-        sub_424070(npc_obj, 3, 0, 1);
+        && !anim_is_busy(npc_obj, NULL)) {
+        anim_interrupt_all_goals_of_obj(npc_obj, 3, 0, 1);
         anim_goal_rotate(npc_obj, object_rot(npc_obj, pc_obj));
     }
 
@@ -449,8 +462,8 @@ void dialog_ui_pc_say(int64_t pc_obj, int64_t npc_obj, int type, int expires_in,
 {
     if (npc_obj != OBJ_HANDLE_NULL
         && !critter_is_dead(pc_obj)
-        && !sub_423300(pc_obj, NULL)) {
-        sub_424070(pc_obj, 3, 0, 1);
+        && !anim_is_busy(pc_obj, NULL)) {
+        anim_interrupt_all_goals_of_obj(pc_obj, 3, 0, 1);
         anim_goal_rotate(pc_obj, object_rot(pc_obj, npc_obj));
     }
 
@@ -467,8 +480,8 @@ void dialog_ui_notify_object_destroyed(int64_t obj)
     int index;
 
     for (index = 0; index < 8; index++) {
-        if (stru_66DAB8[index].state.pc_obj == obj
-            || stru_66DAB8[index].state.npc_obj == obj) {
+        if (dialog_ui_entries[index].state.pc_obj == obj
+            || dialog_ui_entries[index].state.npc_obj == obj) {
             dialog_ui_end_dialog(obj, 0);
         }
     }
@@ -489,7 +502,7 @@ void dialog_ui_speech_start(int64_t npc_obj, int64_t pc_obj, int speech_id)
     }
 
     dialog_ui_speech_stop();
-    sub_418A00(speech_id, &v1, &v2);
+    dialog_speech_id_unpack(speech_id, &v1, &v2);
 
     gender = stat_level_get(pc_obj, STAT_GENDER) != 0 ? 'm' : 'f';
     snprintf(path, sizeof(path),
@@ -516,4 +529,18 @@ void dialog_ui_speech_stop(void)
         tig_sound_destroy(dialog_ui_speech_handle);
         dialog_ui_speech_handle = TIG_SOUND_HANDLE_INVALID;
     }
+}
+
+// CE: the local player's open dialogue, for the replay's `inspect dialogue`
+// row; NULL when there is none.
+const DialogState* dialog_ui_local_state(void)
+{
+    DialogUiEntry* entry;
+
+    if (!dialog_ui_local_pc_dialog_active) {
+        return NULL;
+    }
+
+    entry = dialog_ui_entry_get(player_get_local_pc_obj());
+    return entry != NULL ? &(entry->state) : NULL;
 }

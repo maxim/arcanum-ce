@@ -312,7 +312,7 @@ bool gameuilib_save(void)
 
     // Retrieve start position of the first module.
     tig_file_fgetpos(stream, &start_pos);
-    tig_debug_printf("\ngameuilib_save: Start Pos: %lu\n", start_pos);
+    tig_debug_printf("\ngameuilib_save: Start Pos: %lu\n", (unsigned long)start_pos);
 
     // Save each module's state.
     for (index = 0; index < MODULE_COUNT; index++) {
@@ -329,8 +329,8 @@ bool gameuilib_save(void)
             tig_debug_printf("gameuilib_save: Function %d (%s) wrote to: %lu, Total: (%lu)\n",
                 index,
                 gameuilib_modules[index].name,
-                pos,
-                pos - start_pos);
+                (unsigned long)pos,
+                (unsigned long)(pos - start_pos));
             start_pos = pos;
 
             // Write sentinel.
@@ -341,9 +341,12 @@ bool gameuilib_save(void)
         }
     }
 
-    tig_file_fclose(stream);
+    // FIX: the buffered data2.sav flush is part of staging, as gamelib_save
+    // already treats data.sav's; a full disk fails here, not at fwrite
+    // (review 2026-10-22, finding 1).
+    int close_result = tig_file_fclose(stream);
 
-    if (index < MODULE_COUNT) {
+    if (index < MODULE_COUNT || close_result != 0) {
         // One of the module failed to write data, remove malformed data file.
         tig_file_remove(SAVE_CURRENT_DATA2_SAV);
         return false;
@@ -390,7 +393,7 @@ bool gameuilib_load(void)
 
     // Retrieve start position of the first module.
     tig_file_fgetpos(stream, &start_pos);
-    tig_debug_printf("gameuilib_load: Start Pos: %lu\n", start_pos);
+    tig_debug_printf("gameuilib_load: Start Pos: %lu\n", (unsigned long)start_pos);
 
     // Load each module's state.
     for (index = 0; index < MODULE_COUNT; index++) {
@@ -407,8 +410,8 @@ bool gameuilib_load(void)
             tig_debug_printf("gameuilib_load: Function %d (%s) read to: %lu, Total: (%lu)\n",
                 index,
                 gameuilib_modules[index].name,
-                pos,
-                pos - start_pos);
+                (unsigned long)pos,
+                (unsigned long)(pos - start_pos));
             start_pos = pos;
 
             // Read & verify sentinel.

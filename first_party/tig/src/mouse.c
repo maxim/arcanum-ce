@@ -122,6 +122,11 @@ static bool tig_mouse_initialized;
 
 static TigRect tig_mouse_screen_bounds;
 
+// CE: not in the original. Set by `tig_mouse_freeze`; see tig/mouse.h.
+// Deliberately not reset by `tig_mouse_init` - the pin outlives a device
+// reinit, which is the point of it.
+static bool tig_mouse_position_frozen;
+
 // 0x4FF020
 int tig_mouse_init(TigInitInfo* init_info)
 {
@@ -253,10 +258,37 @@ void tig_mouse_ping(void)
     }
 }
 
+// CE: not in the original - see tig/mouse.h.
+void tig_mouse_freeze(void)
+{
+    tig_mouse_position_frozen = true;
+
+    // Snap to the centre rather than freezing wherever the pointer happens to
+    // be. `tig_init` runs before the game asks for this, so by now the
+    // pointer may already have been moved by a real event.
+    tig_mouse_state.x = tig_mouse_screen_bounds.width / 2;
+    tig_mouse_state.y = tig_mouse_screen_bounds.height / 2;
+    tig_mouse_state.frame.x = tig_mouse_state.x - tig_mouse_state.offset_x;
+    tig_mouse_state.frame.y = tig_mouse_state.y - tig_mouse_state.offset_y;
+}
+
+// CE: not in the original - see tig/mouse.h.
+bool tig_mouse_frozen(void)
+{
+    return tig_mouse_position_frozen;
+}
+
 // 0x4FF3B0
 void tig_mouse_set_position(int x, int y)
 {
     TigMessage message;
+
+    // CE: a pinned pointer ignores movement. Dropping it here rather than at
+    // the event source keeps every caller - WNDPROC, SDL, the software cursor
+    // path - covered by one test.
+    if (tig_mouse_position_frozen) {
+        return;
+    }
 
     // Reset "idle" event.
     tig_mouse_idle_emitted = false;
@@ -304,6 +336,13 @@ void tig_mouse_set_button(int button, bool pressed)
         message.data.mouse.repeat = false;
         tig_message_enqueue(&message);
     } else {
+        // FIX (porting bug #355): a release is acted on only when the button
+        // was down or repeating (0x4ff528-0x4ff52c); CE sent a button-up for
+        // a lone release, such as one whose press went to another window.
+        if ((tig_mouse_state.flags & (tig_mouse_state_button_down_flags[button] | tig_mouse_state_button_down_repeat_flags[button])) == 0) {
+            return;
+        }
+
         tig_mouse_software_button_timestamps[button] = tig_ping_timestamp;
 
         tig_mouse_state.flags &= ~tig_mouse_state_button_down_flags[button];
@@ -377,6 +416,15 @@ void tig_mouse_display(void)
     // mouse cursor frame is negative (due to hotspot offset or dragging
     // inventory item near window border or outside of the window), both src and
     // dst rects need appropriate adjustments.
+    //
+    // NOTE: the cause was not local to this caller. `tig_video_blit` does the
+    // src-rect adjustment itself in the original (0x51F65C-0x51F6A4), for all
+    // six of its callers; CE had dropped it, and this workaround was added at
+    // the one call site where the artifact was noticed. That is porting bug
+    // #41, fixed in `video.c` 2026-08-25. This block is now redundant but
+    // harmless and is kept: it clamps against `tig_mouse_screen_bounds`, which
+    // is the same rect as `stru_610388`, so the engine's clamp finds nothing
+    // left to take off and all four deltas come out zero.
     dst_rect = tig_mouse_state.frame;
     if (tig_rect_intersection(&dst_rect, &tig_mouse_screen_bounds, &dst_rect) != TIG_OK) {
         return;
@@ -641,7 +689,8 @@ int tig_mouse_cursor_overlay(tig_art_id_t art_id, int x, int y)
 
     rc = tig_art_frame_data(art_id, &art_frame_data);
     if (rc != TIG_OK) {
-        // FIXME: Visibility is not restored.
+        // NOTE: Faithful. The cursor hidden above stays hidden: the original
+        // returns here without showing it (0x500194 to 0x500507).
         return rc;
     }
 

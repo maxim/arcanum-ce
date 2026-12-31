@@ -1,5 +1,6 @@
 #include "game/mt_item.h"
 
+#include "game/feature.h"
 #include "game/item.h"
 #include "game/magictech.h"
 #include "game/obj.h"
@@ -233,33 +234,40 @@ void handle_item_event_func(int64_t item_obj, int64_t parent_obj, int64_t extra_
 
         if ((trig & MT_ITEM_TRIG_TARGET_ATTACKER_ANY) != 0) {
             if ((trig & MT_ITEM_TRIG_TARGET_ATTACKER) != 0) {
-                sub_4440E0(extra_obj, &(mt_invocation.target_obj));
+                object_ref_init(extra_obj, &(mt_invocation.target_obj));
             } else if ((trig & MT_ITEM_TRIG_TARGET_ATTACKER_WEAPON) != 0) {
                 if (extra_obj != OBJ_HANDLE_NULL) {
-                    sub_4440E0(item_wield_get(extra_obj, ITEM_INV_LOC_WEAPON), &(mt_invocation.target_obj));
+                    object_ref_init(item_wield_get(extra_obj, ITEM_INV_LOC_WEAPON), &(mt_invocation.target_obj));
                 } else {
-                    sub_4440E0(OBJ_HANDLE_NULL, &(mt_invocation.target_obj));
+                    object_ref_init(OBJ_HANDLE_NULL, &(mt_invocation.target_obj));
                 }
             } else if ((trig & MT_ITEM_TRIG_TARGET_ATTACKER_ARMOR) != 0) {
                 if (extra_obj != OBJ_HANDLE_NULL) {
-                    sub_4440E0(item_wield_get(extra_obj, ITEM_INV_LOC_ARMOR), &(mt_invocation.target_obj));
+                    object_ref_init(item_wield_get(extra_obj, ITEM_INV_LOC_ARMOR), &(mt_invocation.target_obj));
                 } else {
-                    sub_4440E0(OBJ_HANDLE_NULL, &(mt_invocation.target_obj));
+                    object_ref_init(OBJ_HANDLE_NULL, &(mt_invocation.target_obj));
                 }
             } else {
-                sub_4440E0(OBJ_HANDLE_NULL, &(mt_invocation.target_obj));
+                object_ref_init(OBJ_HANDLE_NULL, &(mt_invocation.target_obj));
             }
         } else if ((trig & MT_ITEM_TRIG_PARENT_ATKS_LOCATION) != 0) {
             mt_invocation.target_loc = target_loc;
         } else {
-            sub_4440E0(parent_obj, &(mt_invocation.target_obj));
+            object_ref_init(parent_obj, &(mt_invocation.target_obj));
         }
 
         mt_invocation.trigger = flags;
         mt_invocation.flags |= MAGICTECH_INVOCATION_FRIENDLY;
 
+        // CE (`on-hit spells free`): mark what a weapon casts on damaging
+        // with it, so the hit's spell is not charged as the wielder's cast.
+        if ((flags & MT_ITEM_TRIG_PARENT_DMGS_OPPONENT_W_ITEM) != 0
+            && feature_enabled(FEATURE_ON_HIT_SPELLS_FREE)) {
+            mt_invocation.flags |= MAGICTECH_INVOCATION_CE_ON_HIT;
+        }
+
         if (store_attacker_obj != OBJ_HANDLE_NULL) {
-            sub_4440E0(store_attacker_obj, &(mt_invocation.attacker_obj));
+            object_ref_init(store_attacker_obj, &(mt_invocation.attacker_obj));
         }
 
         if (mt_invocation.target_obj.obj != OBJ_HANDLE_NULL
@@ -571,12 +579,12 @@ void handle_item_unwear_drop(int64_t item_obj, int64_t parent_obj, unsigned int 
 
         // Remove current effects.
         magictech_invocation_init(&mt_invocation, item_obj, mt_item_spell_to_magictech_spell(spell));
-        sub_4440E0(parent_obj, &(mt_invocation.target_obj));
-        sub_4573D0(&mt_invocation);
+        object_ref_init(parent_obj, &(mt_invocation.target_obj));
+        magictech_interrupt_matching(&mt_invocation);
 
         // Add new effects.
         magictech_invocation_init(&mt_invocation, item_obj, mt_item_spell_to_magictech_spell(spell));
-        sub_4440E0(parent_obj, &(mt_invocation.target_obj));
+        object_ref_init(parent_obj, &(mt_invocation.target_obj));
         mt_invocation.trigger = flags;
         if (mt_invocation.target_obj.obj != OBJ_HANDLE_NULL) {
             magictech_invocation_run(&mt_invocation);
@@ -606,7 +614,7 @@ bool mt_item_valid_ai_action(int64_t item_obj)
 {
     int spell;
 
-    // FIXME: Unused, probably should validate if item_obj is of item type.
+    // NOTE: Verified against 0x4CC171 - original calls obj_field_int32_get(item_obj, OBJ_F_TYPE) and discards the result; transcription faithful.
     obj_field_int32_get(item_obj, OBJ_F_TYPE);
 
     if (obj_field_int32_get(item_obj, OBJ_F_ITEM_SPELL_MANA_STORE) == 0) {
@@ -626,7 +634,7 @@ bool mt_item_valid_ai_action(int64_t item_obj)
         return false;
     }
 
-    // FIXME: Unused.
+    // NOTE: Verified against 0x4CC1D4 - original calls obj_field_int32_get(item_obj, OBJ_F_ITEM_AI_ACTION) and discards the result; transcription faithful.
     obj_field_int32_get(item_obj, OBJ_F_ITEM_AI_ACTION);
 
     return true;

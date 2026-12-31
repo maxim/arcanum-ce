@@ -1,6 +1,7 @@
 #include "tig/video.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 
 #include "tig/art.h"
@@ -41,7 +42,7 @@ typedef struct TigFadeState {
 
 static bool tig_video_window_create(TigInitInfo* init_info);
 static void tig_video_window_destroy(void);
-static bool sub_524830(void);
+static bool tig_video_color_masks_apply(void);
 static int tig_video_screenshot_make_internal(int key);
 static int tig_video_buffer_data_to_bmp(SDL_Surface* surface, TigRect* rect, const char* file_name);
 
@@ -52,7 +53,7 @@ static int tig_video_screenshot_key = -1;
 static TigVideoState tig_video_state;
 
 // 0x60FEF8
-static float tig_video_gamma;
+static float tig_video_gamma = 1.0f;
 
 // 0x61030C
 static int tig_video_bpp;
@@ -74,6 +75,13 @@ static bool tig_video_initialized;
 
 // 0x6103A0
 static bool tig_video_show_fps;
+
+// CE: how the frame is filtered when the screen texture is scaled to the
+// window - SDL's own scale modes, 0 nearest, 1 linear, 2 pixel art. Linear
+// by default, SDL's own and what CE always drew: zsogg compared the three
+// on a battle frame and chose it (card PG1). The game's `scale mode`
+// setting changes it.
+static SDL_ScaleMode tig_video_scale_mode = SDL_SCALEMODE_LINEAR;
 
 // 0x6103A4
 static int dword_6103A4;
@@ -97,7 +105,7 @@ int tig_video_init(TigInitInfo* init_info)
         return TIG_ERR_GENERIC;
     }
 
-    if (!sub_524830()) {
+    if (!tig_video_color_masks_apply()) {
         tig_video_window_destroy();
         return TIG_ERR_GENERIC;
     }
@@ -167,6 +175,92 @@ void tig_video_display_fps(void)
             prev = curr;
             counter = 0;
         }
+
+        // CE: a log line once a real second, the frames presented and the
+        // longest of them. Read from SDL's clock, not `tig_timer_now`: under
+        // the virtual clock every frame lasts 1/60 s, so the counter above
+        // reads 60 in every observed run however slow the frames are.
+        static Uint64 log_second_start;
+        static Uint64 log_last_frame;
+        static Uint64 log_longest;
+        static int log_frames;
+        Uint64 now = SDL_GetTicksNS();
+
+        if (log_last_frame != 0 && now - log_last_frame > log_longest) {
+            log_longest = now - log_last_frame;
+        }
+        log_last_frame = now;
+        log_frames++;
+
+        if (log_second_start == 0) {
+            log_second_start = now;
+        } else if (now - log_second_start >= SDL_NS_PER_SECOND) {
+            tig_debug_printf("TIG Video: %d fps, longest frame %.1f ms\n",
+                log_frames,
+                (double)log_longest / SDL_NS_PER_MS);
+            log_second_start = now;
+            log_longest = 0;
+            log_frames = 0;
+        }
+    }
+}
+
+// CE: see `tig_video_scale_mode`. A value outside SDL's three is linear.
+void tig_video_set_scale_mode(int mode)
+{
+    tig_video_scale_mode = mode == SDL_SCALEMODE_NEAREST || mode == SDL_SCALEMODE_PIXELART
+        ? (SDL_ScaleMode)mode
+        : SDL_SCALEMODE_LINEAR;
+
+    if (tig_video_state.texture != NULL) {
+        SDL_SetTextureScaleMode(tig_video_state.texture, tig_video_scale_mode);
+    }
+
+    tig_debug_printf("TIG Video: scale mode %d (%s)\n",
+        (int)tig_video_scale_mode,
+        tig_video_scale_mode == SDL_SCALEMODE_LINEAR         ? "linear"
+            : tig_video_scale_mode == SDL_SCALEMODE_PIXELART ? "pixel art"
+                                                             : "nearest");
+}
+
+// CE (card HW1): the part of the screen surface written since the last flip,
+// so `tig_video_flip` uploads only that to the GPU, and nothing at all on a
+// frame that drew nothing. `tig_video_blit` and `tig_video_fill` are the
+// only writers of the screen surface. Uploading the whole surface every frame
+// was free at 800x600 and is about 33 MB a frame at 4K.
+static SDL_Rect tig_video_dirty;
+static bool tig_video_dirty_any;
+
+static void tig_video_mark_dirty(const SDL_Rect* rect)
+{
+    int x2;
+    int y2;
+
+    if (rect->w <= 0 || rect->h <= 0) {
+        return;
+    }
+
+    if (!tig_video_dirty_any) {
+        tig_video_dirty = *rect;
+        tig_video_dirty_any = true;
+        return;
+    }
+
+    x2 = SDL_max(tig_video_dirty.x + tig_video_dirty.w, rect->x + rect->w);
+    y2 = SDL_max(tig_video_dirty.y + tig_video_dirty.h, rect->y + rect->h);
+    tig_video_dirty.x = SDL_min(tig_video_dirty.x, rect->x);
+    tig_video_dirty.y = SDL_min(tig_video_dirty.y, rect->y);
+    tig_video_dirty.w = x2 - tig_video_dirty.x;
+    tig_video_dirty.h = y2 - tig_video_dirty.y;
+}
+
+void tig_video_invalidate_screen(void)
+{
+    if (tig_video_state.surface != NULL) {
+        SDL_Rect whole = { 0, 0, tig_video_state.surface->w, tig_video_state.surface->h };
+
+        tig_video_dirty_any = false;
+        tig_video_mark_dirty(&whole);
     }
 }
 
@@ -187,20 +281,54 @@ int tig_video_blit(TigVideoBuffer* src_video_buffer, TigRect* src_rect, TigRect*
         return rc;
     }
 
-    native_src_rect.x = src_rect->x;
-    native_src_rect.y = src_rect->y;
-    native_src_rect.w = src_rect->width;
-    native_src_rect.h = src_rect->height;
+    // FIX (porting bug #41): the source rect must move and shrink by exactly
+    // as much as clamping took off the destination. CE copied `src_rect`
+    // verbatim, so a destination clipped at the LEFT or TOP edge drew the
+    // wrong region of the source - shifted instead of cut off.
+    //
+    // The original does this inside the blit, for every caller, at
+    // 0x51F65C-0x51F6A4: it builds the source RECT as
+    // `{src.x + (clamped.x - dst.x), src.y + (clamped.y - dst.y)}` with
+    // `right`/`bottom` from widths adjusted the same way.
+    //
+    // Right/bottom clipping was harmless here because SDL clips at the
+    // surface edge anyway; left/top clipping is what diverged. When the
+    // destination is fully on screen all four deltas are zero, so this is a
+    // no-op for the common case - and idempotent for a caller that already
+    // clamped, since `tig_mouse_screen_bounds` and `stru_610388` are the
+    // same rect.
+    native_src_rect.x = src_rect->x + (clamped_dst_rect.x - dst_rect->x);
+    native_src_rect.y = src_rect->y + (clamped_dst_rect.y - dst_rect->y);
+    native_src_rect.w = src_rect->width + (clamped_dst_rect.width - dst_rect->width);
+    native_src_rect.h = src_rect->height + (clamped_dst_rect.height - dst_rect->height);
 
     native_dst_rect.x = clamped_dst_rect.x;
     native_dst_rect.y = clamped_dst_rect.y;
     native_dst_rect.w = clamped_dst_rect.width;
     native_dst_rect.h = clamped_dst_rect.height;
 
-    SDL_BlitSurface(src_video_buffer->surface,
-        &native_src_rect,
-        tig_video_state.surface,
-        &native_dst_rect);
+    // FIX: the original checks the blit's result - it logs
+    // "DirectX error %d in tig_video_blit()" (the format string is at
+    // 0x5BF3E4, and is what names this function) and returns
+    // `TIG_ERR_BLIT` (11) at 0x51F794-0x51F7B0. CE dropped the result and
+    // returned TIG_OK unconditionally.
+    //
+    // Deliberately NOT numbered: no CE caller checks this function's result,
+    // so restoring it changes no behaviour today. It stops the next error
+    // being silent.
+    //
+    // The original's DDERR_SURFACELOST retry (compare against 0x887601C2,
+    // then IDirectDrawSurface::Restore at vtable +0x6C, then blit again) has
+    // no SDL analogue and is correctly absent - SDL surfaces are not lost.
+    if (!SDL_BlitSurface(src_video_buffer->surface,
+            &native_src_rect,
+            tig_video_state.surface,
+            &native_dst_rect)) {
+        return TIG_ERR_BLIT;
+    }
+
+    // SDL leaves the clipped destination in `native_dst_rect`.
+    tig_video_mark_dirty(&native_dst_rect);
 
     return TIG_OK;
 }
@@ -232,16 +360,46 @@ int tig_video_fill(const TigRect* rect, tig_color_t color)
         return TIG_ERR_GENERIC;
     }
 
+    tig_video_mark_dirty(&native_rect);
+
     return TIG_OK;
 }
 
 // 0x51F8F0
 int tig_video_flip(void)
 {
-    SDL_UpdateTexture(tig_video_state.texture, NULL, tig_video_state.surface->pixels, tig_video_state.surface->pitch);
+    // CE (card HW1): only what was drawn since the last flip.
+    if (tig_video_dirty_any) {
+        SDL_UpdateTexture(tig_video_state.texture,
+            &tig_video_dirty,
+            (const uint8_t*)tig_video_state.surface->pixels
+                + tig_video_dirty.y * tig_video_state.surface->pitch
+                + tig_video_dirty.x * SDL_BYTESPERPIXEL(tig_video_state.surface->format),
+            tig_video_state.surface->pitch);
+        tig_video_dirty_any = false;
+    }
 
     SDL_RenderClear(tig_video_state.renderer);
+
+    // The brightness (`tig_video_set_gamma`): below 1 the frame is drawn
+    // dimmed; above 1 it is drawn again, added at the excess, which clamps at
+    // full as the original's ramp does.
+    if (tig_video_gamma < 1.0f) {
+        SDL_SetTextureColorModFloat(tig_video_state.texture, tig_video_gamma, tig_video_gamma, tig_video_gamma);
+    }
     SDL_RenderTexture(tig_video_state.renderer, tig_video_state.texture, NULL, NULL);
+    if (tig_video_gamma < 1.0f) {
+        SDL_SetTextureColorModFloat(tig_video_state.texture, 1.0f, 1.0f, 1.0f);
+    } else if (tig_video_gamma > 1.0f) {
+        SDL_BlendMode texture_blend_mode;
+
+        SDL_GetTextureBlendMode(tig_video_state.texture, &texture_blend_mode);
+        SDL_SetTextureBlendMode(tig_video_state.texture, SDL_BLENDMODE_ADD);
+        SDL_SetTextureColorModFloat(tig_video_state.texture, tig_video_gamma - 1.0f, tig_video_gamma - 1.0f, tig_video_gamma - 1.0f);
+        SDL_RenderTexture(tig_video_state.renderer, tig_video_state.texture, NULL, NULL);
+        SDL_SetTextureColorModFloat(tig_video_state.texture, 1.0f, 1.0f, 1.0f);
+        SDL_SetTextureBlendMode(tig_video_state.texture, texture_blend_mode);
+    }
 
     if (tig_fade_state.enabled) {
         SDL_BlendMode blend_mode;
@@ -377,41 +535,44 @@ int tig_video_check_gamma_control(void)
 // This implementation prefers `steps` over `duration` - the decision is based
 // on subjective perception of default fade steps (48 steps) vs. default fade
 // duration (2 seconds) on a target 60 fps monitor. The steps approach takes
-// about 800 ms which is perfectly fine.
+// about 800 ms which is perfectly fine. `duration` still decides, as in the
+// original, whether there is a fade at all; an immediate one shows on the next
+// flip, where the original's gamma ramp changed the screen at once.
 //
 // 0x51FCA0
 int tig_video_fade(tig_color_t color, int steps, float duration, TigFadeFlags flags)
 {
-    int step;
-
-    (void)duration;
+    int target;
+    int alpha;
+    int remaining;
 
     if ((flags & TIG_FADE_IN) == 0) {
-        // Enable faded state.
-        tig_fade_state.enabled = true;
         tig_fade_state.color.r = (Uint8)tig_color_get_red(color);
         tig_fade_state.color.g = (Uint8)tig_color_get_green(color);
         tig_fade_state.color.b = (Uint8)tig_color_get_blue(color);
     }
 
-    if ((flags & TIG_FADE_IN) != 0) {
-        // Fade in by gradually reducing alpha from 255 (fully opaque) to 0
-        // (completely transparent).
-        for (step = 0; step < steps; step++) {
-            tig_fade_state.color.a = (Uint8)(255 - step * 255 / steps);
-            tig_video_flip();
-        }
+    // FIX (porting bug #365): the fade moves from where the screen is now,
+    // each step a 1/remaining share of what is left (0x51fddc-0x51fde4,
+    // 0x51fe76), so its last step lands on the target; with fewer than one
+    // step or under a second it is applied at once (0x51fd56-0x51fd71,
+    // 0x51fe95). CE restarted from clear or fully covered, stopped a step
+    // short of the colour, and on a zero-step fade-out kept the old cover.
+    target = (flags & TIG_FADE_IN) != 0 ? 0 : 255;
+    alpha = tig_fade_state.enabled ? tig_fade_state.color.a : 0;
+    tig_fade_state.enabled = true;
+
+    if (steps < 1 || duration < 1.0f) {
+        tig_fade_state.color.a = (Uint8)target;
     } else {
-        // Fade out by gradually increasing alpha from 0 (completely
-        // transparent) to 255 (fully opaque).
-        for (step = 0; step < steps; step++) {
-            tig_fade_state.color.a = (Uint8)(step * 255 / steps);
+        for (remaining = steps; remaining > 0; remaining--) {
+            alpha += (target - alpha) / remaining;
+            tig_fade_state.color.a = (Uint8)alpha;
             tig_video_flip();
         }
     }
 
     if ((flags & TIG_FADE_IN) != 0) {
-        // Disable faded state.
         tig_fade_state.enabled = false;
     }
 
@@ -425,7 +586,12 @@ int tig_video_set_gamma(float gamma)
         return TIG_OK;
     }
 
-    if (gamma < 0.0 || gamma >= 2.0) {
+    // FIX (porting bug #366): the brightness is applied, scaling the screen's
+    // colours by `gamma` with each clamped at full (0x520036-0x5200c2;
+    // `tig_video_flip` draws it), and a gamma that is not above zero is
+    // refused (0x52000a-0x520015). CE stored it and changed nothing on screen,
+    // while `tig_video_check_gamma_control` offered the slider.
+    if (!(gamma > 0.0f) || gamma >= 2.0f) {
         return TIG_ERR_INVALID_PARAM;
     }
 
@@ -454,6 +620,10 @@ int tig_video_buffer_create(TigVideoBufferCreateInfo* vb_create_info, TigVideoBu
         return TIG_ERR_OUT_OF_MEMORY;
     }
 
+    // CE: every buffer is a system-memory SDL surface. The original also
+    // carries the render-target and texture create flags into the buffer's
+    // (0x52031b-0x52032f), and skips the background fill for a texture; CE sets
+    // neither, so it fills every buffer. Only the 3-D path reads the first.
     video_buffer->flags |= TIG_VIDEO_BUFFER_SYSTEM_MEMORY;
 
     if ((vb_create_info->flags & TIG_VIDEO_BUFFER_CREATE_COLOR_KEY) != 0) {
@@ -553,6 +723,22 @@ int tig_video_buffer_lock(TigVideoBuffer* video_buffer)
     return TIG_OK;
 }
 
+// NOTE: there is no `lock_count <= 0` guard, and that is FAITHFUL. The
+// original at 0x520500 is instruction-for-instruction this shape:
+//
+//   cmp DWORD PTR [esi+0xac], 1     ; lock_count == 1?
+//   jne  ...                        ; skip the unlock if not
+//   ...  SDL_UnlockSurface equivalent, clear the LOCKED flag
+//   mov eax, DWORD PTR [esi+0xac]
+//   dec eax                         ; unconditional, no floor
+//   mov DWORD PTR [esi+0xac], eax
+//   xor eax, eax                    ; always TIG_OK
+//
+// So an unbalanced unlock drives `lock_count` negative in the original too,
+// after which the next `tig_video_buffer_lock` sees a non-zero count and
+// never actually locks the surface. Troika's bug, not a porting slip; adding
+// a guard here would diverge. Checked 2026-08-25 (roadmap P5.3).
+//
 // 0x520500
 int tig_video_buffer_unlock(TigVideoBuffer* video_buffer)
 {
@@ -813,10 +999,14 @@ int tig_video_buffer_line(TigVideoBuffer* video_buffer, TigLine* line, TigRect* 
 }
 
 // 0x520FB0
-int sub_520FB0(TigVideoBuffer* video_buffer, unsigned int flags)
+int tig_video_buffer_render_target_check(TigVideoBuffer* video_buffer, unsigned int flags)
 {
     TigVideoBufferData data;
 
+    // CE: only a blit with no flags passes; the original also passes one with
+    // only the mirror flags (0x520fb7 `test eax,0xfffffffc`), which its buffer
+    // blit then mirrors. CE's buffer blit does not mirror, so a mirrored art
+    // blit takes `art_blit`, which draws the same sprite.
     if (flags == 0) {
         return TIG_OK;
     }
@@ -878,11 +1068,16 @@ int tig_video_buffer_blit(TigVideoBufferBlitInfo* blit_info)
 
     tmp_rect = *blit_info->dst_rect;
 
+    // FIX (porting bug #368): the stretched corrections are rounded
+    // (0x5210d1-0x521175 `frndint`), and clipping by the destination maps back
+    // to the source by multiplying by the ratio (0x521231-0x5212c9 `fmul`,
+    // `frndint`), as `art_blit` does (#342, #343); CE truncated, and divided
+    // on the way back.
     if (stretched) {
-        tmp_rect.x += (int)((float)(blit_src_rect.x - blit_info->src_rect->x) / width_ratio);
-        tmp_rect.y += (int)((float)(blit_src_rect.y - blit_info->src_rect->y) / height_ratio);
-        tmp_rect.width -= (int)((float)(blit_info->src_rect->width - blit_src_rect.width) / width_ratio);
-        tmp_rect.height -= (int)((float)(blit_info->src_rect->height - blit_src_rect.height) / height_ratio);
+        tmp_rect.x += (int)lrintf((float)(blit_src_rect.x - blit_info->src_rect->x) / width_ratio);
+        tmp_rect.y += (int)lrintf((float)(blit_src_rect.y - blit_info->src_rect->y) / height_ratio);
+        tmp_rect.width -= (int)lrintf((float)(blit_info->src_rect->width - blit_src_rect.width) / width_ratio);
+        tmp_rect.height -= (int)lrintf((float)(blit_info->src_rect->height - blit_src_rect.height) / height_ratio);
     } else {
         tmp_rect.x += blit_src_rect.x - blit_info->src_rect->x;
         tmp_rect.y += blit_src_rect.y - blit_info->src_rect->y;
@@ -903,10 +1098,10 @@ int tig_video_buffer_blit(TigVideoBufferBlitInfo* blit_info)
     }
 
     if (stretched) {
-        blit_src_rect.x += (int)((float)(blit_dst_rect.x - tmp_rect.x) / width_ratio);
-        blit_src_rect.y += (int)((float)(blit_dst_rect.y - tmp_rect.y) / height_ratio);
-        blit_src_rect.width -= (int)((float)(tmp_rect.width - blit_dst_rect.width) / width_ratio);
-        blit_src_rect.height -= (int)((float)(tmp_rect.height - blit_dst_rect.height) / height_ratio);
+        blit_src_rect.x += (int)lrintf((float)(blit_dst_rect.x - tmp_rect.x) * width_ratio);
+        blit_src_rect.y += (int)lrintf((float)(blit_dst_rect.y - tmp_rect.y) * height_ratio);
+        blit_src_rect.width -= (int)lrintf((float)(tmp_rect.width - blit_dst_rect.width) * width_ratio);
+        blit_src_rect.height -= (int)lrintf((float)(tmp_rect.height - blit_dst_rect.height) * height_ratio);
     } else {
         blit_src_rect.x += blit_dst_rect.x - tmp_rect.x;
         blit_src_rect.y += blit_dst_rect.y - tmp_rect.y;
@@ -1005,6 +1200,50 @@ int tig_video_buffer_blit(TigVideoBufferBlitInfo* blit_info)
 
             src = (uint32_t*)((uint8_t*)src + blit_info->src_video_buffer->surface->pitch - 4 * blit_src_rect.width);
             dst = (uint32_t*)((uint8_t*)dst + blit_info->dst_video_buffer->surface->pitch - 4 * blit_dst_rect.width);
+        }
+
+        return TIG_OK;
+    }
+
+    // FIX (porting bug #367): a constant-alpha blit blends each channel as
+    // dst + (src - dst) * alpha[0] / 256, rounded down, keeping the colour key
+    // (0x522a38, 0x522cf7-0x522d84); CE copied the source, so text floaters
+    // drew at full strength to the end. The world map's note backdrop passes
+    // alpha 0 and so leaves its colour-keyed note untouched, as the original
+    // does. shortcut: unstretched only, since no caller stretches one; add
+    // the stretched walk if one does.
+    if ((blit_info->flags & TIG_VIDEO_BUFFER_BLIT_BLEND_ALPHA_CONST) != 0 && !stretched) {
+        int alpha = blit_info->alpha[0];
+        bool keyed = (blit_info->src_video_buffer->flags & TIG_VIDEO_BUFFER_COLOR_KEY) != 0;
+        int x;
+        int y;
+
+        for (y = 0; y < blit_dst_rect.height; y++) {
+            uint32_t* src = (uint32_t*)((uint8_t*)blit_info->src_video_buffer->surface->pixels
+                + blit_info->src_video_buffer->surface->pitch * (blit_src_rect.y + y)
+                + 4 * blit_src_rect.x);
+            uint32_t* dst = (uint32_t*)((uint8_t*)blit_info->dst_video_buffer->surface->pixels
+                + blit_info->dst_video_buffer->surface->pitch * (blit_dst_rect.y + y)
+                + 4 * blit_dst_rect.x);
+
+            for (x = 0; x < blit_dst_rect.width; x++) {
+                uint32_t s = src[x];
+                uint32_t d = dst[x];
+                uint32_t out = d & 0xFF000000u;
+                int shift;
+
+                if (keyed && s == blit_info->src_video_buffer->color_key) {
+                    continue;
+                }
+
+                for (shift = 0; shift < 24; shift += 8) {
+                    int sc = (int)((s >> shift) & 0xFFu);
+                    int dc = (int)((d >> shift) & 0xFFu);
+                    out |= (uint32_t)(dc + (((sc - dc) * alpha) >> 8)) << shift;
+                }
+
+                dst[x] = out;
+            }
         }
 
         return TIG_OK;
@@ -1222,6 +1461,10 @@ bool tig_video_window_create(TigInitInfo* init_info)
         ? init_info->window_name
         : "TIG";
 
+    // UAP (0x524119): the original DirectDraw test looked at flag 0x20 and UAP
+    // changes it to 0x8 to match its repurposed `-patchlvl` handler. This SDL3
+    // replacement uses `TIG_INITIALIZE_WINDOWED` (0x20), and main.c keeps both
+    // `-window` and `-patchlvl`, so the original test has no counterpart here.
     SDL_WindowFlags flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if ((init_info->flags & TIG_INITIALIZE_WINDOWED) == 0) {
         flags |= SDL_WINDOW_FULLSCREEN;
@@ -1297,6 +1540,8 @@ bool tig_video_window_create(TigInitInfo* init_info)
         return false;
     }
 
+    SDL_SetTextureScaleMode(texture, tig_video_scale_mode);
+
     SDL_PropertiesID texture_props = SDL_GetTextureProperties(texture);
     SDL_PixelFormat format = (SDL_PixelFormat)SDL_GetNumberProperty(texture_props, SDL_PROP_TEXTURE_FORMAT_NUMBER, 0);
 
@@ -1312,6 +1557,7 @@ bool tig_video_window_create(TigInitInfo* init_info)
     tig_video_state.renderer = renderer;
     tig_video_state.texture = texture;
     tig_video_state.surface = surface;
+    tig_video_invalidate_screen();
 
     stru_610388.x = 0;
     stru_610388.y = 0;
@@ -1324,6 +1570,11 @@ bool tig_video_window_create(TigInitInfo* init_info)
 // 0x5242F0
 void tig_video_window_destroy(void)
 {
+    // UAP (0x52439A): the diff row attributed to this symbol is actually the
+    // next DirectDraw routine at 0x524300, whose windowed-mode test UAP changes
+    // from flag 0x20 to 0x8. This function is the original one-instruction
+    // pointer clear and is unchanged; the changed routine is replaced by this
+    // SDL3 teardown, so nothing to port.
     if (tig_video_state.surface != NULL) {
         SDL_DestroySurface(tig_video_state.surface);
         tig_video_state.surface = NULL;
@@ -1346,7 +1597,7 @@ void tig_video_window_destroy(void)
 }
 
 // 0x524830
-bool sub_524830(void)
+bool tig_video_color_masks_apply(void)
 {
     int bpp;
     Uint32 r;
@@ -1429,7 +1680,11 @@ int tig_video_buffer_data_to_bmp(SDL_Surface* surface, TigRect* rect, const char
         blit_rect.w = rect->width;
         blit_rect.h = rect->height;
 
-        if (!SDL_BlitSurface(surface, &blit_rect, intermediate_surface, &blit_rect)) {
+        // FIX (porting bug #370): the rect is read from the surface into the
+        // file's own origin (0x526032-0x526058); CE also placed it at the
+        // rect's position, past the smaller surface. Latent: every caller
+        // saves a rect at 0,0.
+        if (!SDL_BlitSurface(surface, &blit_rect, intermediate_surface, NULL)) {
             SDL_DestroySurface(intermediate_surface);
             SDL_CloseIO(io);
             return TIG_ERR_GENERIC;

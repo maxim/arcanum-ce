@@ -15,8 +15,13 @@
 // 0x5D1138
 static ObjectID player_pc_oid;
 
+// The PC *prototype* handle from `proto_get_first_by_type(OBJ_TYPE_PC)`, which
+// `object_create` then instantiates into `player_pc_obj`. Prototype, not
+// instance - the two are one letter apart in use and nothing else distinguishes
+// them at the call site.
+//
 // 0x5D1150
-static int64_t qword_5D1150;
+static int64_t player_pc_proto_obj;
 
 // 0x5D1158
 static int64_t player_pc_obj;
@@ -44,7 +49,7 @@ void player_reset(void)
         player_pc_oid.type = OID_TYPE_NULL;
     }
 
-    qword_5D1150 = OBJ_HANDLE_NULL;
+    player_pc_proto_obj = OBJ_HANDLE_NULL;
 }
 
 // 0x40D720
@@ -54,7 +59,7 @@ void player_exit(void)
         player_pc_obj = OBJ_HANDLE_NULL;
     }
 
-    qword_5D1150 = OBJ_HANDLE_NULL;
+    player_pc_proto_obj = OBJ_HANDLE_NULL;
 }
 
 // 0x40D760
@@ -107,7 +112,7 @@ bool player_load(GameLoadInfo* load_info)
 }
 
 // 0x40D860
-void sub_40D860(void)
+void player_pc_obj_relookup(void)
 {
     if (player_pc_oid.type != OID_TYPE_NULL) {
         player_pc_obj = obj_pool_perm_lookup(player_pc_oid);
@@ -123,7 +128,7 @@ void player_create(void)
     int64_t y;
     int64_t loc;
 
-    qword_5D1150 = sub_468570(OBJ_TYPE_PC);
+    player_pc_proto_obj = proto_get_first_by_type(OBJ_TYPE_PC);
 
     map = map_current_map();
     if (map == 0
@@ -138,7 +143,7 @@ void player_create(void)
     tig_debug_printf("player_create: loc: X: %d, Y: %d\n",
         (int)LOCATION_GET_X(loc),
         (int)LOCATION_GET_Y(loc));
-    if (!object_create(qword_5D1150, loc, &player_pc_obj)) {
+    if (!object_create(player_pc_proto_obj, loc, &player_pc_obj)) {
         tig_debug_printf("player_create: Error: failed to create player!\n");
         exit(EXIT_FAILURE);
     }
@@ -184,7 +189,7 @@ int64_t player_get_local_pc_obj(void)
 }
 
 // 0x40DAB0
-bool sub_40DAB0(void)
+bool player_destroy(void)
 {
     if (player_pc_obj == OBJ_HANDLE_NULL) {
         return false;
@@ -198,7 +203,7 @@ bool sub_40DAB0(void)
 }
 
 // 0x40DAF0
-bool sub_40DAF0(int64_t obj)
+bool player_pc_obj_set(int64_t obj)
 {
     player_pc_obj = obj;
     if (obj != OBJ_HANDLE_NULL) {
@@ -228,15 +233,15 @@ bool player_obj_create_player(PlayerCreateInfo* player_create_info)
     char str[80];
 
     if (player_create_info->basic_prototype != -1) {
-        player_pc_prototype_obj = obj_pool_perm_lookup(obj_get_id(sub_4685A0(player_create_info->basic_prototype)));
+        player_pc_prototype_obj = obj_pool_perm_lookup(obj_get_id(proto_get_by_description(player_create_info->basic_prototype)));
     } else {
-        player_pc_prototype_obj = sub_468570(OBJ_TYPE_PC);
+        player_pc_prototype_obj = proto_get_first_by_type(OBJ_TYPE_PC);
     }
 
     if ((player_create_info->flags & PLAYER_CREATE_INFO_LOC) != 0) {
         loc = player_create_info->loc;
     } else {
-        // TODO: Looks the same as above, check.
+        // NOTE: Verified against 0x40DB70 - original has identical loc assignments in both flag branches; transcription faithful.
         loc = player_create_info->loc;
     }
 
@@ -246,7 +251,7 @@ bool player_obj_create_player(PlayerCreateInfo* player_create_info)
 
     if ((player_create_info->flags & PLAYER_CREATE_INFO_NETWORK) == 0) {
         if (player_pc_obj != OBJ_HANDLE_NULL) {
-            sub_40DAB0();
+            player_destroy();
         }
     }
 
@@ -270,7 +275,7 @@ bool player_obj_create_player(PlayerCreateInfo* player_create_info)
 
     if ((player_create_info->flags & PLAYER_CREATE_INFO_OBJ) != 0) {
         if (old_handle != player_create_info->obj) {
-            // FIXME: Using println with newline character.
+            // NOTE: Verified against 0x40DD38-0x40DD42 - original calls tig_debug_println with this same newline-terminated string; transcription faithful.
             tig_debug_println("ERROR: : object_create created new handle instead of using current one!\n");
         }
     }
@@ -288,7 +293,7 @@ bool player_obj_create_player(PlayerCreateInfo* player_create_info)
     }
 
     level_set(player_create_info->obj, 1);
-    sub_463E20(player_create_info->obj);
+    item_inventory_restock_contents(player_create_info->obj);
     obj_field_int32_set(player_create_info->obj, OBJ_F_CRITTER_INVENTORY_SOURCE, 0);
     ui_spell_maintain_refresh();
 

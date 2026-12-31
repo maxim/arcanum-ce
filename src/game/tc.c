@@ -1,5 +1,7 @@
 #include "game/tc.h"
 
+#include "game/highres_config.h"
+
 /**
  * The number of lines in the text conversation.
  */
@@ -170,7 +172,7 @@ bool tc_init(GameInitInfo* init_info)
     tc_intermediate_video_buffer_rect.x = 0;
     tc_intermediate_video_buffer_rect.y = 0;
     tc_intermediate_video_buffer_rect.width = window_data.rect.width;
-    tc_intermediate_video_buffer_rect.height = 100;
+    tc_intermediate_video_buffer_rect.height = highres_dialog_metrics()->window_height;
 
     // Create the scratch video buffer for rendering text (color keyed for
     // transparency).
@@ -194,7 +196,8 @@ bool tc_init(GameInitInfo* init_info)
     }
 
     // Set up font creation parameters.
-    tig_art_interface_id_create(229, 0, 0, 0, &art_id);
+    // DialogFont picks the face; art 229 is the stock size-12.
+    tig_art_interface_id_create(highres_dialog_metrics()->font_art, 0, 0, 0, &art_id);
     font.flags = TIG_FONT_SHADOW;
     font.art_id = art_id;
 
@@ -410,15 +413,21 @@ void tc_clear(bool compact)
     dword_5FF544 = false;
 
     // Set default content size and center it horizontally.
-    tc_content_rect.width = 400;
-    tc_content_rect.height = 100;
+    tc_content_rect.width = highres_dialog_metrics()->window_width;
+    tc_content_rect.height = highres_dialog_metrics()->window_height;
     tc_content_rect.x = (tc_iso_window_rect.width - tc_content_rect.width) / 2;
 
-    // Adjust vertical position depending on normal vs. compact mode.
+    // FIX (porting bug #371): the box sits 80 above the bottom in the compact
+    // interface and 160 in the normal one, as the High Resolution Patch writes
+    // them (Dialog.tph: 0x4C97F2 `Height - 80 - h`, 0x4C97FD `Height - 160 - h`;
+    // the UAP exe's 0x20D and 0x1BD at 1280x720). With the stock box at
+    // 800x600 that is the clean exe's 419 and 340 to a pixel (0x4C97F7
+    // `add eax,-181`; 0x4C97EC 299 in the view below the top bar). CE used 37
+    // and 159, so the compact box sat 43 low, on the hotkey bar.
     if (compact) {
-        tc_content_rect.y = tc_iso_window_rect.height - tc_content_rect.height - 37;
+        tc_content_rect.y = tc_iso_window_rect.height - tc_content_rect.height - 80;
     } else {
-        tc_content_rect.y = tc_iso_window_rect.height - tc_content_rect.height - 159;
+        tc_content_rect.y = tc_iso_window_rect.height - tc_content_rect.height - 160;
     }
 }
 
@@ -458,7 +467,7 @@ void tc_set_option(int index, const char* str)
     // Check of the mouse is over the option's rect and pick an appropriate
     // font.
     //
-    // TODO: Probably missing horizontal rect constraints.
+    // NOTE: Verified against 0x4C98DF-0x4C9934 - original constrains X only to the content rect, Y to both content and option rect; transcription faithful.
     if (tig_mouse_get_state(&mouse_state) == TIG_OK
         && mouse_state.x - tc_iso_window_rect.x >= tc_content_rect.x
         && mouse_state.y - tc_iso_window_rect.y >= tc_content_rect.y
@@ -687,4 +696,21 @@ void tc_render_internal(TigRectListNode* node)
         tig_rect_node_destroy(tmp_head);
         tmp_head = tmp_node;
     }
+}
+
+// CE: the screen point in the middle of reply row `index`, where a click picks
+// that reply (`tc_handle_message`'s arithmetic, inverted), for the replay's
+// `option` row. False when the box is not up or the row is empty.
+bool tc_option_point(int index, int* x, int* y)
+{
+    int row_height;
+
+    if (tc_editor || !tc_active || index < 0 || index >= TEXT_CONVERSATION_LINES || tc_options[index] == NULL) {
+        return false;
+    }
+
+    row_height = tc_intermediate_video_buffer_rect.height / TEXT_CONVERSATION_LINES;
+    *x = tc_iso_window_rect.x + tc_content_rect.x + tc_content_rect.width / 2;
+    *y = tc_iso_window_rect.y + tc_content_rect.y + index * row_height + row_height / 2;
+    return true;
 }

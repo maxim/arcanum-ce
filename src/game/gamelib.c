@@ -12,12 +12,15 @@
 #include "game/bless.h"
 #include "game/brightness.h"
 #include "game/broadcast.h"
+#include "game/ce_mods.h"
 #include "game/ci.h"
 #include "game/critter.h"
 #include "game/curse.h"
 #include "game/description.h"
+#include "game/determinism.h"
 #include "game/dialog.h"
 #include "game/facade.h"
+#include "game/feature.h"
 #include "game/gameinit.h"
 #include "game/gfade.h"
 #include "game/gmovie.h"
@@ -45,12 +48,14 @@
 #include "game/party.h"
 #include "game/player.h"
 #include "game/portrait.h"
+#include "game/provenance.h"
 #include "game/quest.h"
 #include "game/random.h"
 #include "game/reaction.h"
 #include "game/reputation.h"
 #include "game/roof.h"
 #include "game/rumor.h"
+#include "game/save_transaction.h"
 #include "game/script.h"
 #include "game/script_name.h"
 #include "game/sector.h"
@@ -69,6 +74,7 @@
 #include "game/timeevent.h"
 #include "game/townmap.h"
 #include "game/trap.h"
+#include "game/uap.h"
 #include "game/ui.h"
 #include "game/wall.h"
 #include "game/wallcheck.h"
@@ -136,11 +142,11 @@ static GameLibModule gamelib_modules[] = {
     { "Critter", critter_init, NULL, NULL, NULL, critter_exit, NULL, NULL, NULL, NULL, NULL },
     { "Name", name_init, NULL, NULL, NULL, name_exit, NULL, NULL, NULL, NULL, NULL },
     { "ScriptName", script_name_init, NULL, script_name_mod_load, script_name_mod_unload, script_name_exit, NULL, NULL, NULL, NULL, NULL },
-    { "Portait", portrait_init, NULL, NULL, NULL, portrait_exit, NULL, NULL, NULL, NULL, NULL },
+    { "Portrait", portrait_init, NULL, NULL, NULL, portrait_exit, NULL, NULL, NULL, NULL, NULL },
     { "AnimFX", animfx_init, NULL, NULL, NULL, animfx_exit, NULL, NULL, NULL, NULL, NULL },
     { "Script", script_init, script_reset, script_mod_load, script_mod_unload, script_exit, NULL, NULL, script_save, script_load, NULL },
     { "MagicTech", magictech_init, magictech_reset, NULL, NULL, magictech_exit, NULL, NULL, NULL, NULL, NULL },
-    { "MT-AT", mt_ai_init, mt_ai_reset, NULL, NULL, mt_ai_exit, NULL, NULL, NULL, NULL, NULL },
+    { "MT-AI", mt_ai_init, mt_ai_reset, NULL, NULL, mt_ai_exit, NULL, NULL, NULL, NULL, NULL },
     { "MT-Item", mt_item_init, NULL, NULL, NULL, mt_item_exit, NULL, NULL, NULL, NULL, NULL },
     { "Spell", spell_init, NULL, NULL, NULL, spell_exit, NULL, NULL, NULL, NULL, NULL },
     { "Stat", stat_init, NULL, NULL, NULL, stat_exit, NULL, NULL, NULL, NULL, NULL },
@@ -206,6 +212,18 @@ static char gamelib_default_module_name[TIG_MAX_PATH] = "Arcanum";
 // 0x5CFF08
 static char gamelib_mod_dir_path[TIG_MAX_PATH];
 
+// CE (`ce save folder`, release 1, R2): CE's own save folder.
+#define GAMELIB_CE_SAVE_DIR "SaveCE"
+
+// CE (release 1, R3): CE's own loose data layer.
+#define GAMELIB_CE_DATA_DIR "ce-data"
+
+// CE (release 1, R4): CE's own settings file, when present.
+#define GAMELIB_CE_CONFIG "arcanum-ce.cfg"
+
+// CE (release 1, R9): the log file `log file` writes, in the game folder.
+#define GAMELIB_LOG_FILE "arcanum-ce.log"
+
 // 0x5D000C
 static TigRectListNode* gamelib_pending_dirty_rects_head;
 
@@ -218,7 +236,7 @@ static TigRect gamelib_iso_content_rect;
 // 0x5D0028
 static char gamelib_mod_patch_paths[GAMELIB_MAX_PATCH_COUNT][TIG_MAX_PATH];
 
-// FIXME: Should be of TIG_MAX_PATH (260), not 256.
+// NOTE: Verified - original allocation is 256 bytes (0x5D0A50..0x5D0B50); the 260-byte claim is incorrect.
 //
 // 0x5D0A50
 static char byte_5D0A50[256];
@@ -226,8 +244,11 @@ static char byte_5D0A50[256];
 // 0x5D0B50
 static ViewOptions gamelib_view_options;
 
+// The partial-install module directory (0x404FA1 writes it): set only by the
+// fallback the NOTE in gamelib_init says CE does not carry, so always empty.
+//
 // 0x5D0B58
-static char byte_5D0B58[TIG_MAX_PATH];
+static char gamelib_mod_install_dir_path[TIG_MAX_PATH];
 
 // 0x5D0D60
 static TigRect gamelib_iso_content_rect_ex;
@@ -257,7 +278,7 @@ static int gamelib_game_difficulty;
 static bool gamelib_mod_loaded;
 
 // 0x5D0EA4
-static char byte_5D0EA4[TIG_MAX_PATH];
+static char gamelib_loaded_mod_name[TIG_MAX_PATH];
 
 // 0x5D0FA8
 static char gamelib_mod_dat_path[TIG_MAX_PATH];
@@ -272,7 +293,7 @@ static TigGuid gamelib_mod_guid;
 static int gamelib_thumbnail_width;
 
 // 0x5D10C4
-static bool dword_5D10C4;
+static bool gamelib_mod_guid_valid;
 
 // 0x5D10D4
 static GameExtraSaveFunc gamelib_extra_save_func;
@@ -318,13 +339,58 @@ bool gamelib_init(GameInitInfo* init_info)
     if (init_info->editor) {
         settings_init(&settings, "worlded.cfg");
     } else {
-        settings_init(&settings, "arcanum.cfg");
+        // CE (release 1, R4, 2026-10-13): a release keeps CE's settings in
+        // their own file, so the original's `arcanum.cfg` is never touched.
+        // Without `arcanum-ce.cfg`, CE reads and writes `arcanum.cfg` as ever.
+        FILE* ce_config = fopen(GAMELIB_CE_CONFIG, "rt");
+        if (ce_config != NULL) {
+            fclose(ce_config);
+            settings_init(&settings, GAMELIB_CE_CONFIG);
+            tig_debug_printf("gamelib: settings from %s\n", GAMELIB_CE_CONFIG);
+        } else {
+            settings_init(&settings, "arcanum.cfg");
+        }
     }
 
     settings_load(&settings);
 
     settings_register(&settings, DIFFICULTY_KEY, "1", difficulty_changed);
     difficulty_changed();
+
+    // Before any module that attaches a change callback, and after
+    // `settings_load` so a value already in the config wins over the default.
+    feature_init();
+
+    // CE (release 1, R4): enabled mod bundles set their switches for this
+    // session, before anything reads a switch (`ce_mods.h`).
+    ce_mods_init();
+
+    // CE (`log file`; release 1, R9): the log a player attaches to a bug
+    // report, `arcanum-ce.log` in the game folder, fresh each start. tig has
+    // kept every line so far, so it starts at the first one.
+    if (feature_enabled(FEATURE_LOG_FILE)) {
+        if (!tig_debug_log_file_open(GAMELIB_LOG_FILE)) {
+            tig_debug_printf("gamelib: cannot write the log file %s\n", GAMELIB_LOG_FILE);
+        }
+    } else {
+        tig_debug_log_file_discard_early();
+    }
+
+    // CE (`ce save folder`; release 1, R2, zsogg 2026-10-13): CE's saves go to
+    // their own folder, `SaveCE` beside the original's `Save` in the module,
+    // because the original cannot load a save CE wrote (the area count, card
+    // H4). Every relative `save\...` path is redirected in the file layer
+    // (`tig_file_set_save_dir`), so the game's paths stay as written. Read
+    // once, here, before the first save path is touched; changing it takes
+    // effect at the next start.
+    tig_file_set_save_dir(feature_enabled(FEATURE_CE_SAVE_FOLDER) ? GAMELIB_CE_SAVE_DIR : NULL);
+
+    // CE (`save scratch in memory`, card HW1): `Save\\Current`, the scratch
+    // folder a load unpacks the slot into and a save packs, in memory. Read
+    // once, here, after the save folder and before anything touches it.
+    tig_file_set_scratch_in_memory(feature_enabled(FEATURE_SAVE_SCRATCH_IN_MEMORY));
+
+    uap_init();
 
     gamelib_mod_loaded = false;
     gamelib_load_data();
@@ -376,7 +442,16 @@ bool gamelib_init(GameInitInfo* init_info)
 
     gamelib_view_options.type = VIEW_TYPE_ISOMETRIC;
 
+    // NOTE: the original's partial-install fallback is not carried: 0x404930
+    // reads `installed_mode`/`installed_from` from the registry, and three
+    // sites (here, gamelib_load_data, gamelib_load_module_data) then mount
+    // `<installed_from>\Sierra\Arcanum\...` archives and module directories.
+    // A CD install has no counterpart on this port's platforms.
     for (index = 0; index < MODULE_COUNT; index++) {
+        // FIX (porting bug #194): the platform is pinged before each module's
+        // init (0x402307 calls tig_ping at the top of every iteration); CE
+        // skipped it, so a slow init could starve the window.
+        tig_ping();
         if (gamelib_modules[index].init_func != NULL) {
             if (!gamelib_modules[index].init_func(init_info)) {
                 tig_debug_printf("gamelib_init(): init function %d (%s) failed\n",
@@ -393,6 +468,12 @@ bool gamelib_init(GameInitInfo* init_info)
             }
         }
     }
+
+    // CE: after the module loop, deliberately. `random_init` seeds the RNG
+    // from `time(NULL)`, so pinning the seed has to happen once every module
+    // that touches the clock has had its turn. No-op unless the run asked for
+    // reproducible mode.
+    determinism_init();
 
     return true;
 }
@@ -480,8 +561,8 @@ void gamelib_exit(void)
 
     if (tig_file_is_directory("Save\\Current")) {
         if (!tig_file_empty_directory("Save\\Current")) {
-            // FIXME: Typo in function name, this is definitely not
-            // `gamelib_init`.
+            // NOTE: Verified - string at 0x59B32C literally reads "gamelib_init(): error emptying folder %s\n"; CE matches.
+
             tig_debug_printf("gamelib_init(): error emptying folder %s\n", "Save\\Current");
         }
     }
@@ -556,7 +637,9 @@ void gamelib_resize(GameResizeInfo* resize_info)
 // 0x402780
 void gamelib_default_module_name_set(const char* name)
 {
-    strcpy(gamelib_default_module_name, name);
+    // FIX: bounded; `-mod:` hands this up to 254 bytes of command line and
+    // the copy was unchecked (review 2026-10-22, finding 5).
+    SDL_strlcpy(gamelib_default_module_name, name, sizeof(gamelib_default_module_name));
 }
 
 // 0x4027B0
@@ -594,7 +677,7 @@ void gamelib_modlist_create(GameModuleList* module_list, int type)
         is_file = false;
         dot = strrchr(file_list.entries[file_index].path, '.');
         if (dot != NULL) {
-            if (SDL_strcasecmp(dot, ".dat") == 0
+            if (tig_strcasecmp(dot, ".dat") == 0
                 && (file_list.entries[file_index].attributes & TIG_FILE_ATTRIBUTE_SUBDIR) == 0) {
                 *dot = '\0';
                 is_file = true;
@@ -608,7 +691,7 @@ void gamelib_modlist_create(GameModuleList* module_list, int type)
             found = false;
             module_index = module_list->count;
             while (module_index > 0) {
-                if (SDL_strcasecmp(file_list.entries[file_index].path, module_list->paths[module_index - 1]) == 0) {
+                if (tig_strcasecmp(file_list.entries[file_index].path, module_list->paths[module_index - 1]) == 0) {
                     found = true;
                     break;
                 }
@@ -616,11 +699,11 @@ void gamelib_modlist_create(GameModuleList* module_list, int type)
             }
 
             if (!found) {
-                strcpy(path, "Modules\\");
-                strcat(path, file_list.entries[file_index].path);
-                if (is_file) {
-                    strcat(path, ".dat");
-                }
+                // FIX: one bounded write; a 255-byte entry name overflowed the
+                // chain of copies (review 2026-10-22, finding 5).
+                snprintf(path, sizeof(path), "Modules\\%s%s",
+                    file_list.entries[file_index].path,
+                    is_file ? ".dat" : "");
 
                 tig_file_repository_add(path);
                 have_mp = tig_file_exists_in_path(path, "mp.txt", NULL);
@@ -630,7 +713,7 @@ void gamelib_modlist_create(GameModuleList* module_list, int type)
                     module_list->paths = (char**)REALLOC(module_list->paths, sizeof(module_list->paths) * (module_list->count + 1));
                     module_list->paths[module_list->count] = STRDUP(file_list.entries[file_index].path);
 
-                    if (SDL_strcasecmp(byte_5D0EA4, file_list.entries[file_index].path) == 0) {
+                    if (tig_strcasecmp(gamelib_loaded_mod_name, file_list.entries[file_index].path) == 0) {
                         module_list->selected = module_list->count;
                     }
 
@@ -658,6 +741,61 @@ void gamelib_modlist_destroy(GameModuleList* module_list)
     module_list->paths = NULL;
 }
 
+// CE (`ce save folder`, R2): the save folder's name for an explicit path.
+static const char* gamelib_save_dir_name(void)
+{
+    const char* name = tig_file_save_dir();
+    return name[0] != '\0' ? name : "save";
+}
+
+// CE (`ce save folder`; release 1, R2): the first time a module is loaded with
+// CE's own save folder and that folder does not exist, the original's saved
+// games are copied into it - one way: CE reads the original's saves, and the
+// original's folder is only ever read. The slot files only; `Current` and
+// CE's transaction folder are working state. Later saves made by the original
+// are not copied again.
+static void gamelib_save_import(void)
+{
+    char ce_dir[TIG_MAX_PATH];
+    char pattern[TIG_MAX_PATH];
+    char src[TIG_MAX_PATH];
+    char dst[TIG_MAX_PATH];
+    TigFileList file_list;
+    unsigned int index;
+    int copied = 0;
+
+    if (tig_file_save_dir()[0] == '\0' || gamelib_mod_dir_path[0] == '\0') {
+        return;
+    }
+
+    snprintf(ce_dir, sizeof(ce_dir), "%s\\%s", gamelib_mod_dir_path, tig_file_save_dir());
+    if (tig_file_is_directory(ce_dir)) {
+        return;
+    }
+    if (!tig_file_mkdir(ce_dir)) {
+        tig_debug_printf("gamelib: could not create %s\n", ce_dir);
+        return;
+    }
+
+    snprintf(pattern, sizeof(pattern), "%s\\save\\slot*.*", gamelib_mod_dir_path);
+    tig_file_list_create(&file_list, pattern);
+    for (index = 0; index < file_list.count; index++) {
+        if ((file_list.entries[index].attributes & TIG_FILE_ATTRIBUTE_SUBDIR) != 0) {
+            continue;
+        }
+        snprintf(src, sizeof(src), "%s\\save\\%s", gamelib_mod_dir_path, file_list.entries[index].path);
+        snprintf(dst, sizeof(dst), "%s\\%s", ce_dir, file_list.entries[index].path);
+        if (tig_file_copy(src, dst)) {
+            copied++;
+        } else {
+            tig_debug_printf("gamelib: could not copy %s into %s\n", src, ce_dir);
+        }
+    }
+    tig_file_list_destroy(&file_list);
+    tig_debug_printf("gamelib: CE's save folder %s created; %d file(s) of the original's saves copied\n",
+        ce_dir, copied);
+}
+
 // 0x402A50
 bool gamelib_mod_load(const char* path)
 {
@@ -675,7 +813,9 @@ bool gamelib_mod_load(const char* path)
         tig_file_repository_guid(gamelib_mod_dat_path, &gamelib_mod_guid);
     }
 
-    dword_5D10C4 = true;
+    gamelib_mod_guid_valid = true;
+
+    gamelib_save_import();
 
     if (tig_file_is_directory("Save\\Current")) {
         if (!tig_file_is_empty_directory("Save\\Current")) {
@@ -725,7 +865,7 @@ bool gamelib_mod_load(const char* path)
         }
     }
 
-    strcpy(byte_5D0EA4, path);
+    strcpy(gamelib_loaded_mod_name, path);
     gamelib_mod_loaded = true;
 
     return true;
@@ -734,7 +874,7 @@ bool gamelib_mod_load(const char* path)
 // 0x402C20
 bool gamelib_mod_guid_get(TigGuid* guid_ptr)
 {
-    if (!dword_5D10C4) {
+    if (!gamelib_mod_guid_valid) {
         return false;
     }
 
@@ -754,6 +894,11 @@ void gamelib_mod_unload(void)
                 gamelib_modules[index].mod_unload_func();
             }
         }
+        // FIX (porting bug #196): the module's data - its directory, .dat and
+        // patch repositories, path and GUID - is unloaded with it (0x402C83
+        // calls gamelib_unload_module_data); CE left them mounted for the
+        // next module.
+        gamelib_unload_module_data();
         gamelib_mod_loaded = false;
     }
 }
@@ -767,6 +912,11 @@ bool gamelib_in_reset(void)
 // 0x402CB0
 int gamelib_cheat_level_get(void)
 {
+    // UAP (0x402CB0, 0x402CC6): the release build stubbed this getter to
+    // `xor eax, eax` and the setter to store a hardcoded 0. UAP restores the
+    // global read and makes the setter store 3. CE already implements the
+    // unstubbed pair, so there is nothing to port; see main.c's `-cheatmode`
+    // note.
     return gamelib_cheat_level;
 }
 
@@ -813,14 +963,14 @@ void gamelib_invalidate_rect(TigRect* rect)
 
     if (in_draw) {
         if (gamelib_pending_dirty_rects_head != NULL) {
-            sub_52D480(&gamelib_pending_dirty_rects_head, &dirty_rect);
+            tig_rect_list_add_disjoint(&gamelib_pending_dirty_rects_head, &dirty_rect);
         } else {
             gamelib_pending_dirty_rects_head = tig_rect_node_create();
             gamelib_pending_dirty_rects_head->rect = dirty_rect;
         }
     } else {
         if (gamelib_dirty_rects_head != NULL) {
-            sub_52D480(&gamelib_dirty_rects_head, &dirty_rect);
+            tig_rect_list_add_disjoint(&gamelib_dirty_rects_head, &dirty_rect);
         } else {
             gamelib_dirty_rects_head = tig_rect_node_create();
             gamelib_dirty_rects_head->rect = dirty_rect;
@@ -925,6 +1075,32 @@ void gamelib_current_mode_name_set(const char* name)
     }
 }
 
+// CE: recovery returns a verdict. Callers must not read a partly restored slot.
+//
+// The verdict is also remembered, because refusing to enumerate makes the save
+// list arrive **empty**, and empty is what a player with no saved games sees.
+// Those two readings are not close: one says "retry or inspect Save", the other
+// says "start over". `gamelib_slot_recovery_blocked` lets the UI tell them
+// apart without teaching it anything about the transaction.
+static bool gamelib_slot_recovery_blocked;
+
+bool gamelib_slot_recover(void)
+{
+    if (!save_transaction_recover()) {
+        tig_debug_printf("gamelib: save recovery incomplete; files retained, save/list/load blocked\n");
+        gamelib_slot_recovery_blocked = true;
+        return false;
+    }
+    gamelib_slot_recovery_blocked = false;
+    return true;
+}
+
+// CE: did the last recovery attempt leave saves unreadable?
+bool gamelib_slot_recovery_blocked_get(void)
+{
+    return gamelib_slot_recovery_blocked;
+}
+
 // 0x403030
 bool gamelib_save(const char* name, const char* description)
 {
@@ -942,6 +1118,10 @@ bool gamelib_save(const char* name, const char* description)
 
     tig_debug_printf("\ngamelib_save(): Saving to File: %s.\n", name);
     tig_timer_now(&start_time);
+
+    if (!save_transaction_begin()) {
+        return false;
+    }
 
     in_save = true;
 
@@ -973,7 +1153,7 @@ bool gamelib_save(const char* name, const char* description)
     }
 
     tig_file_fgetpos(stream, &start_pos);
-    tig_debug_printf("gamelib_save: Start Pos: %lu\n", start_pos);
+    tig_debug_printf("gamelib_save: Start Pos: %lu\n", (unsigned long)start_pos);
 
     ui_progressbar_update(1);
 
@@ -990,8 +1170,8 @@ bool gamelib_save(const char* name, const char* description)
             duration = tig_timer_elapsed(time);
             tig_file_fgetpos(stream, &pos);
             tig_debug_printf(" wrote to: %lu, Total: (%lu), Time (ms): %d\n",
-                pos,
-                pos - start_pos,
+                (unsigned long)pos,
+                (unsigned long)(pos - start_pos),
                 duration);
             start_pos = pos;
 
@@ -999,14 +1179,18 @@ bool gamelib_save(const char* name, const char* description)
                 tig_debug_printf("gamelib_save(): ERROR: Sentinel Failed to Save!\n");
                 break;
             }
-
-            ui_progressbar_update(index + 1);
         }
+
+        // FIX (porting bug #197): the bar advances once per module whether or
+        // not it saves (0x40318B jumps a module without a saver straight to
+        // the update); CE advanced only for the savers.
+        ui_progressbar_update(index + 1);
     }
 
-    tig_file_fclose(stream);
+    // CE: the buffered data.sav flush is part of staging, too.
+    int close_result = tig_file_fclose(stream);
 
-    if (index < MODULE_COUNT) {
+    if (index < MODULE_COUNT || close_result != 0) {
         tig_file_remove(path);
         in_save = false;
         return false;
@@ -1030,26 +1214,30 @@ bool gamelib_save(const char* name, const char* description)
         return false;
     }
 
-    if (!gamelib_saveinfo_save(&save_info)) {
-        tig_debug_printf("gamelib_save(): error saving saveinfo\n");
+    // CE: a diagnostic record of the configuration that wrote this save,
+    // written into the folder so the archive below carries it (card H9). It
+    // is **never** allowed to fail a save: a save the player asked for
+    // matters and a diagnostic does not, so a failure is a log line.
+    if (!provenance_save()) {
+        tig_debug_printf("gamelib_save: no provenance record written\n");
+    }
+
+    // CE: stage every required file before the transaction can touch a live
+    // slot. save_transaction.c owns the commit/recovery protocol; the .gsi
+    // remains the UI's discovery file, but is NOT a transaction marker.
+    tig_timer_now(&time);
+    if (!tig_file_archive(SAVE_TRANSACTION_STAGE, "Save\\Current")
+        || !gamelib_saveinfo_save(&save_info)
+        || !save_transaction_commit(name, description)) {
+        tig_debug_printf("gamelib_save(): staging or commit failed\n");
+        gamelib_slot_recover();
         gamelib_saveinfo_exit(&save_info);
         in_save = false;
         return false;
     }
-
-    gamelib_saveinfo_exit(&save_info);
-
-    snprintf(path, sizeof(path), "save\\%s", name);
-    tig_debug_printf("gamelib_save: creating folder archive...");
-
-    tig_timer_now(&time);
-    if (!tig_file_archive(path, "Save\\Current")) {
-        tig_debug_printf("gamelib_save(): error archiving folder to %s\n", path);
-        in_save = false;
-        return false;
-    }
     duration = tig_timer_elapsed(time);
-    tig_debug_printf("done. Time (ms): %d\n", duration);
+    tig_debug_printf("gamelib_save: slot transaction done. Time (ms): %d\n", duration);
+    gamelib_saveinfo_exit(&save_info);
 
     ui_progressbar_update(MODULE_COUNT + 2);
 
@@ -1077,6 +1265,13 @@ bool gamelib_load(const char* name)
 
     tig_debug_printf("\ngamelib_load: Loading from File: %s.\n", name);
     tig_timer_now(&start_time);
+
+    // CE (card R2): the other way a caller reaches a save. An interrupted
+    // replacement is rolled back to its previous generation before the load
+    // reads anything, so a load never sees a half-written slot.
+    if (!gamelib_slot_recover()) {
+        return false;
+    }
 
     in_load = true;
 
@@ -1119,6 +1314,18 @@ bool gamelib_load(const char* name)
 
     if (tig_file_fread(&(load_info.version), sizeof(load_info.version), 1, stream) != 1) {
         tig_debug_printf("gamelib_load(): Error reading version\n");
+        // FIX (porting bug #195): the stream is closed on the way out
+        // (0x403410 fcloses before returning); CE leaked it.
+        tig_file_fclose(stream);
+        in_load = false;
+        return false;
+    }
+
+    // FIX (porting bug #195): a data.sav of another version is refused
+    // (0x40359C `cmp eax,0x19`: print, fclose, `return 0`); CE loaded any.
+    if (load_info.version != 25) {
+        tig_debug_printf("gamelib_load(): Save game version mismatch (expected %d, read %d)\n", 25, load_info.version);
+        tig_file_fclose(stream);
         in_load = false;
         return false;
     }
@@ -1126,7 +1333,7 @@ bool gamelib_load(const char* name)
     load_info.stream = stream;
 
     tig_file_fgetpos(stream, &start_pos);
-    tig_debug_printf("gamelib_load: Start Pos: %lu\n", start_pos);
+    tig_debug_printf("gamelib_load: Start Pos: %lu\n", (unsigned long)start_pos);
 
     ui_progressbar_update(1);
 
@@ -1143,8 +1350,8 @@ bool gamelib_load(const char* name)
             duration = tig_timer_elapsed(time);
             tig_file_fgetpos(stream, &pos);
             tig_debug_printf(" read to: %lu, Total: (%lu), Time (ms): %d\n",
-                pos,
-                pos - start_pos,
+                (unsigned long)pos,
+                (unsigned long)(pos - start_pos),
                 duration);
             start_pos = pos;
 
@@ -1157,9 +1364,11 @@ bool gamelib_load(const char* name)
                 tig_debug_printf("gamelib_load(): ERROR: Load Sentinel Failed to Match!\n");
                 break;
             }
-
-            ui_progressbar_update(index + 1);
         }
+
+        // FIX (porting bug #197): as in gamelib_save, every module advances
+        // the bar (0x403410's LAB_00403687 is reached with or without a loader).
+        ui_progressbar_update(index + 1);
     }
 
     tig_file_fclose(stream);
@@ -1195,7 +1404,7 @@ bool gamelib_delete(const char* name)
 {
     char path[TIG_MAX_PATH];
 
-    if (SDL_strcasecmp(name, "SlotAutoAuto-Save") == 0) {
+    if (tig_strcasecmp(name, "SlotAutoAuto-Save") == 0) {
         return false;
     }
 
@@ -1218,23 +1427,76 @@ bool gamelib_delete(const char* name)
 const char* gamelib_last_save_name(void)
 {
     // 0x5D0D88
-    static char byte_5D0D88[TIG_MAX_PATH];
+    static char last_save_name[TIG_MAX_PATH];
 
     // 0x5D10C8
     static GameSaveList save_list;
 
-    byte_5D0D88[0] = '\0';
+    last_save_name[0] = '\0';
     gamelib_savelist_create(&save_list);
     gamelib_savelist_sort(&save_list, GAME_SAVE_LIST_ORDER_DATE, true);
 
     if (save_list.count > 0) {
-        strcpy(byte_5D0D88, save_list.names[0]);
+        strcpy(last_save_name, save_list.names[0]);
     }
 
     // FIX: Memory leak.
     gamelib_savelist_destroy(&save_list);
 
-    return byte_5D0D88;
+    return last_save_name;
+}
+
+// CE: resolve an exact eight-character slot identity (for example
+// `Slot0001`) to the full .gsi base name (`Slot0001My Save`). The load screen
+// stores the description after the first eight characters, while the archive
+// pair itself uses only those eight. Selecting by slot therefore has to find
+// the .gsi name without falling back to the newest file's timestamp.
+//
+// Refuse an ambiguous directory rather than letting its iteration order pick
+// one of two descriptions for the same archive pair.
+bool gamelib_save_name_resolve(const char* slot, char* name, size_t size)
+{
+    GameSaveList save_list;
+    const char* match = NULL;
+    unsigned int index;
+    bool valid;
+
+    if (slot == NULL || name == NULL || size == 0 || strlen(slot) != 8
+        || tig_strncasecmp(slot, "Slot", 4) != 0) {
+        return false;
+    }
+
+    valid = tig_strcasecmp(slot, "SlotAuto") == 0;
+    if (!valid) {
+        valid = true;
+        for (index = 4; index < 8; index++) {
+            if (slot[index] < '0' || slot[index] > '9') {
+                valid = false;
+                break;
+            }
+        }
+    }
+    if (!valid) {
+        return false;
+    }
+
+    gamelib_savelist_create(&save_list);
+    for (index = 0; index < save_list.count; index++) {
+        if (tig_strncasecmp(save_list.names[index], slot, 8) != 0) {
+            continue;
+        }
+        if (match != NULL || strlen(save_list.names[index]) >= size) {
+            gamelib_savelist_destroy(&save_list);
+            return false;
+        }
+        match = save_list.names[index];
+    }
+
+    if (match != NULL) {
+        strcpy(name, match);
+    }
+    gamelib_savelist_destroy(&save_list);
+    return match != NULL;
 }
 
 // 0x4038C0
@@ -1273,11 +1535,18 @@ void gamelib_savelist_create(GameSaveList* save_list)
     save_list->names = NULL;
     save_list->module = NULL;
 
+    // CE (card R2): before anything is listed, put back any slot an
+    // interrupted save left mid-replacement. A caller reaches a save through
+    // here or through `gamelib_load`, and both recover first.
+    if (!gamelib_slot_recover()) {
+        return;
+    }
+
     tig_file_list_create(&file_list, "save\\slot*.*");
 
     for (index = 0; index < file_list.count; index++) {
         compat_splitpath(file_list.entries[index].path, NULL, NULL, fname, ext);
-        if (SDL_strcasecmp(ext, ".gsi") == 0) {
+        if (tig_strcasecmp(ext, ".gsi") == 0) {
             save_list->names = (char**)REALLOC(save_list->names, sizeof(save_list->names) * (save_list->count + 1));
             save_list->names[save_list->count++] = STRDUP(fname);
         }
@@ -1299,12 +1568,14 @@ void gamelib_savelist_create_module(const char* module, GameSaveList* save_list)
     save_list->names = NULL;
     save_list->module = STRDUP(module);
 
-    snprintf(path, sizeof(path), ".\\Modules\\%s\\save\\slot*.*", module);
+    // CE (`ce save folder`, R2): this path is explicit, so the file layer
+    // leaves it alone; it names the save folder itself.
+    snprintf(path, sizeof(path), ".\\Modules\\%s\\%s\\slot*.*", module, gamelib_save_dir_name());
     tig_file_list_create(&file_list, path);
 
     for (index = 0; index < file_list.count; index++) {
         compat_splitpath(file_list.entries[index].path, NULL, NULL, fname, ext);
-        if (SDL_strcasecmp(ext, ".gsi") == 0) {
+        if (tig_strcasecmp(ext, ".gsi") == 0) {
             save_list->names = (char**)REALLOC(save_list->names, sizeof(save_list->names) * (save_list->count + 1));
             save_list->names[save_list->count++] = STRDUP(fname);
         }
@@ -1352,8 +1623,9 @@ void gamelib_savelist_sort(GameSaveList* save_list, GameSaveListOrder order, boo
         entries[index].path = save_list->names[index];
         if (save_list->module != NULL) {
             snprintf(path, sizeof(path),
-                ".\\Modules\\%s\\save\\%s.gsi",
+                ".\\Modules\\%s\\%s\\%s.gsi",
                 save_list->module,
+                gamelib_save_dir_name(),
                 save_list->names[index]);
         } else {
             snprintf(path, sizeof(path),
@@ -1373,10 +1645,10 @@ void gamelib_savelist_sort(GameSaveList* save_list, GameSaveListOrder order, boo
 
     switch (order) {
     case GAME_SAVE_LIST_ORDER_DATE:
-        qsort(entries, save_list->count, sizeof(*entries), game_save_entry_compare_by_date);
+        tig_qsort(entries, save_list->count, sizeof(*entries), game_save_entry_compare_by_date);
         break;
     case GAME_SAVE_LIST_ORDER_NAME:
-        qsort(entries, save_list->count, sizeof(*entries), game_save_entry_compare_by_name);
+        tig_qsort(entries, save_list->count, sizeof(*entries), game_save_entry_compare_by_name);
         break;
     }
 
@@ -1418,7 +1690,7 @@ int game_save_entry_compare_by_name(const void* va, const void* vb)
     const GameSaveEntry* a = (const GameSaveEntry*)va;
     const GameSaveEntry* b = (const GameSaveEntry*)vb;
 
-    return -SDL_strncasecmp(a->path, b->path, 8);
+    return -tig_strncasecmp(a->path, b->path, 8);
 }
 
 // 0x403DD0
@@ -1488,7 +1760,7 @@ bool gamelib_saveinfo_init(const char* name, const char* description, GameSaveIn
     save_info->pc_location = obj_field_int64_get(pc_obj, OBJ_F_LOCATION);
     save_info->story_state = script_story_state_get();
     strcpy(save_info->description, description);
-    save_info->datetime = sub_45A7C0();
+    save_info->datetime = timeevent_current_datetime();
 
     return true;
 }
@@ -1511,7 +1783,8 @@ bool gamelib_saveinfo_save(GameSaveInfo* save_info)
     bool success = false;
     int size;
 
-    snprintf(path, sizeof(path), "save\\%s%s.gsi", save_info->name, save_info->description);
+    // CE: this writer only produces staging; save_transaction_commit publishes it.
+    snprintf(path, sizeof(path), SAVE_TRANSACTION_STAGE ".gsi");
 
     stream = tig_file_fopen(path, "wb");
     if (stream == NULL) {
@@ -1526,7 +1799,7 @@ bool gamelib_saveinfo_save(GameSaveInfo* save_info)
     to_bmp_info.flags = 0;
     to_bmp_info.video_buffer = save_info->thumbnail_video_buffer;
     to_bmp_info.rect = &rect;
-    snprintf(to_bmp_info.path, sizeof(to_bmp_info.path), "save\\%s.bmp", save_info->name);
+    snprintf(to_bmp_info.path, sizeof(to_bmp_info.path), SAVE_TRANSACTION_STAGE ".bmp");
 
     if (tig_video_buffer_save_to_bmp(&to_bmp_info) == TIG_OK) {
         do {
@@ -1555,7 +1828,9 @@ bool gamelib_saveinfo_save(GameSaveInfo* save_info)
         } while (0);
     }
 
-    tig_file_fclose(stream);
+    if (tig_file_fclose(stream) != 0) {
+        success = false;
+    }
 
     return success;
 }
@@ -1582,14 +1857,23 @@ bool gamelib_saveinfo_load(const char* name, GameSaveInfo* save_info)
 
     do {
         if (tig_video_buffer_load_from_bmp(byte_5D0A50, &save_info->thumbnail_video_buffer, 0x1) != TIG_OK) break;
-
         if (tig_file_fread(&(save_info->version), sizeof(save_info->version), 1, stream) != 1) break;
 
         if (tig_file_fread(&size, sizeof(size), 1, stream) != 1) break;
+        if (size < 0 || (size_t)size >= sizeof(save_info->module_name)) break;
         if (tig_file_fread(save_info->module_name, size, 1, stream) != 1) break;
+        // FIX: the writer stores the name without its NUL and the original
+        // reader (0x404270) never adds one; CE terminates it.
+        save_info->module_name[size] = '\0';
 
+        // FIX: the two strings after module_name take the same bound it
+        // already has; a .gsi claiming a longer name overflowed the struct at
+        // the load screen, before any save was chosen (review 2026-10-22,
+        // finding 3).
         if (tig_file_fread(&size, sizeof(size), 1, stream) != 1) break;
+        if (size < 0 || (size_t)size >= sizeof(save_info->pc_name)) break;
         if (tig_file_fread(save_info->pc_name, size, 1, stream) != 1) break;
+        save_info->pc_name[size] = '\0';
 
         if (tig_file_fread(&(save_info->map), sizeof(save_info->map), 1, stream) != 1) break;
         if (tig_file_fread(&(save_info->datetime), sizeof(save_info->datetime), 1, stream) != 1) break;
@@ -1599,7 +1883,9 @@ bool gamelib_saveinfo_load(const char* name, GameSaveInfo* save_info)
         if (tig_file_fread(&(save_info->story_state), sizeof(save_info->story_state), 1, stream) != 1) break;
 
         if (tig_file_fread(&size, sizeof(size), 1, stream) != 1) break;
+        if (size < 0 || (size_t)size >= sizeof(save_info->description)) break;
         if (size != 0 && tig_file_fread(save_info->description, size, 1, stream) != 1) break;
+        save_info->description[size] = '\0';
 
         success = true;
     } while (0);
@@ -1642,14 +1928,31 @@ void gamelib_redraw(void)
 bool gamelib_copy_version(char* long_version, char* short_version, char* locale)
 {
     if (long_version != NULL) {
-        snprintf(long_version,
-            GAMELIB_LONG_VERSION_LENGTH - 1,
-            "Arcanum %d.%d.%d.%d %s",
-            VERSION_MAJOR,
-            VERSION_MINOR,
-            VERSION_PATCH,
-            VERSION_BUILD,
-            gamelib_get_locale());
+        // UAP (0x59BC6C): the format string is overwritten in place with the
+        // literal "Unofficial Patch 2.0.2" - exactly as long as
+        // "Arcanum %d.%d.%d.%d %s", which is why it fits - leaving no
+        // conversions, so the version numbers and the locale are discarded.
+        //
+        // NOTE: `gamelib_init` logs this string at 0x402103, before
+        // `settings_init` and so before the switch can possibly be known, so
+        // the startup log line always reads "Arcanum 1.0.7.4 en" here where
+        // the patched binary's reads "Unofficial Patch 2.0.2". Unavoidable
+        // without moving the log call, which would change the faithful path.
+        // Only the main-menu banner differs in practice.
+        if (uap_fixes_enabled()) {
+            snprintf(long_version,
+                GAMELIB_LONG_VERSION_LENGTH - 1,
+                "Unofficial Patch 2.0.2");
+        } else {
+            snprintf(long_version,
+                GAMELIB_LONG_VERSION_LENGTH - 1,
+                "Arcanum %d.%d.%d.%d %s",
+                VERSION_MAJOR,
+                VERSION_MINOR,
+                VERSION_PATCH,
+                VERSION_BUILD,
+                gamelib_get_locale());
+        }
     }
 
     if (short_version != NULL) {
@@ -1705,7 +2008,7 @@ void gamelib_draw_game(GameDrawInfo* draw_info)
     if (tig_video_3d_begin_scene() == TIG_OK) {
         light_draw(draw_info);
         tile_draw(draw_info);
-        sub_43C690(draw_info);
+        object_hover_overlay_draw(draw_info);
         object_draw(draw_info);
         roof_draw(draw_info);
         tb_draw(draw_info);
@@ -1821,17 +2124,40 @@ void gamelib_load_data(void)
 {
     TigFileList file_list;
     unsigned int index;
+    bool race_mod_archive = false;
 
     tig_file_list_create(&file_list, "arcanum*.dat");
 
     for (index = 0; index < file_list.count; index++) {
-        tig_file_repository_add(file_list.entries[index].path);
+        // CE (card RM1): the Race Mod takes effect only with its archive.
+        if (tig_file_repository_add(file_list.entries[index].path)
+            && tig_strcasecmp(file_list.entries[index].path, "ArcanumXRaces.dat") == 0) {
+            race_mod_archive = true;
+        }
     }
 
     tig_file_list_destroy(&file_list);
+    uap_race_mod_archive_set(race_mod_archive);
+    tig_debug_printf("gamelib: ArcanumXRaces.dat %s; UAP's Race Mod %s\n",
+        race_mod_archive ? "mounted" : "not mounted",
+        uap_race_mod_enabled() ? "in effect" : "off");
 
     tig_file_mkdir("data");
     tig_file_repository_add("data");
+
+    // CE (release 1, R3, 2026-10-13): CE's own loose layer, mounted just above
+    // `data` when it exists, so a file a mod installs there is read by CE and
+    // never by the original exe, which mounts `data` and stops. The Combat
+    // Rebalance's rules files go here in a release, leaving the original
+    // playable unchanged from the same installation. Without the folder
+    // nothing changes; CE does not create it.
+    if (tig_file_is_directory(GAMELIB_CE_DATA_DIR)) {
+        tig_file_repository_add(GAMELIB_CE_DATA_DIR);
+        tig_debug_printf("gamelib: CE's own data layer %s mounted above data\n", GAMELIB_CE_DATA_DIR);
+    }
+
+    // CE (release 1, R4): the enabled mod bundles, above `ce-data`.
+    ce_mods_mount();
 }
 
 // 0x404C10
@@ -1842,13 +2168,17 @@ bool gamelib_load_module_data(const char* module_name)
     size_t end;
     int index;
 
-    if (module_name[0] == '\\' || module_name[0] == '.' || module_name[1] == ':') {
-        path1[0] = '\0';
-    } else {
-        strcpy(path1, ".\\Modules\\");
+    // FIX: the module name comes from a save's .gsi (up to 255 bytes) or the
+    // command line, and the chain of copies into `path1` was unbounded. One
+    // write, refused when the name and its `.patchN` suffix would not fit,
+    // before any directory is made (review 2026-10-22, finding 5).
+    int written = snprintf(path1, sizeof(path1), "%s%s",
+        (module_name[0] == '\\' || module_name[0] == '.' || module_name[1] == ':') ? "" : ".\\Modules\\",
+        module_name);
+    if (written < 0 || (size_t)written + 8 >= sizeof(path1)) {
+        tig_debug_printf("gamelib_load_module_data: module name too long\n");
+        return false;
     }
-
-    strcat(path1, module_name);
     end = strlen(path1);
 
     strcat(path1, ".dat");
@@ -1873,6 +2203,11 @@ bool gamelib_load_module_data(const char* module_name)
         }
     }
 
+    // CE (release 2): the bundles' module-level files, above the archives
+    // they override and below the module folder, which must stay on top
+    // because the game writes there.
+    ce_mods_mount_module();
+
     path1[end] = '\0';
 
     if (tig_file_is_directory(path1)) {
@@ -1895,6 +2230,8 @@ bool gamelib_load_module_data(const char* module_name)
 
     tig_debug_printf("gamelib_mod_load(): error creating folder %s\n", path1);
 
+    ce_mods_unmount_module();
+
     if (gamelib_mod_dat_path[0] != '\0') {
         tig_file_repository_remove(gamelib_mod_dat_path);
     }
@@ -1909,8 +2246,10 @@ void gamelib_unload_module_data(void)
 
     tig_file_repository_remove(gamelib_mod_dir_path);
 
-    if (byte_5D0B58[0] != '\0') {
-        tig_file_repository_remove(byte_5D0B58);
+    ce_mods_unmount_module();
+
+    if (gamelib_mod_install_dir_path[0] != '\0') {
+        tig_file_repository_remove(gamelib_mod_install_dir_path);
     }
 
     for (index = GAMELIB_MAX_PATCH_COUNT - 1; index >= 0; index--) {
@@ -1925,11 +2264,11 @@ void gamelib_unload_module_data(void)
     }
 
     gamelib_mod_dir_path[0] = '\0';
-    byte_5D0B58[0] = '\0';
+    gamelib_mod_install_dir_path[0] = '\0';
     gamelib_mod_dat_path[0] = '\0';
-    byte_5D0EA4[0] = '\0';
+    gamelib_loaded_mod_name[0] = '\0';
 
     memset(&gamelib_mod_guid, 0, sizeof(gamelib_mod_guid));
 
-    dword_5D10C4 = false;
+    gamelib_mod_guid_valid = false;
 }

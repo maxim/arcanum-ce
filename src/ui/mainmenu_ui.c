@@ -1,4 +1,6 @@
 #include "ui/mainmenu_ui.h"
+#include <errno.h>
+#include <unistd.h>
 
 #include <stdio.h>
 
@@ -6,10 +8,12 @@
 #include "game/background.h"
 #include "game/critter.h"
 #include "game/descriptions.h"
+#include "game/determinism.h"
 #include "game/gamelib.h"
 #include "game/gfade.h"
 #include "game/gmovie.h"
 #include "game/gsound.h"
+#include "game/highres_config.h"
 #include "game/hrp.h"
 #include "game/item.h"
 #include "game/map.h"
@@ -26,6 +30,7 @@
 #include "game/stat.h"
 #include "game/teleport.h"
 #include "game/timeevent.h"
+#include "game/uap.h"
 #include "ui/broadcast_ui.h"
 #include "ui/charedit_ui.h"
 #include "ui/fate_ui.h"
@@ -50,47 +55,47 @@ typedef enum MainMenuUiNewCharHoverMode {
     MMUI_NEW_CHAR_HOVER_MODE_RACE,
 } MainMenuUiNewCharHoverMode;
 
-typedef struct S64B870 {
+typedef struct MainMenuAnim {
     /* 0000 */ tig_art_id_t art_id;
     /* 0004 */ int max_frame;
     /* 0008 */ int fps;
     /* 000C */ int x;
     /* 0010 */ int y;
-} S64B870;
+} MainMenuAnim;
 
-static void sub_5412E0(bool a1);
+static void mainmenu_ui_dismiss_ex(bool exiting);
 static TigWindowModalDialogChoice mainmenu_ui_confirm(int num);
-static void sub_541830(char* dst, const char* src);
-static void sub_5418A0(char* str, TigRect* rect, tig_font_handle_t font, unsigned int flags);
+static void mainmenu_ui_expand_tabs(char* dst, const char* src);
+static void mainmenu_ui_draw_text(char* str, TigRect* rect, tig_font_handle_t font, unsigned int flags);
 static void mainmenu_ui_create_mainmenu(void);
 static void mainmenu_ui_draw_version(void);
 static bool mainmenu_ui_press_mainmenu_in_play(tig_button_handle_t button_handle);
 static bool mainmenu_ui_press_mainmenu_in_play_locked(tig_button_handle_t button_handle);
 static void mainmenu_ui_create_options(void);
-static void sub_541D40(void);
+static void mainmenu_ui_options_close_game_screens(void);
 static void mainmenu_ui_destroy_options(void);
 static bool mainmenu_ui_press_options(tig_button_handle_t button_handle);
-static void sub_541E20(int a1);
+static void mainmenu_ui_options_tab_switch(int a1);
 static void mainmenu_ui_load_game_create(void);
-static void sub_542200(void);
+static void mainmenu_ui_close_game_screens(void);
 static void mainmenu_ui_load_game_destroy(void);
-static void sub_542280(int a1);
-static void sub_5422A0(TigRect* rect);
+static void mainmenu_ui_scrollbar_value_changed(int a1);
+static void mainmenu_ui_scrollbar_refresh_rect(TigRect* rect);
 static bool mainmenu_ui_load_game_execute(int btn);
 static bool mainmenu_ui_load_game_button_pressed(tig_button_handle_t button_handle);
 static bool mainmenu_ui_load_game_button_released(tig_button_handle_t button_handle);
 static void mainmenu_ui_load_game_mouse_up(int a1, int a2);
-static void sub_542560(void);
+static void mainmenu_ui_load_saveinfo_reload(void);
 static void mainmenu_ui_load_game_refresh(TigRect* rect);
-static void sub_542D00(char* str, TigRect* rect, tig_font_handle_t font);
-static void sub_542DF0(char* str, TigRect* rect, tig_font_handle_t font);
-static void sub_542EA0(char* str, TigRect* rect, tig_font_handle_t font);
+static void mainmenu_ui_draw_text_ellipsized(char* str, TigRect* rect, tig_font_handle_t font);
+static void mainmenu_ui_draw_centered_text(char* str, TigRect* rect, tig_font_handle_t font);
+static void mainmenu_ui_draw_right_aligned_text(char* str, TigRect* rect, tig_font_handle_t font);
 static void mmUITextWriteCenteredToArray(char* str, TigRect* rects, int cnt, tig_font_handle_t font);
-static char* sub_543040(int index);
-static void sub_543060(void);
-static void sub_5430D0(void);
+static char* mainmenu_ui_savelist_display_name(int index);
+static void mainmenu_ui_load_select_prev(void);
+static void mainmenu_ui_load_select_next(void);
 static bool mainmenu_ui_load_game_handle_delete(void);
-static bool sub_5432B0(const char* name);
+static bool mainmenu_ui_load_game_by_name(const char* name);
 static void mainmenu_ui_save_game_create(void);
 static void mainmenu_ui_save_game_destroy(void);
 static bool mainmenu_ui_save_game_execute(int btn);
@@ -98,10 +103,10 @@ static bool mainmenu_ui_save_game_button_pressed(tig_button_handle_t button_hand
 static bool mainmenu_ui_save_game_button_released(tig_button_handle_t button_handle);
 static void mainmenu_ui_save_game_mouse_up(int x, int y);
 static void mainmenu_ui_save_game_refresh(TigRect* rect);
-static void sub_544100(const char* str, TigRect* rect, tig_font_handle_t font);
-static void sub_544210(void);
-static void sub_544250(void);
-static void sub_544290(void);
+static void mainmenu_ui_textedit_draw(const char* str, TigRect* rect, tig_font_handle_t font);
+static void mainmenu_ui_save_select_prev(void);
+static void mainmenu_ui_save_select_next(void);
+static void mainmenu_ui_save_saveinfo_reload(void);
 static bool mainmenu_ui_save_game_handle_delete(void);
 static void mainmenu_ui_last_save_create(void);
 static void mainmenu_ui_intro_create(void);
@@ -139,22 +144,23 @@ static bool mainmenu_ui_shop_button_released(tig_button_handle_t button_handle);
 static void mainmenu_ui_shop_refresh(TigRect* rect);
 static bool main_menu_button_create(MainMenuButtonInfo* info, int width, int height);
 static bool main_menu_button_create_ex(MainMenuButtonInfo* info, int width, int height, unsigned int flags);
+static void mainmenu_ui_apply_compact_options(void);
 static void mainmenu_ui_refresh_text(tig_window_handle_t window_handle, const char* str, TigRect* rect, unsigned int flags);
-static void sub_546DD0(void);
+static void mainmenu_ui_windows_destroy(void);
 static void mainmenu_ui_create_shared_radio_buttons(void);
 static bool mainmenu_ui_message_filter(TigMessage* msg);
 static void mainmenu_ui_refresh_button_text(int btn, unsigned int flags);
-static void sub_547EF0(void);
-static void sub_5480C0(int a1);
+static void mainmenu_ui_anims_start(void);
+static void mainmenu_ui_window_cmd(int a1);
 static void mmUIWinRefreshScrollBar(void);
-static void sub_548FF0(int a1);
-static void sub_549450(void);
+static void mainmenu_ui_top_index_set(int a1);
+static void mainmenu_ui_textedit_unfocus(void);
 static void mainmenu_ui_textedit_on_enter(TextEdit* textedit);
 static void mainmenu_ui_textedit_on_change(TextEdit* textedit);
 static void mainmenu_ui_feedback(int num);
 static void mainmenu_fonts_init(void);
 static void mainmenu_fonts_exit(void);
-static void sub_549A80(void);
+static void mainmenu_ui_female_chars_probe(void);
 
 // 0x5993D0
 static int mainmenu_font_nums[MM_FONT_COUNT] = {
@@ -178,14 +184,30 @@ static int mainmenu_font_colors[MM_COLOR_COUNT][3] = {
     { 128, 128, 128 },
 };
 
+// The multiplayer character list of the original's window types 17 and 22 -
+// `multiplayer_load_chars(&mainmenu_ui_mp_chars, &mainmenu_ui_mp_chars_count)`
+// fills the pair from `Players\\G_*.mpc`, and the index selects the row the
+// arrow keys move and Delete removes. CE keeps the storage (and frees it in
+// `mainmenu_ui_exit`) but has neither window, so nothing populates it.
+//
 // 0x5C3618
-int dword_5C3618 = -1;
+int mainmenu_ui_mp_char_idx = -1;
 
 // 0x5C361C
 static int mainmenu_ui_pregen_char_cnt = 9;
 
+// Whether the last four pregenerated characters - `BP_VICTORIA_WARRINGTON`
+// through `BP_KEREE_MELANGE`, the female ones - are absent from the loaded
+// data. `mainmenu_ui_female_chars_probe` probes for Victoria's prototype and her art during init
+// and, when both are there, raises `mainmenu_ui_pregen_char_cnt` from 9 to 13
+// and the new character screen from 9 buttons to 10. When they are not, this
+// stays set and the gender arrows on the new character screen do nothing.
+//
+// It starts out set, so the probe is a no-op until `mainmenu_ui_female_chars_missing_clear` clears it -
+// which `main` does unconditionally at startup, before the UI exists.
+//
 // 0x5C3620
-static bool dword_5C3620 = true;
+static bool mainmenu_ui_female_chars_missing = true;
 
 // 0x5C3624
 static tig_window_handle_t mainmenu_ui_window_handle = TIG_WINDOW_HANDLE_INVALID;
@@ -220,7 +242,7 @@ static TigRect mainmenu_ui_bottom_bar_cover_rects[3] = {
 };
 
 // 0x5C36B0
-static bool stru_5C36B0[6][2] = {
+static bool mainmenu_ui_type_flags[6][2] = {
     /*        MM_TYPE_DEFAULT */ { false, true },
     /*              MM_TYPE_1 */ { false, true },
     /*        MM_TYPE_IN_PLAY */ { true, false },
@@ -245,6 +267,17 @@ static MainMenuButtonInfo mainmenu_ui_mainmenu_in_play_locked_buttons[] = {
     { 410, 343, -1, TIG_BUTTON_HANDLE_INVALID, -1, 0, 0, { 0 }, -1 },
 };
 
+// NOTE: These two and stru_5C4338 below are MM_WINDOW_26's button list and
+// window info, and MM_WINDOW_26 is reached from exactly one place -
+// mainmenu_ui_start's MM_TYPE_5 case. Both the type and the window are still
+// unidentified, so there is no vocabulary to name the tables from; naming them
+// after their contents would mean guessing what MM_TYPE_5 is. The buttons are
+// mainmenu_ui_mainmenu_in_play_buttons minus the Load Game row, which suggests
+// an in-play menu where loading is not allowed, but that is inference.
+//
+// Identifying MM_TYPE_5 pays for four names at once: the type, MM_WINDOW_26,
+// and these two.
+//
 // 0x5C3860
 static MainMenuButtonInfo stru_5C3860[] = {
     { 410, 143, -1, TIG_BUTTON_HANDLE_INVALID, MM_WINDOW_SAVE_GAME, 0, 0, { 0 }, -1 },
@@ -253,6 +286,8 @@ static MainMenuButtonInfo stru_5C3860[] = {
     { 410, 343, -1, TIG_BUTTON_HANDLE_INVALID, -1, 0, 0, { 0 }, -1 },
 };
 
+// The empty entry for `MM_WINDOW_0`, the no-window value; unnamed with it.
+//
 // 0x5C3AB0
 static MainMenuWindowInfo stru_5C3AB0 = {
     2,
@@ -287,6 +322,8 @@ static MainMenuWindowInfo stru_5C3AB0 = {
     1,
 };
 
+// The empty entry for `MM_WINDOW_1`; unnamed with it.
+//
 // 0x5C3B48
 static MainMenuWindowInfo stru_5C3B48 = {
     2,
@@ -397,23 +434,52 @@ static mes_file_handle_t mainmenu_ui_mainmenu_mes_file = MES_FILE_HANDLE_INVALID
 // 0x5C3FB8
 static int dword_5C3FB8 = -1;
 
+// NOTE: `stru_5C3FC0` and `stru_5C3FD0` are unused, and unused in the original
+// too - `search_instructions` finds no instruction anywhere in the exe with
+// either address as an operand. Troika's own dead data, not something the port
+// dropped.
+//
 // 0x5C3FC0
 static TigRect stru_5C3FC0 = { 260, 293, 60, 20 };
 
 // 0x5C3FD0
 static TigRect stru_5C3FD0 = { 160, 263, 150, 20 };
 
+// NOTE: These two (`stru_5C3FE0`, `stru_5C3FF0`) are the click rects of the two
+// text fields on the original's window type 17, and CE has no such window: its
+// `MainMenuWindowType` is a compressed renumbering that drops it (see the
+// enum's comment). 17 is the multiplayer host/join screen - its create
+// function at 0x585D50 calls three routines in TIG's networking range, which CE
+// stubs out entirely in `net_compat.h`.
+//
+// The original hit-tests them in `mainmenu_ui_message_filter` at 0x54710B and
+// 0x54717C and again in the click handler at 0x545FD0, which focuses the shared
+// `mainmenu_ui_textedit_buffer` for the first and `byte_64C394` for the second.
+// So the data here is faithful; only the window that reads it is unported.
+// Multiplayer is back-burner, so they stay unnamed rather than guess which
+// field is which.
+//
 // 0x5C3FE0
 static TigRect stru_5C3FE0 = { 160, 263, 150, 20 };
 
 // 0x5C3FF0
 static TigRect stru_5C3FF0 = { 560, 203, 150, 20 };
 
+// NOTE: Always true, in the original as well as here. It starts true and the
+// only instruction that writes it sets it to 1 again (`mainmenu_ui_default_type_flag_set`, 0x541170,
+// which nothing in CE calls); the two reads are the ones below. So the
+// `MM_TYPE_1` branches it guards are unreachable, and unnamed for want of any
+// evidence of what it was meant to distinguish.
+//
 // 0x5C4000
 static bool dword_5C4000 = true;
 
+// Whether the menu was opened in its pre-game form (`MM_TYPE_DEFAULT` or
+// `MM_TYPE_1`) rather than over a running game. Set by `mainmenu_ui_start` on
+// every path, read once, by `mainmenu_ui_dismiss_ex` on the way back out.
+//
 // 0x5C4004
-static bool dword_5C4004 = true;
+static bool mainmenu_ui_outside_game = true;
 
 // 0x64C2F8
 static char mainmenu_ui_textedit_buffer[128];
@@ -429,40 +495,56 @@ static TextEdit mainmenu_ui_textedit = {
 };
 
 // 0x5C4030
-static int dword_5C4030[2] = {
+static int mainmenu_ui_font_art_nums[2] = {
     229,
     27,
 };
 
 // 0x5C4038
-static int dword_5C4038 = 171;
+static int mainmenu_ui_body_font_art = 171;
+
+/**
+ * UAP (0x5C4038) swaps this art, 226 rather than 171; UAP's archives ship it.
+ *
+ * That reaches `mainmenu_ui_body_fonts`, `mainmenu_ui_version_fonts` and
+ * `mainmenu_ui_version_fonts_red` - so in practice the version banner, and the
+ * new-char, pregen-char, charedit and shop screens.
+ *
+ * NOTE: An earlier version of this comment called those "the menu-entry fonts",
+ * which is wrong and worth correcting explicitly, because it invites the
+ * opposite conclusion. The main menu's own entries are drawn with
+ * `mainmenu_ui_menu_fonts`, built from art 327 below, which UAP does not touch.
+ * The split is by `refresh_text_flags & 0x8` - see the comment on
+ * `mainmenu_ui_body_fonts`.
+ */
+#define MAINMENU_UI_UAP_FONT_ART 226
 
 // 0x5C403C
-static int dword_5C403C = 327;
+static int mainmenu_ui_menu_font_art = 327;
 
 // 0x5C4040
-static int dword_5C4040[3][3] = {
+static int mainmenu_ui_font_colors[3][3] = {
     { 0, 0, 0 },
     { 97, 61, 42 },
     { 100, 0, 0 },
 };
 
 // 0x5C4064
-static int dword_5C4064[3] = {
+static int mainmenu_ui_menu_font_greys[3] = {
     200,
     200,
     200,
 };
 
 // 0x5C4070
-static int dword_5C4070[3] = {
+static int mainmenu_ui_text_pass_offsets[3] = {
     -1,
     2,
     -1,
 };
 
 // 0x5C407C
-static char off_5C407C[] = "...";
+static char mainmenu_ui_ellipsis[] = "...";
 
 // 0x5C5818
 static MainMenuButtonInfo mainmenu_ui_mainmenu_no_multiplayer_buttons[] = {
@@ -473,6 +555,26 @@ static MainMenuButtonInfo mainmenu_ui_mainmenu_no_multiplayer_buttons[] = {
 };
 
 // 0x5C4170
+// NOTE: The three fields `460`, the button count and the button table below
+// are the values the original writes into this struct at RUNTIME, not the
+// ones it initialises it with. 0x5C4170+0x24 statically holds `10, 5,
+// 0x5C4080` - a FIVE-entry menu with MultiPlayer at y=343 - and 0x549B10
+// overwrites the same three slots with `460, 4, 0x5C5818`, the
+// no-multiplayer table. CE bakes in the post-call state, consistent with
+// multiplayer being out of scope.
+//
+// The original reaches 0x549B10 from exactly one place, 0x56FF80:
+//
+//     if (!mes_load("mes\\MultiPlayer.mes", ...)) mainmenu_no_multiplayer();
+//
+// so a healthy install NEVER takes it - and the path cannot be forced open
+// either, because `broadcast_init` loads the same file and calls
+// `exit(EXIT_FAILURE)` when it is missing (`src/game/broadcast.c:81`). The
+// two menus therefore differ by one entry in any install where both engines
+// run, which is measurable: the rendered-frame differential reports ~9,575
+// differing px in [319,147,501,376] at 800x600 after the version banner is
+// masked, and that region is this table. See `harness/README.md`, *What
+// stops a zero-difference frame*.
 static MainMenuWindowInfo mainmenu_ui_mainmenu_window_info = {
     329,
     mainmenu_ui_create_mainmenu,
@@ -608,6 +710,14 @@ static MainMenuWindowInfo stru_5C4338 = {
     0,
 };
 
+/**
+ * The patch's compact options layout: a shorter background art, and the lens,
+ * buttons and controls all lifted by the same offset. Art 669 ships in the
+ * patch's own ArcanumZHighRes.dat, not in stock data.
+ */
+#define MAINMENU_UI_OPTIONS_COMPACT_ART 669
+#define MAINMENU_UI_OPTIONS_COMPACT_SHIFT 41
+
 // 0x5C43D0
 static MainMenuButtonInfo mainmenu_ui_options_buttons[] = {
     { 130, 221, -1, TIG_BUTTON_HANDLE_INVALID, -1, 0, 0, { 0 }, -1 },
@@ -617,7 +727,7 @@ static MainMenuButtonInfo mainmenu_ui_options_buttons[] = {
 };
 
 // 0x5C4490
-static TigRect stru_5C4490 = { 84, 67, 89, 89 };
+static TigRect mainmenu_ui_options_pc_lens_rect = { 84, 67, 89, 89 };
 
 // 0x5C44A0
 static MainMenuWindowInfo mainmenu_ui_options_window_info = {
@@ -653,8 +763,14 @@ static MainMenuWindowInfo mainmenu_ui_options_window_info = {
     2,
 };
 
+// NOTE: The region `mainmenu_ui_progressbar_init`/`_update` invalidate, but
+// nothing ever draws a bar into it - and that is faithful, not a porting slip.
+// `mainmenu_ui_progressbar_max_value` (0x64C448) and `..._value` (0x64C44C) are
+// written by exactly one instruction each in the original (0x5495F4, 0x549624)
+// and read nowhere, so Troika cut the drawing and left the invalidation behind.
+//
 // 0x5C4538
-static TigRect stru_5C4538 = { 150, 273, 240, 40 };
+static TigRect mainmenu_ui_progressbar_rect = { 150, 273, 240, 40 };
 
 // 0x5C4548
 static MainMenuButtonInfo mainmenu_ui_load_game_buttons[] = {
@@ -664,7 +780,7 @@ static MainMenuButtonInfo mainmenu_ui_load_game_buttons[] = {
 };
 
 // 0x5C45D8
-static MainMenuButtonInfo stru_5C45D8 = {
+static MainMenuButtonInfo mainmenu_ui_load_game_texttoggle_button = {
     499,
     82,
     747, // texttoggle.art
@@ -710,49 +826,78 @@ static MainMenuWindowInfo mainmenu_ui_load_game_window_info = {
     5,
 };
 
+// The save info panel, shared by the load game and save game screens: it
+// describes the selected entry of `mainmenu_ui_gsl` from the `mainmenu_ui_gsi`
+// loaded for it. Everything below `mainmenu_ui_saveinfo_text_shown` is drawn
+// only while that flag is set.
+//
+// The two thumbnail rects are a blit pair, and both are resized to the
+// thumbnail's real dimensions on every refresh, so the initializers only give
+// the origin (0, 0 in the video buffer, 281, 55 in the window).
+//
 // 0x5C46B0
-static TigRect stru_5C46B0 = { 0, 0, 468, 300 };
+static TigRect mainmenu_ui_saveinfo_thumbnail_src_rect = { 0, 0, 468, 300 };
 
+// The thumbnail's window rect, which doubles as the panel's dirty region: the
+// refresh functions test it for intersection and fill it black when there is
+// no save info to show.
+//
 // 0x5C46C0
-static TigRect stru_5C46C0 = { 281, 55, 468, 300 };
+static TigRect mainmenu_ui_saveinfo_thumbnail_dst_rect = { 281, 55, 468, 300 };
 
+// Also carries the "Version Mismatch!" (5004) and "Empty" (5005) notices, which
+// replace the panel's text when the save cannot be described.
+//
 // 0x5C46D0
-static TigRect stru_5C46D0 = { 289, 192, 451, 18 };
+static TigRect mainmenu_ui_saveinfo_pc_name_rect = { 289, 192, 451, 18 };
 
+// Only the origin is used - `portrait_draw_native` sizes the blit itself.
+//
 // 0x5C46E0
-static TigRect stru_5C46E0 = { 484, 98, 451, 18 };
+static TigRect mainmenu_ui_saveinfo_portrait_rect = { 484, 98, 451, 18 };
 
 // 0x5C46F0
-static TigRect stru_5C46F0 = { 281, 212, 465, 18 };
+static TigRect mainmenu_ui_saveinfo_area_rect = { 281, 212, 465, 18 };
 
 // 0x5C4700
-static TigRect stru_5C4700 = { 448, 138, 139, 18 };
+static TigRect mainmenu_ui_saveinfo_time_rect = { 448, 138, 139, 18 };
 
 // 0x5C4710
-static TigRect stru_5C4710 = { 448, 126, 139, 18 };
+static TigRect mainmenu_ui_saveinfo_date_rect = { 448, 126, 139, 18 };
 
 // 0x5C4720
-static TigRect stru_5C4720 = { 547, 126, 109, 18 };
+static TigRect mainmenu_ui_saveinfo_level_rect = { 547, 126, 109, 18 };
 
 // 0x5C4730
-static TigRect stru_5C4730 = { 294, 173, 441, 18 };
+static TigRect mainmenu_ui_saveinfo_description_rect = { 294, 173, 441, 18 };
 
 // 0x5C4740
-static TigRect stru_5C4740[4] = {
+static TigRect mainmenu_ui_story_state_rects[4] = {
     { 288, 232, 456, 18 },
     { 300, 252, 432, 18 },
     { 329, 272, 386, 18 },
     { 348, 292, 338, 18 },
 };
 
+// The live PC's lens on the load game and save game screens (art 746), as
+// opposed to `mainmenu_ui_options_pc_lens_rect` on the options screen.
+//
 // 0x5C4780
-static TigRect stru_5C4780 = { 84, 10, 89, 89 };
+static TigRect mainmenu_ui_save_load_pc_lens_rect = { 84, 10, 89, 89 };
 
+// Hides the save info panel's text while the texttoggle button is held down,
+// uncovering the thumbnail underneath it. Cleared on button press and set again
+// on release, on both screens.
+//
 // 0x5C4790
-static bool dword_5C4790 = true;
+static bool mainmenu_ui_saveinfo_text_shown = true;
 
+// The save list's scrollbar. Assigned into `mainmenu_ui_scrollbar_info` by both
+// create functions, and re-blitted from the background art at the top of both
+// refresh functions to erase the previous thumb.
+//
 // 0x5C4798
-static TigRect stru_5C4798 = { 213, 111, 12, 232 };
+static TigRect mainmenu_ui_scrollbar_rect = { 213, 111, 12, 232 };
 
 // 0x5C47A8
 static MainMenuButtonInfo mainmenu_ui_save_game_buttons[] = {
@@ -762,7 +907,7 @@ static MainMenuButtonInfo mainmenu_ui_save_game_buttons[] = {
 };
 
 // 0x5C4838
-static MainMenuButtonInfo stru_5C4838 = {
+static MainMenuButtonInfo mainmenu_ui_save_game_texttoggle_button = {
     499,
     82,
     747,
@@ -998,11 +1143,14 @@ static TigRect mainmenu_ui_new_char_race_hover_rect = { 22, 281, 276, 40 };
 // 0x5C4F30
 static TigRect mainmenu_ui_shared_char_background_rect = { 66, 343, 186, 19 };
 
+// NOTE: Unused, and unused in the original too - no instruction anywhere in
+// the exe takes this address as an operand.
+//
 // 0x5C4F40
 static TigRect stru_5C4F40 = { 22, 331, 276, 40 };
 
 // 0x5C4F50
-static TigRect stru_5C4F50[15] = {
+static TigRect mainmenu_ui_stat_rects[15] = {
     { 346, 46, 50, 15 },
     { 346, 66, 50, 15 },
     { 346, 86, 50, 15 },
@@ -1020,6 +1168,9 @@ static TigRect stru_5C4F50[15] = {
     { 618, 86, 147, 15 },
 };
 
+// NOTE: Unused, and unused in the original too - no instruction anywhere in
+// the exe takes this address as an operand.
+//
 // 0x5C5040
 static TigRect stru_5C5040 = { 618, 105, 145, 15 };
 
@@ -1051,6 +1202,14 @@ static MainMenuButtonInfo mainmenu_ui_new_char_name_button = {
     0,
 };
 
+// NOTE: These two keep their placeholder names because nothing uses them.
+// Unreferenced in CE and in the original - `stru_5C50D0` and `stru_5C5100` have no
+// references at all - so no window ever built a button from either. They are a
+// pair at x=22, y=272 and y=322, on the 50px pitch this file's menu rows use
+// and with every other field neutral (-1 art, -1 window, no handler), which
+// reads like two menu entries that were laid out and then cut. Nothing says
+// what they would have been.
+//
 // 0x5C50D0
 static MainMenuButtonInfo stru_5C50D0 = {
     22,
@@ -1078,7 +1237,7 @@ static MainMenuButtonInfo stru_5C5100 = {
 };
 
 // 0x5C5130
-static int dword_5C5130[] = {
+static int mainmenu_ui_stat_list[] = {
     STAT_STRENGTH,
     STAT_CONSTITUTION,
     STAT_DEXTERITY,
@@ -1100,16 +1259,71 @@ static int dword_5C5130[] = {
 static struct {
     int body_type;
     bool available_for_female;
-} stru_5C5170[] = {
+} mainmenu_ui_race_info[] = {
     /*     RACE_HUMAN */ { TIG_ART_CRITTER_BODY_TYPE_HUMAN, true },
     /*     RACE_DWARF */ { TIG_ART_CRITTER_BODY_TYPE_DWARF, false },
     /*       RACE_ELF */ { TIG_ART_CRITTER_BODY_TYPE_ELF, true },
+    // UAP (0x5C5188): "Half Elf PCs now use elven art instead of human's, just
+    // like all Half Elf NPCs." Substituted at the two
+    // `object_set_gender_and_race` call sites rather than here, so this table
+    // keeps matching the binary.
     /*  RACE_HALF_ELF */ { TIG_ART_CRITTER_BODY_TYPE_HUMAN, true },
     /*     RACE_GNOME */ { TIG_ART_CRITTER_BODY_TYPE_HALFLING, false },
     /*  RACE_HALFLING */ { TIG_ART_CRITTER_BODY_TYPE_HALFLING, false },
     /*  RACE_HALF_ORC */ { TIG_ART_CRITTER_BODY_TYPE_HUMAN, true },
     /* RACE_HALF_OGRE */ { TIG_ART_CRITTER_BODY_TYPE_HALF_OGRE, false },
 };
+
+/**
+ * The body type a newly created character of `race` is given.
+ *
+ * UAP (0x5C5188) changes only the Half Elf entry of `mainmenu_ui_race_info`, from the
+ * human body type to the elven one.
+ */
+static int mainmenu_ui_race_body_type(int race)
+{
+    if (uap_race_mod_enabled()) {
+        return proto_race_mod_body_type(race);
+    }
+
+    if (uap_fixes_enabled() && race == RACE_HALF_ELF) {
+        return TIG_ART_CRITTER_BODY_TYPE_ELF;
+    }
+
+    return mainmenu_ui_race_info[race].body_type;
+}
+
+/**
+ * Whether a new character of `race` can be female.
+ *
+ * UAP (0x5C5178-0x5C51AB, Race Mod): the table becomes 11 flags, one per
+ * race, the body types moving to `proto_race_mod_body_type`. A Dark Elf can
+ * be female; an Ogre or an Orc cannot.
+ */
+static bool mainmenu_ui_race_available_for_female(int race)
+{
+    static const bool race_mod_female[RACE_COUNT] = {
+        true, false, true, true, false, false, true, false, true, false, false
+    };
+
+    if (uap_race_mod_enabled()) {
+        return race_mod_female[race];
+    }
+
+    return mainmenu_ui_race_info[race].available_for_female;
+}
+
+/**
+ * The last race the race arrows reach.
+ *
+ * UAP (0x5454ED, 0x5455E9, Race Mod): the Orc instead of the Half-Ogre. The
+ * arrows' other bounds move with it: the binary's `race < 7`, `race >= 8` and
+ * the table-end comparisons become 10, 11 and the end of the 11 flags.
+ */
+static int mainmenu_ui_race_last(void)
+{
+    return uap_race_mod_enabled() ? RACE_ORC : RACE_HALF_OGRE;
+}
 
 // 0x5C51B0
 static MainMenuButtonInfo mainmenu_ui_pregen_char_buttons[] = {
@@ -1259,7 +1473,7 @@ static MainMenuWindowInfo* main_menu_window_info[MM_WINDOW_COUNT] = {
 };
 
 // 0x64B870
-static S64B870 stru_64B870[2];
+static MainMenuAnim mainmenu_ui_anims[2];
 
 // 0x64B898
 static GameSaveInfo mainmenu_ui_gsi;
@@ -1268,55 +1482,82 @@ static GameSaveInfo mainmenu_ui_gsi;
 static GameSaveList mainmenu_ui_gsl;
 
 // 0x64BC04
-static tig_font_handle_t dword_64BC04[3];
+static tig_font_handle_t mainmenu_ui_version_fonts[3];
 
+// NOTE: Built and destroyed alongside mainmenu_ui_version_fonts and never
+// pushed - nothing draws with it, in CE or in the original, where 0x64BC10
+// appears only in mainmenu_ui_init and mainmenu_ui_exit. Named from its
+// construction (identical to the version fonts, but the third entry is red)
+// rather than left blank, since the build states what it is; what is missing is
+// a user.
+//
 // 0x64BC10
-static tig_font_handle_t dword_64BC10[3];
+static tig_font_handle_t mainmenu_ui_version_fonts_red[3];
 
 // 0x64BC1C
-static char byte_64BC1C[1000];
+static char mainmenu_ui_draw_text_buffer[1000];
 
 // 0x64C004
 static MainMenuWindowType mainmenu_ui_window_stack[50];
 
+// The two font sets `mainmenu_ui_refresh_text` chooses between, each [variant]
+// [state]. Which one a window gets is decided by its `refresh_text_flags`:
+//
+//   flags & 0x8 set   -> mainmenu_ui_menu_fonts, built from art 327 and given
+//                        the real colours in mainmenu_ui_font_colors (black,
+//                        brown, dark red). Every menu screen sets it: the main
+//                        menu, options, load, save, credits and intro.
+//   flags & 0x8 clear -> mainmenu_ui_body_fonts, built from art 171 and all
+//                        black, because mainmenu_ui_body_font_greys is never
+//                        written. Only four windows: new-char, pregen-char,
+//                        charedit and shop.
+//
+// mainmenu_ui_body_fonts is additionally the emphasis font for *plain* text
+// (flags & 0x1 clear, flags & 0x10 set), so it is not exclusively the
+// character-creation face.
+//
 // 0x64C0CC
-static tig_font_handle_t dword_64C0CC[2][3];
+static tig_font_handle_t mainmenu_ui_body_fonts[2][3];
 
 // 0x64C0F0
-static char byte_64C0F0[128];
+static char mainmenu_ui_textedit_saved_buffer[128];
 
 // 0x64C170
 static tig_font_handle_t mainmenu_ui_fonts_tbl[MM_FONT_COUNT][MM_COLOR_COUNT];
 
 // 0x64C210
-static tig_font_handle_t dword_64C210[2];
+static tig_font_handle_t mainmenu_ui_text_fonts[2];
 
 // 0x64C218
-static tig_font_handle_t dword_64C218[2];
+static tig_font_handle_t mainmenu_ui_text_fonts_red[2];
 
 // 0x64C220
-static ScrollbarId stru_64C220;
+static ScrollbarId mainmenu_ui_scrollbar;
 
 // 0x64C228
-static tig_font_handle_t dword_64C228[2][3];
+static tig_font_handle_t mainmenu_ui_menu_fonts[2][3];
 
 // 0x64C240
-static tig_font_handle_t dword_64C240;
+static tig_font_handle_t mainmenu_ui_selected_font;
 
 // 0x64C244
 static MainMenuType mainmenu_ui_type;
 
 // 0x64C260
-static ScrollbarUiControlInfo stru_64C260;
+static ScrollbarUiControlInfo mainmenu_ui_scrollbar_info;
 
 // 0x64C2F4
 static mes_file_handle_t mainmenu_ui_rules_mainmenu_mes_file;
 
+// NOTE: Read but never written, in the original as well as here - the one
+// instruction that touches it is a load at 0x548C6B, inside the redraw helper
+// for the multiplayer character list. So it is always zero, and CE is faithful.
+//
 // 0x64C378
 static int dword_64C378;
 
 // 0x64C37C
-static char* dword_64C37C;
+static char* mainmenu_ui_savelist_module_name;
 
 // 0x64C380
 static bool mainmenu_ui_initialized;
@@ -1324,15 +1565,27 @@ static bool mainmenu_ui_initialized;
 // 0x64C384
 static bool mainmenu_ui_active;
 
+// Forces `mainmenu_ui_create_window_func` to skip the display, so the window
+// `mainmenu_ui_init` opens to seed state never reaches the screen.
+//
 // 0x64C388
-static bool dword_64C388;
+static bool mainmenu_ui_suppress_display;
 
+// Set by the transitions that have already fixed up the window stack
+// themselves - intro, credits, and loading a save - so the next
+// `mainmenu_ui_open` does not push the window it opens. Cleared by that open.
+//
 // 0x64C38C
-static bool dword_64C38C;
+static bool mainmenu_ui_skip_window_stack_push;
 
 // 0x64C390
 static int mainmenu_ui_num_windows;
 
+// NOTE: The second text entry buffer of the original's window type 17, the
+// multiplayer host/join screen CE does not have - see the note on
+// `stru_5C3FE0`. Cleared and focused by the click handler at 0x545FD0;
+// nothing in CE reaches it.
+//
 // 0x64C394
 static char byte_64C394[128];
 
@@ -1342,29 +1595,51 @@ static MainMenuWindowType mainmenu_ui_window_type;
 // 0x64C418
 static bool mainmenu_ui_start_new_game;
 
+// 2026-08-21: headless savegame round-trip driver, fed by
+// `-roundtrip:SLOT[=OUTSLOT]` (see arcanum-work SAVE-ROUNDTRIP.md). With
+// OUTSLOT the run loads SLOT then immediately saves OUTSLOT; without it the
+// run stops after loading so the harness can snapshot the restored
+// Save\Current\data.sav. A verification seam, not a game feature - it is
+// deliberately unreachable from any menu. No original address: these
+// statics are new, they exist only in CE.
+static bool mainmenu_ui_roundtrip_requested;
+
+// CE: ping frames to run between the round-trip load and save (`@N`).
+static int mainmenu_ui_roundtrip_frames;
+static char mainmenu_ui_roundtrip_slot[TIG_MAX_PATH];
+static char mainmenu_ui_roundtrip_out[TIG_MAX_PATH];
+
 // 0x64C41C
-int64_t* dword_64C41C;
+int64_t* mainmenu_ui_mp_chars;
 
 // 0x64C420
-int dword_64C420;
+int mainmenu_ui_mp_chars_count;
 
 // 0x64C424
 static bool mainmenu_ui_auto_equip_items_on_start;
 
 // 0x64C428
-static bool dword_64C428;
+static bool mainmenu_ui_textedit_focused;
 
+// NOTE: Never written, in CE or in the original - 0x64C42C has two reads in
+// mainmenu_ui_init and no writes anywhere. So all three entries are 0 and every
+// mainmenu_ui_body_fonts colour resolves to black. Kept as the original has it.
+//
 // 0x64C42C
-static int dword_64C42C[3];
+static int mainmenu_ui_body_font_greys[3];
 
 // 0x64C438
 static bool mainmenu_ui_was_compact_interface;
 
+// Counts `mainmenu_ui_create_mainmenu` calls. Escape quits the game only once
+// this is above one, which is what keeps it from quitting from the main menu
+// the game starts on.
+//
 // 0x64C43C
-static int dword_64C43C;
+static int mainmenu_ui_mainmenu_create_count;
 
 // 0x64C440
-static int dword_64C440;
+static int mainmenu_ui_options_tab;
 
 // 0x64C444
 static bool mainmenu_ui_gsi_loaded;
@@ -1375,20 +1650,173 @@ static int mainmenu_ui_progressbar_max_value;
 // 0x64C44C
 static int mainmenu_ui_progressbar_value;
 
+// Whether the load game screen's PC lens shows the live map rather than a
+// blackout - false only on the shopping map. Clicking the lens returns to the
+// game when it is set and backs out one window when it is not.
+//
 // 0x64C450
-static bool dword_64C450;
+static bool mainmenu_ui_load_game_lens_passthrough;
 
 // 0x64C454
-static ChareditMode dword_64C454;
+static ChareditMode mainmenu_ui_charedit_mode;
 
 // 0x64C458
 static MainMenuUiNewCharHoverMode mainmenu_ui_new_char_hover_mode;
 
 // 0x64C460
-static int64_t qword_64C460;
+static int64_t mainmenu_ui_pregen_char_obj;
 
 // 0x64C468
-static int dword_64C468;
+static int mainmenu_ui_key_shortcuts_disable_count;
+
+/**
+ * Switch the options screen to the patch's compact layout.
+ *
+ * `Options = 1` in config.ini. The patch does this by rewriting the same three
+ * places in the exe that this rewrites here: the window's background art number
+ * at 0x5C44A0, the lens rect's y at 0x5C4494, and the four button y values from
+ * 0x5C43D4 on a 48-byte stride. The shift is uniform, so it is applied rather
+ * than duplicated into a second set of tables.
+ *
+ * Guarded, because it mutates statics and must not compound if init runs twice.
+ */
+static void mainmenu_ui_apply_compact_options(void)
+{
+    static bool applied;
+    int index;
+
+    if (applied || !highres_config_get()->options_compact) {
+        return;
+    }
+    applied = true;
+
+    mainmenu_ui_options_window_info.background_art_num = MAINMENU_UI_OPTIONS_COMPACT_ART;
+    mainmenu_ui_options_pc_lens_rect.y -= MAINMENU_UI_OPTIONS_COMPACT_SHIFT;
+
+    for (index = 0; index < (int)SDL_arraysize(mainmenu_ui_options_buttons); index++) {
+        mainmenu_ui_options_buttons[index].y -= MAINMENU_UI_OPTIONS_COMPACT_SHIFT;
+    }
+}
+
+// 2026-08-21: see the statics above. `spec` is `SLOT[=OUTSLOT]`. Never
+// returns: exits 0 on success; 20 bad spec or unreadable saveinfo;
+// 21 unsupported save version; 22 load failure; 23 save failure. No original
+// address: new function.
+void mainmenu_ui_roundtrip_set(const char* spec)
+{
+    const char* eq;
+    const char* at;
+    size_t n;
+
+    // `@N` is a CE-only suffix: N ping frames between load and save.
+    at = strchr(spec, '@');
+    if (at != NULL) {
+        mainmenu_ui_roundtrip_frames = (int)strtol(at + 1, NULL, 10);
+    }
+
+    eq = strchr(spec, '=');
+    if (eq != NULL && at != NULL && at < eq) {
+        eq = NULL;
+    }
+    n = eq != NULL ? (size_t)(eq - spec)
+                   : (at != NULL ? (size_t)(at - spec) : strlen(spec));
+    if (n == 0 || n >= sizeof(mainmenu_ui_roundtrip_slot)) {
+        tig_debug_printf("ROUNDTRIP FAIL: bad spec '%s'\n", spec);
+        exit(20);
+    }
+
+    memcpy(mainmenu_ui_roundtrip_slot, spec, n);
+    mainmenu_ui_roundtrip_slot[n] = '\0';
+
+    if (eq != NULL) {
+        size_t out_n = at != NULL && at > eq
+            ? (size_t)(at - eq - 1)
+            : strlen(eq + 1);
+        if (out_n >= sizeof(mainmenu_ui_roundtrip_out)) {
+            out_n = sizeof(mainmenu_ui_roundtrip_out) - 1;
+        }
+        memcpy(mainmenu_ui_roundtrip_out, eq + 1, out_n);
+        mainmenu_ui_roundtrip_out[out_n] = '\0';
+    }
+
+    mainmenu_ui_roundtrip_requested = true;
+}
+
+// 2026-08-22: `@N` on the spec runs N ping frames between the load and the
+// save. It exists to answer one question - the round-trip gains a stale
+// TIMEEVENT_TYPE_CLOCK node because `timeevent_load` appends onto a
+// non-empty list, and that node is in the past, so a single
+// `timeevent_ping` should fire it and `intgame_clock_process_callback`
+// should collapse the pair back to one. Loading and saving back to back
+// never gives it that frame, so the harness may be measuring a moment the
+// game never sits at. See SAVE-ROUNDTRIP.md section 4c.
+void mainmenu_ui_roundtrip_frames_set(int frames)
+{
+    mainmenu_ui_roundtrip_frames = frames;
+}
+
+// 2026-08-21: runs the round-trip when (and only when) `-roundtrip:` was
+// given; main() calls this right before entering the loop, so every system a
+// real Continue would use is up. The load sequence mirrors the Continue
+// button's mainmenu_ui_load_game_by_name (0x5432B0) minus the parts that
+// only exist to talk to the player.
+// No original address: new function.
+void mainmenu_ui_roundtrip_run(void)
+{
+    // The savelist names slots by their .gsi fname, which embeds the
+    // description ("Slot0002test3"), but the archive pair on disk is named
+    // from the first eight characters only - the same truncation
+    // mainmenu_ui_load_game_by_name does with strncpy before calling
+    // gamelib_load. Mirror it, or the loader looks for a tfaf that does
+    // not exist.
+    char slot_short[9];
+    char out_short[9];
+
+    if (!mainmenu_ui_roundtrip_requested) {
+        return;
+    }
+    mainmenu_ui_roundtrip_requested = false;
+
+    snprintf(slot_short, sizeof(slot_short), "%.8s", mainmenu_ui_roundtrip_slot);
+    snprintf(out_short, sizeof(out_short), "%.8s", mainmenu_ui_roundtrip_out);
+
+    mainmenu_ui_reset();
+    player_destroy();
+
+    if (!gamelib_load(slot_short)) {
+        tig_debug_printf("ROUNDTRIP FAIL: gamelib_load failed\n");
+        exit(22);
+    }
+
+    if (mainmenu_ui_roundtrip_out[0] == '\0') {
+        tig_debug_printf("ROUNDTRIP EXTRACT OK slot=%s\n", mainmenu_ui_roundtrip_slot);
+        exit(0);
+    }
+
+    // Give the restored state N frames before saving, if asked. tig_ping()
+    // and gamelib_ping() are the two calls main_loop() makes that advance
+    // state; the drawing calls beside them are deliberately skipped.
+    if (mainmenu_ui_roundtrip_frames > 0) {
+        int frame;
+
+        tig_debug_printf("ROUNDTRIP: running %d ping frame(s) before save\n",
+            mainmenu_ui_roundtrip_frames);
+        for (frame = 0; frame < mainmenu_ui_roundtrip_frames; frame++) {
+            tig_ping();
+            gamelib_ping();
+        }
+    }
+
+    if (!gamelib_save(out_short, "roundtrip")) {
+        tig_debug_printf("ROUNDTRIP FAIL: gamelib_save failed\n");
+        exit(23);
+    }
+
+    tig_debug_printf("ROUNDTRIP OK slot=%s out=%s\n",
+        mainmenu_ui_roundtrip_slot,
+        mainmenu_ui_roundtrip_out);
+    exit(0);
+}
 
 // 0x540930
 bool mainmenu_ui_init(GameInitInfo* init_info)
@@ -1411,72 +1839,79 @@ bool mainmenu_ui_init(GameInitInfo* init_info)
 
     settings_register(&settings, "show version", "0", NULL);
 
+    mainmenu_ui_apply_compact_options();
+
     mainmenu_fonts_init();
+
+    // UAP (0x5C4038): see `MAINMENU_UI_UAP_FONT_ART`.
+    int body_font_art = uap_fixes_enabled()
+        ? MAINMENU_UI_UAP_FONT_ART
+        : mainmenu_ui_body_font_art;
 
     for (index = 0; index < 3; index++) {
         font_desc.flags = 0;
         if (index == 1) {
             font_desc.flags = TIG_FONT_BLEND_ADD;
         }
-        tig_art_interface_id_create(dword_5C403C, 0, 0, 0, &(font_desc.art_id));
+        tig_art_interface_id_create(mainmenu_ui_menu_font_art, 0, 0, 0, &(font_desc.art_id));
         font_desc.str = NULL;
-        font_desc.color = tig_color_make(dword_5C4040[index][0], dword_5C4040[index][1], dword_5C4040[index][2]);
-        tig_font_create(&font_desc, &(dword_64C228[0][index]));
+        font_desc.color = tig_color_make(mainmenu_ui_font_colors[index][0], mainmenu_ui_font_colors[index][1], mainmenu_ui_font_colors[index][2]);
+        tig_font_create(&font_desc, &(mainmenu_ui_menu_fonts[0][index]));
 
-        tig_art_interface_id_create(dword_5C403C, 0, 0, 0, &(font_desc.art_id));
+        tig_art_interface_id_create(mainmenu_ui_menu_font_art, 0, 0, 0, &(font_desc.art_id));
         font_desc.color = index < 2
-            ? tig_color_make(dword_5C4040[index][0], dword_5C4040[index][1], dword_5C4040[index][2])
+            ? tig_color_make(mainmenu_ui_font_colors[index][0], mainmenu_ui_font_colors[index][1], mainmenu_ui_font_colors[index][2])
             : tig_color_make(240, 15, 15);
-        tig_font_create(&font_desc, &(dword_64C228[1][index]));
+        tig_font_create(&font_desc, &(mainmenu_ui_menu_fonts[1][index]));
     }
 
     for (index = 0; index < 3; index++) {
         font_desc.flags = 0;
-        tig_art_interface_id_create(dword_5C4038, 0, 0, 0, &(font_desc.art_id));
+        tig_art_interface_id_create(body_font_art, 0, 0, 0, &(font_desc.art_id));
         font_desc.str = NULL;
-        font_desc.color = tig_color_make(dword_64C42C[index], dword_64C42C[index], dword_64C42C[index]);
-        tig_font_create(&font_desc, &(dword_64C0CC[0][index]));
+        font_desc.color = tig_color_make(mainmenu_ui_body_font_greys[index], mainmenu_ui_body_font_greys[index], mainmenu_ui_body_font_greys[index]);
+        tig_font_create(&font_desc, &(mainmenu_ui_body_fonts[0][index]));
 
-        tig_art_interface_id_create(dword_5C4038, 0, 0, 0, &(font_desc.art_id));
+        tig_art_interface_id_create(body_font_art, 0, 0, 0, &(font_desc.art_id));
         font_desc.color = index < 2
-            ? tig_color_make(dword_64C42C[index], dword_64C42C[index], dword_64C42C[index])
+            ? tig_color_make(mainmenu_ui_body_font_greys[index], mainmenu_ui_body_font_greys[index], mainmenu_ui_body_font_greys[index])
             : tig_color_make(240, 15, 15);
-        tig_font_create(&font_desc, &(dword_64C0CC[1][index]));
+        tig_font_create(&font_desc, &(mainmenu_ui_body_fonts[1][index]));
     }
 
     for (index = 0; index < 3; index++) {
         font_desc.flags = 0;
-        tig_art_interface_id_create(dword_5C4038, 0, 0, 0, &(font_desc.art_id));
+        tig_art_interface_id_create(body_font_art, 0, 0, 0, &(font_desc.art_id));
         font_desc.str = NULL;
-        font_desc.color = tig_color_make(dword_5C4064[index], dword_5C4064[index], dword_5C4064[index]);
-        tig_font_create(&font_desc, &(dword_64BC04[index]));
+        font_desc.color = tig_color_make(mainmenu_ui_menu_font_greys[index], mainmenu_ui_menu_font_greys[index], mainmenu_ui_menu_font_greys[index]);
+        tig_font_create(&font_desc, &(mainmenu_ui_version_fonts[index]));
 
-        tig_art_interface_id_create(dword_5C4038, 0, 0, 0, &(font_desc.art_id));
+        tig_art_interface_id_create(body_font_art, 0, 0, 0, &(font_desc.art_id));
         font_desc.color = index < 2
-            ? tig_color_make(dword_5C4064[index], dword_5C4064[index], dword_5C4064[index])
+            ? tig_color_make(mainmenu_ui_menu_font_greys[index], mainmenu_ui_menu_font_greys[index], mainmenu_ui_menu_font_greys[index])
             : tig_color_make(240, 15, 15);
-        tig_font_create(&font_desc, &(dword_64BC10[index]));
+        tig_font_create(&font_desc, &(mainmenu_ui_version_fonts_red[index]));
     }
 
     for (index = 0; index < 2; index++) {
         font_desc.flags = 0;
-        tig_art_interface_id_create(dword_5C4030[index], 0, 0, 0, &(font_desc.art_id));
+        tig_art_interface_id_create(mainmenu_ui_font_art_nums[index], 0, 0, 0, &(font_desc.art_id));
         font_desc.str = NULL;
         font_desc.color = tig_color_make(250, 250, 250);
-        tig_font_create(&font_desc, &(dword_64C210[index]));
+        tig_font_create(&font_desc, &(mainmenu_ui_text_fonts[index]));
 
         font_desc.flags = 0;
-        tig_art_interface_id_create(dword_5C4030[index], 0, 0, 0, &(font_desc.art_id));
+        tig_art_interface_id_create(mainmenu_ui_font_art_nums[index], 0, 0, 0, &(font_desc.art_id));
         font_desc.str = NULL;
         font_desc.color = tig_color_make(255, 50, 50);
-        tig_font_create(&font_desc, &(dword_64C218[index]));
+        tig_font_create(&font_desc, &(mainmenu_ui_text_fonts_red[index]));
     }
 
     font_desc.flags = 0;
-    tig_art_interface_id_create(dword_5C4030[0], 0, 0, 0, &(font_desc.art_id));
+    tig_art_interface_id_create(mainmenu_ui_font_art_nums[0], 0, 0, 0, &(font_desc.art_id));
     font_desc.str = NULL;
     font_desc.color = tig_color_make(255, 210, 0);
-    tig_font_create(&font_desc, &dword_64C240);
+    tig_font_create(&font_desc, &mainmenu_ui_selected_font);
 
     mes_file_entry.num = 500;
     mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
@@ -1485,14 +1920,21 @@ bool mainmenu_ui_init(GameInitInfo* init_info)
     mainmenu_ui_initialized = true;
     mainmenu_ui_window_type = MM_WINDOW_0;
 
-    dword_64C388 = true;
+    // NOTE: the round-trip driver does NOT run here. At this point
+    // gamelib_mod_load() has not executed yet - main() calls it after
+    // gameuilib_init() returns - so the module repository (and with it every
+    // save\... path) does not exist. main() invokes
+    // mainmenu_ui_roundtrip_run() between gameuilib_mod_load() and
+    // mainmenu_ui_handle(), which is the true Continue-click state.
+
+    mainmenu_ui_suppress_display = true;
     mainmenu_ui_start(MM_TYPE_DEFAULT);
-    dword_64C388 = false;
+    mainmenu_ui_suppress_display = false;
 
     gamelib_thumbnail_size_set(468, 300);
     mainmenu_ui_start_new_game = false;
-    sub_549A80();
-    dword_64C37C = NULL;
+    mainmenu_ui_female_chars_probe();
+    mainmenu_ui_savelist_module_name = NULL;
 
     return true;
 }
@@ -1502,44 +1944,52 @@ void mainmenu_ui_exit(void)
 {
     int index;
 
-    sub_5412E0(true);
+    mainmenu_ui_dismiss_ex(true);
     mainmenu_fonts_exit();
 
     for (index = 0; index < 3; index++) {
-        tig_font_destroy(dword_64C228[0][index]);
-        tig_font_destroy(dword_64C228[1][index]);
-        tig_font_destroy(dword_64C0CC[0][index]);
-        tig_font_destroy(dword_64C0CC[1][index]);
-        tig_font_destroy(dword_64BC04[index]);
-        tig_font_destroy(dword_64BC10[index]);
+        tig_font_destroy(mainmenu_ui_menu_fonts[0][index]);
+        tig_font_destroy(mainmenu_ui_menu_fonts[1][index]);
+        tig_font_destroy(mainmenu_ui_body_fonts[0][index]);
+        tig_font_destroy(mainmenu_ui_body_fonts[1][index]);
+        tig_font_destroy(mainmenu_ui_version_fonts[index]);
+        tig_font_destroy(mainmenu_ui_version_fonts_red[index]);
     }
 
     for (index = 0; index < 2; index++) {
-        tig_font_destroy(dword_64C210[index]);
-        tig_font_destroy(dword_64C218[index]);
+        tig_font_destroy(mainmenu_ui_text_fonts[index]);
+        tig_font_destroy(mainmenu_ui_text_fonts_red[index]);
     }
 
-    tig_font_destroy(dword_64C240);
+    tig_font_destroy(mainmenu_ui_selected_font);
     mes_unload(mainmenu_ui_rules_mainmenu_mes_file);
     mes_unload(mainmenu_ui_mainmenu_mes_file);
 
-    if (dword_64C41C != NULL) {
-        FREE(dword_64C41C);
+    if (mainmenu_ui_mp_chars != NULL) {
+        FREE(mainmenu_ui_mp_chars);
     }
 
     mainmenu_ui_initialized = false;
 }
 
+// NOTE: Unreferenced in CE, and in the original too - no instruction in
+// Arcanum.exe calls 0x541150. A dead exported entry that resets the menu to
+// the main-menu window and clears the start flags.
+//
 // 0x541150
-void sub_541150(void)
+void mainmenu_ui_mainmenu_defaults_set(void)
 {
     mainmenu_ui_window_type = MM_WINDOW_MAINMENU;
     mainmenu_ui_start_new_game = false;
     mainmenu_ui_auto_equip_items_on_start = false;
 }
 
+// NOTE: The sole writer of `dword_5C4000` - the flag that keeps a default
+// open from turning into MM_TYPE_1 - and, like 0x541150, unreferenced in both
+// binaries: no instruction in Arcanum.exe calls 0x541170.
+//
 // 0x541170
-void sub_541170(void)
+void mainmenu_ui_default_type_flag_set(void)
 {
     dword_5C4000 = true;
 }
@@ -1558,7 +2008,7 @@ void mainmenu_ui_start(MainMenuType type)
         intgame_hide();
 
         if (type != MM_TYPE_OPTIONS) {
-            sub_45B320();
+            timeevent_pause();
         }
 
         tig_art_interface_id_create(0, 0, 0, 0, &art_id);
@@ -1574,25 +2024,25 @@ void mainmenu_ui_start(MainMenuType type)
         switch (type) {
         case MM_TYPE_IN_PLAY:
             mainmenu_ui_window_type = MM_WINDOW_MAINMENU_IN_PLAY;
-            dword_5C4004 = false;
+            mainmenu_ui_outside_game = false;
             mainmenu_ui_open();
             object_hover_obj_set(OBJ_HANDLE_NULL);
             break;
         case MM_TYPE_IN_PLAY_LOCKED:
             mainmenu_ui_window_type = MM_WINDOW_MAINMENU_IN_PLAY_LOCKED;
-            dword_5C4004 = false;
+            mainmenu_ui_outside_game = false;
             mainmenu_ui_open();
             object_hover_obj_set(OBJ_HANDLE_NULL);
             break;
         case MM_TYPE_OPTIONS:
             mainmenu_ui_window_type = MM_WINDOW_OPTIONS;
-            dword_5C4004 = false;
+            mainmenu_ui_outside_game = false;
             mainmenu_ui_open();
             object_hover_obj_set(OBJ_HANDLE_NULL);
             break;
         case MM_TYPE_5:
             mainmenu_ui_window_type = MM_WINDOW_26;
-            dword_5C4004 = false;
+            mainmenu_ui_outside_game = false;
             mainmenu_ui_open();
             object_hover_obj_set(OBJ_HANDLE_NULL);
             break;
@@ -1602,7 +2052,7 @@ void mainmenu_ui_start(MainMenuType type)
                 exit(EXIT_FAILURE);
             }
             mainmenu_ui_window_type = MM_WINDOW_0;
-            dword_5C4004 = true;
+            mainmenu_ui_outside_game = true;
             mainmenu_ui_open();
             object_hover_obj_set(OBJ_HANDLE_NULL);
             break;
@@ -1611,13 +2061,30 @@ void mainmenu_ui_start(MainMenuType type)
 }
 
 // 0x5412D0
-void sub_5412D0(void)
+void mainmenu_ui_dismiss(void)
 {
-    sub_5412E0(false);
+    mainmenu_ui_dismiss_ex(false);
 }
 
-// 0x5412E0
-void sub_5412E0(bool a1)
+/**
+ * Dismisses the whole main-menu layer and returns to gameplay. While the menu
+ * is up (`mainmenu_ui_active`) this auto-equips a fresh character and then
+ * either starts the new game - fade, both intro movies, teleport to the start
+ * map, first newspaper event, random encounter schedule - when
+ * `mainmenu_ui_start_new_game` is set, or simply resumes play. Callers that
+ * only mean "close the menu" must clear `mainmenu_ui_start_new_game` first.
+ *
+ * `exiting` is set only by `mainmenu_ui_exit`, i.e. when the game is shutting
+ * down. It suppresses `intgame_draw_bars` and the compact-interface toggle,
+ * but not `intgame_refresh_cursor`, `intgame_message_window_set_display_func` or `intgame_show`.
+ *
+ * NOTE: On the shutdown path those three still reach into Intgame, which
+ * `gameuilib_exit` tears down first - it walks `gameuilib_modules` in reverse
+ * and "Intgame" sits after "MainMenu-UI".
+ *
+ * 0x5412E0
+ */
+void mainmenu_ui_dismiss_ex(bool exiting)
 {
     int64_t pc_obj;
     int map;
@@ -1644,7 +2111,7 @@ void sub_5412E0(bool a1)
             mainmenu_ui_auto_equip_items_on_start = false;
         }
 
-        if (mainmenu_ui_window_type != MM_WINDOW_0 || !stru_5C36B0[mainmenu_ui_type][1]) {
+        if (mainmenu_ui_window_type != MM_WINDOW_0 || !mainmenu_ui_type_flags[mainmenu_ui_type][1]) {
             if (mainmenu_ui_start_new_game) {
                 mainmenu_ui_start_new_game = false;
 
@@ -1682,16 +2149,16 @@ void sub_5412E0(bool a1)
 
                 mes_file_entry.num = 6000; // "Please Wait"
                 mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
-                sub_557FD0(mes_file_entry.str);
+                iso_load_screen_draw(mes_file_entry.str);
 
                 timeevent.type = TIMEEVENT_TYPE_NEWSPAPERS;
-                sub_45A950(&datetime, 86400000 - sub_45AD70());
+                datetime_from_milliseconds(&datetime, 86400000 - datetime_start_time_in_milliseconds_get());
                 timeevent_add_delay(&timeevent, &datetime);
 
                 wmap_rnd_schedule();
             } else {
-                if (dword_5C4004) {
-                    sub_40FED0();
+                if (mainmenu_ui_outside_game) {
+                    map_draw_hook();
                 }
                 gamelib_draw();
             }
@@ -1701,8 +2168,8 @@ void sub_5412E0(bool a1)
     }
 
     intgame_refresh_cursor();
-    sub_5507D0(0);
-    if (!a1) {
+    intgame_message_window_set_display_func(0);
+    if (!exiting) {
         intgame_draw_bars();
 
         if (mainmenu_ui_was_compact_interface) {
@@ -1710,10 +2177,46 @@ void sub_5412E0(bool a1)
             mainmenu_ui_was_compact_interface = false;
         }
     }
-    sub_45B340();
+    timeevent_unpause();
 
-    // CE: Restore main interface to its normal state.
-    intgame_show();
+    // CE: Restore main interface to its normal state - but not on the way
+    // out. `gameuilib_exit` runs `intgame_exit` first, which destroys these
+    // windows, and a maintained spell's window handle is by then invalid:
+    // showing it indexed past tig's window table, and quitting while
+    // maintaining a spell crashed about one exit in four (2026-10-26, ASan).
+    if (!exiting) {
+        intgame_show();
+    }
+}
+
+// CE: reproducible-run harness flag. Not in the original.
+static bool mainmenu_ui_autoload;
+static bool mainmenu_ui_autoload_exact;
+static char mainmenu_ui_autoload_slot[TIG_MAX_PATH];
+
+// CE: not in the original - see mainmenu_ui.h.
+void mainmenu_ui_autoload_set(bool enabled)
+{
+    mainmenu_ui_autoload = enabled;
+}
+
+// CE: release 1, R7's harness new game; not in the original.
+static int mainmenu_ui_newgame_pregen;
+
+// CE: not in the original - see mainmenu_ui.h.
+void mainmenu_ui_newgame_set(int pregen)
+{
+    mainmenu_ui_newgame_pregen = pregen;
+}
+
+// CE: an exact slot supplied by `-autoload:SLOT`. Empty preserves the older
+// newest-save harness contract. `main` has already bounded the argument, and
+// gamelib_save_name_resolve validates the slot syntax and its unique .gsi.
+void mainmenu_ui_autoload_slot_set(const char* slot)
+{
+    mainmenu_ui_autoload_exact = true;
+    snprintf(mainmenu_ui_autoload_slot, sizeof(mainmenu_ui_autoload_slot),
+        "%s", slot != NULL ? slot : "");
 }
 
 // 0x541590
@@ -1739,6 +2242,92 @@ bool mainmenu_ui_handle(void)
 
     broadcast_ui_close();
 
+    // CE: the reproducible-run harness. Loads the newest save as if the
+    // player had picked it from the load screen, so a scripted run reaches
+    // in-game state with no input at all. See mainmenu_ui.h.
+    if (mainmenu_ui_autoload) {
+        char exact_path[TIG_MAX_PATH];
+        const char* autoload_path;
+        bool exact = mainmenu_ui_autoload_exact;
+
+        if (exact) {
+            if (!gamelib_save_name_resolve(mainmenu_ui_autoload_slot,
+                    exact_path, sizeof(exact_path))) {
+                tig_debug_printf("Harness: exact autoload FAILED to resolve '%s'\n",
+                    mainmenu_ui_autoload_slot);
+                exit(24);
+            }
+            autoload_path = exact_path;
+        } else {
+            autoload_path = gamelib_last_save_name();
+        }
+
+        mainmenu_ui_autoload = false;
+        mainmenu_ui_autoload_exact = false;
+        if (exact) {
+            tig_debug_printf("Harness: autoload exact slot '%s' as '%s'\n",
+                mainmenu_ui_autoload_slot, autoload_path);
+        } else {
+            tig_debug_printf("Harness: autoload newest save '%s'\n", autoload_path);
+        }
+
+        if (autoload_path[0] != '\0'
+            && gamelib_saveinfo_load(autoload_path, &mainmenu_ui_gsi)) {
+            char autoload_name[256];
+
+            mainmenu_ui_gsi_loaded = true;
+            strncpy(autoload_name, autoload_path, 8);
+            autoload_name[8] = '\0';
+
+            if (mainmenu_ui_load_game_by_name(autoload_name)) {
+                tig_debug_printf("Harness: autoload ok\n");
+
+                // CE (card O2): the Ready barrier. Loading is finished, the
+                // actors and their equipment exist, and nothing the scenario
+                // cares about has been committed - so this is where a run's
+                // reproducible identity is worth recording.
+                determinism_ready_report(autoload_name);
+            } else {
+                tig_debug_printf("Harness: autoload FAILED to load '%s'\n",
+                    autoload_name);
+                if (exact) {
+                    exit(24);
+                }
+            }
+
+            if (mainmenu_ui_gsi_loaded) {
+                gamelib_saveinfo_exit(&mainmenu_ui_gsi);
+                mainmenu_ui_gsi_loaded = false;
+            }
+        } else {
+            tig_debug_printf("Harness: autoload FAILED to read save info\n");
+            if (exact) {
+                exit(24);
+            }
+        }
+    }
+
+    // CE (release 1, R7): the harness's new game - Single Player, the
+    // pregenerated character, Play - with no input. The pregen screen's own
+    // execute function does the work, from the state the screen starts in.
+    if (mainmenu_ui_newgame_pregen > 0) {
+        int pregen = mainmenu_ui_newgame_pregen;
+
+        mainmenu_ui_newgame_pregen = 0;
+        // The screen offers characters 1 to count - 1 (count 13: the twelve
+        // stock ones); this bound once let the one past the last through.
+        if (pregen >= mainmenu_ui_pregen_char_cnt) {
+            tig_debug_printf("Harness: newgame FAILED: no pregenerated character %d of %d\n",
+                pregen, mainmenu_ui_pregen_char_cnt - 1);
+            exit(25);
+        }
+        mainmenu_ui_charedit_mode = CHAREDIT_MODE_CREATE;
+        mainmenu_ui_pregen_char_idx = pregen;
+        mainmenu_ui_pregen_char_execute(0);
+        tig_debug_printf("Harness: newgame ok (pregenerated character %d)\n", pregen);
+        determinism_ready_report("newgame");
+    }
+
     while (mainmenu_ui_active) {
         tig_ping();
         tig_timer_now(&timestamp);
@@ -1758,6 +2347,9 @@ bool mainmenu_ui_handle(void)
                 gamelib_redraw();
                 break;
             case TIG_MESSAGE_KEYBOARD:
+                // CE: Escape closes a main-menu screen other than the main
+                // menu itself; the original's loop handles only quit and
+                // redraw (0x541590).
                 if (!msg.data.keyboard.pressed
                     && msg.data.keyboard.scancode == SDL_SCANCODE_ESCAPE
                     && mainmenu_ui_window_type != MM_WINDOW_MAINMENU) {
@@ -1837,12 +2429,12 @@ void mainmenu_ui_open(void)
         }
 
         if (mainmenu_ui_active) {
-            if (!dword_64C38C) {
+            if (!mainmenu_ui_skip_window_stack_push) {
                 mainmenu_ui_push_window_stack(mainmenu_ui_window_type);
             }
         }
 
-        dword_64C38C = false;
+        mainmenu_ui_skip_window_stack_push = false;
     }
 }
 
@@ -1853,7 +2445,7 @@ void mainmenu_ui_close(bool back)
         main_menu_window_info[mainmenu_ui_window_type]->exit_func();
     }
 
-    sub_546DD0();
+    mainmenu_ui_windows_destroy();
 
     if (back) {
         mainmenu_ui_window_type = mainmenu_ui_pop_window_stack();
@@ -1882,12 +2474,22 @@ void mainmenu_ui_push_window_stack(MainMenuWindowType window_type)
     mainmenu_ui_window_stack[mainmenu_ui_num_windows++] = window_type;
 }
 
+// Expands the two-character sequence `\t` as it appears in .mes strings into
+// five spaces.
+//
 // 0x541830
-void sub_541830(char* dst, const char* src)
+void mainmenu_ui_expand_tabs(char* dst, const char* src)
 {
     while (*src != '\0') {
         if (src[0] == '\\' && src[1] == 't') {
-            strcpy(dst, "    ");
+            // FIX (porting bug #8): Was `strcpy(dst, "    ")` - four spaces
+            // plus the terminator strcpy appends - followed by `dst += 5`.
+            // That left a NUL at `dst[4]` that nothing overwrote, so every
+            // string containing a tab
+            // was truncated at the tab. The original writes five spaces and no
+            // terminator: `mov edx, 0x20202020` / `mov [esi], edx` /
+            // `mov [esi + 4], dl` at 0x54184D, with `dl` holding 0x20.
+            memcpy(dst, "     ", 5);
             dst += 5;
             src += 2;
         } else {
@@ -1899,7 +2501,7 @@ void sub_541830(char* dst, const char* src)
 }
 
 // 0x5418A0
-void sub_5418A0(char* str, TigRect* rect, tig_font_handle_t font, unsigned int flags)
+void mainmenu_ui_draw_text(char* str, TigRect* rect, tig_font_handle_t font, unsigned int flags)
 {
     TigVideoBuffer* vb;
     TigRect text_rect;
@@ -1921,9 +2523,9 @@ void sub_5418A0(char* str, TigRect* rect, tig_font_handle_t font, unsigned int f
             *newline = '\0';
         }
 
-        sub_541830(byte_64BC1C, str);
+        mainmenu_ui_expand_tabs(mainmenu_ui_draw_text_buffer, str);
 
-        chunk = byte_64BC1C;
+        chunk = mainmenu_ui_draw_text_buffer;
         if ((flags & 0x1) != 0) {
             font_desc.width = 0;
             font_desc.height = 0;
@@ -1931,10 +2533,14 @@ void sub_5418A0(char* str, TigRect* rect, tig_font_handle_t font, unsigned int f
             font_desc.flags = 0;
             tig_font_measure(&font_desc);
 
+            // FIX (porting bug #248): both trims count the tab-expanded
+            // text and keep at least one character (0x54195d-0x54196e,
+            // 0x5419dc-0x5419ed); CE counted the unexpanded string, and the
+            // left trim could empty it.
             if (font_desc.width > rect->width) {
-                pos = strlen(str);
-                while (pos > 0 && font_desc.width > rect->width) {
-                    chunk[pos--] = '\0';
+                pos = strlen(chunk);
+                while (pos > 1 && font_desc.width > rect->width) {
+                    chunk[--pos] = '\0';
                     font_desc.width = 0;
                     font_desc.height = 0;
                     font_desc.str = chunk;
@@ -1950,8 +2556,8 @@ void sub_5418A0(char* str, TigRect* rect, tig_font_handle_t font, unsigned int f
             tig_font_measure(&font_desc);
 
             if (font_desc.width > rect->width) {
-                pos = strlen(str);
-                while (pos > 0 && font_desc.width > rect->width) {
+                pos = strlen(chunk);
+                while (pos > 1 && font_desc.width > rect->width) {
                     chunk++;
                     pos--;
                     font_desc.width = 0;
@@ -1965,7 +2571,7 @@ void sub_5418A0(char* str, TigRect* rect, tig_font_handle_t font, unsigned int f
 
         tig_font_push(font);
         if (tig_font_write(vb, chunk, &text_rect, &dirty_rect) != TIG_OK) {
-            tig_debug_printf("MainMenu-UI: mmUITextWrite_func: ERROR: Couldn't write text: '%s'!\n", byte_64BC1C);
+            tig_debug_printf("MainMenu-UI: mmUITextWrite_func: ERROR: Couldn't write text: '%s'!\n", mainmenu_ui_draw_text_buffer);
         }
         tig_font_pop();
 
@@ -1986,7 +2592,7 @@ void mainmenu_ui_create_mainmenu(void)
 {
     mainmenu_ui_window_type = MM_WINDOW_MAINMENU;
     mainmenu_ui_create_window();
-    ++dword_64C43C;
+    ++mainmenu_ui_mainmenu_create_count;
     mainmenu_ui_draw_version();
 }
 
@@ -1996,7 +2602,11 @@ void mainmenu_ui_draw_version(void)
     TigRect rect;
     char version[40];
 
-    if (settings_get_value(&settings, SHOW_VERSION_KEY) == 0) {
+    // UAP (0x541AF7): the `show version` test is defeated rather than removed -
+    // the patch retargets its branch to the instruction that follows it - so the
+    // banner is always drawn.
+    if (!uap_fixes_enabled()
+        && settings_get_value(&settings, SHOW_VERSION_KEY) == 0) {
         return;
     }
 
@@ -2004,12 +2614,21 @@ void mainmenu_ui_draw_version(void)
         return;
     }
 
-    rect.x = 10;
-    rect.y = 575;
-    rect.width = 400;
-    rect.height = 20;
+    if (uap_fixes_enabled()) {
+        // UAP (0x541ACD): the banner moves from the bottom-left corner to the
+        // top-right, and narrows to fit "Unofficial Patch 2.0.2".
+        rect.x = 680;
+        rect.y = 5;
+        rect.width = 120;
+        rect.height = 20;
+    } else {
+        rect.x = 10;
+        rect.y = 575;
+        rect.width = 400;
+        rect.height = 20;
+    }
 
-    tig_font_push(dword_64BC04[0]);
+    tig_font_push(mainmenu_ui_version_fonts[0]);
     if (tig_window_text_write(mainmenu_ui_window_handle, version, &rect) != TIG_OK) {
         tig_debug_printf("MainMenuUI: ERROR: GameLib_Version_String Failed to draw!\n");
     }
@@ -2029,19 +2648,19 @@ bool mainmenu_ui_press_mainmenu_in_play(tig_button_handle_t button_handle)
 
         tig_button_hide(button_handle);
 
-        return sub_549310(button_handle);
+        return mainmenu_ui_return_to_mainmenu(button_handle);
     }
 
     if (button_handle == window->buttons[4].button_handle) {
-        if (stru_5C36B0[mainmenu_ui_type][0]) {
-            sub_5412D0();
+        if (mainmenu_ui_type_flags[mainmenu_ui_type][0]) {
+            mainmenu_ui_dismiss();
             return false;
         }
 
         mainmenu_ui_close(true);
 
         if (mainmenu_ui_window_type == MM_WINDOW_0) {
-            sub_5412D0();
+            mainmenu_ui_dismiss();
             return false;
         }
 
@@ -2064,19 +2683,19 @@ bool mainmenu_ui_press_mainmenu_in_play_locked(tig_button_handle_t button_handle
 
         tig_button_hide(button_handle);
 
-        return sub_549310(button_handle);
+        return mainmenu_ui_return_to_mainmenu(button_handle);
     }
 
     if (button_handle == window->buttons[2].button_handle) {
-        if (stru_5C36B0[mainmenu_ui_type][0]) {
-            sub_5412D0();
+        if (mainmenu_ui_type_flags[mainmenu_ui_type][0]) {
+            mainmenu_ui_dismiss();
             return false;
         }
 
         mainmenu_ui_close(true);
 
         if (mainmenu_ui_window_type == MM_WINDOW_0) {
-            sub_5412D0();
+            mainmenu_ui_dismiss();
             return false;
         }
 
@@ -2093,17 +2712,17 @@ void mainmenu_ui_create_options(void)
     int64_t pc_obj;
     int64_t loc;
 
-    sub_541D40();
+    mainmenu_ui_options_close_game_screens();
     mainmenu_ui_window_type = MM_WINDOW_OPTIONS;
     mainmenu_ui_create_window_func(false);
-    dword_64C440 = 0;
-    options_ui_start(OPTIONS_UI_TAB_GAME, mainmenu_ui_window_handle, stru_5C36B0[mainmenu_ui_type][1] == 0);
+    mainmenu_ui_options_tab = 0;
+    options_ui_start(OPTIONS_UI_TAB_GAME, mainmenu_ui_window_handle, mainmenu_ui_type_flags[mainmenu_ui_type][1] == 0);
     mainmenu_ui_draw_version();
 
     pc_lens.window_handle = mainmenu_ui_window_handle;
-    pc_lens.rect = &stru_5C4490;
+    pc_lens.rect = &mainmenu_ui_options_pc_lens_rect;
     tig_art_interface_id_create(670, 0, 0, 0, &pc_lens.art_id);
-    if (stru_5C36B0[mainmenu_ui_type][0]) {
+    if (mainmenu_ui_type_flags[mainmenu_ui_type][0]) {
         pc_obj = player_get_local_pc_obj();
         loc = obj_field_int64_get(pc_obj, OBJ_F_LOCATION);
         location_origin_set(loc);
@@ -2115,8 +2734,13 @@ void mainmenu_ui_create_options(void)
     tig_window_display();
 }
 
+// NOTE: Body identical to 0x542200 (`mainmenu_ui_close_game_screens`) in the
+// original as well - Troika compiled the same close-everything sequence twice.
+// Kept as two entries to preserve the original's call topology (this one is
+// only `mainmenu_ui_create_options`; 0x542200 serves the load/save paths).
+//
 // 0x541D40
-void sub_541D40(void)
+void mainmenu_ui_options_close_game_screens(void)
 {
     inven_ui_destroy();
     charedit_close();
@@ -2150,7 +2774,7 @@ bool mainmenu_ui_press_options(tig_button_handle_t button_handle)
     }
 
     if (index != 3) {
-        sub_541E20(index);
+        mainmenu_ui_options_tab_switch(index);
         return true;
     }
 
@@ -2160,12 +2784,12 @@ bool mainmenu_ui_press_options(tig_button_handle_t button_handle)
         }
     }
 
-    if (stru_5C36B0[mainmenu_ui_type][0]) {
-        sub_5412D0();
+    if (mainmenu_ui_type_flags[mainmenu_ui_type][0]) {
+        mainmenu_ui_dismiss();
     } else {
         mainmenu_ui_close(true);
         if (mainmenu_ui_window_type == MM_WINDOW_0) {
-            sub_5412D0();
+            mainmenu_ui_dismiss();
         }
     }
 
@@ -2173,24 +2797,70 @@ bool mainmenu_ui_press_options(tig_button_handle_t button_handle)
 }
 
 // 0x541E20
-void sub_541E20(int a1)
+void mainmenu_ui_options_tab_switch(int a1)
 {
-    if (dword_64C440 != a1 && options_ui_load_module()) {
+    if (mainmenu_ui_options_tab != a1 && options_ui_load_module()) {
         options_ui_close();
 
-        dword_64C440 = a1;
-        switch (dword_64C440) {
+        mainmenu_ui_options_tab = a1;
+        switch (mainmenu_ui_options_tab) {
         case 0:
-            options_ui_start(OPTIONS_UI_TAB_GAME, mainmenu_ui_window_handle, stru_5C36B0[mainmenu_ui_type][1] == 0);
+            options_ui_start(OPTIONS_UI_TAB_GAME, mainmenu_ui_window_handle, mainmenu_ui_type_flags[mainmenu_ui_type][1] == 0);
             break;
         case 1:
-            options_ui_start(OPTIONS_UI_TAB_VIDEO, mainmenu_ui_window_handle, stru_5C36B0[mainmenu_ui_type][1] == 0);
+            options_ui_start(OPTIONS_UI_TAB_VIDEO, mainmenu_ui_window_handle, mainmenu_ui_type_flags[mainmenu_ui_type][1] == 0);
             break;
         case 2:
-            options_ui_start(OPTIONS_UI_TAB_AUDIO, mainmenu_ui_window_handle, stru_5C36B0[mainmenu_ui_type][1] == 0);
+            options_ui_start(OPTIONS_UI_TAB_AUDIO, mainmenu_ui_window_handle, mainmenu_ui_type_flags[mainmenu_ui_type][1] == 0);
             break;
         }
     }
+}
+
+// CE (review of card R2): say that the list is blocked, not that it is empty.
+//
+// An unresolved save transaction makes `gamelib_savelist_create` refuse to
+// enumerate, so the screen opens with no entries — exactly what a player with
+// no saved games sees, and the one reading that invites them to start a new
+// game over the files recovery is still holding. The strings are Troika's own
+// 5001 and 5003; no message is added to `mainmenu.mes`. This diagnoses a state
+// only CE can be in: the original has no transaction to fail to recover.
+//
+// **This used `ui_display_msg` and showed nothing.** Found by playtest,
+// 2026-09-12, and the reason is written two files away: `intgame.c` records
+// that `intgame_message_window_display_func` is "always NULL, in the original
+// as well", so `ui_display_msg` only appends to the HUD message log. That is
+// the right channel for feedback after an action — it is how the existing
+// 5003 reaches the player once a failed save returns them to the game — and
+// the wrong one for explaining a screen while the player is looking at it.
+// A modal dialog is what the main menu uses to interrupt, so this uses the
+// same call `mainmenu_ui_confirm` does, with the OK-only button.
+//
+// Call it after the screen is built and displayed. Called mid-construction it
+// draws over a half-torn-down screen.
+static void mainmenu_ui_report_blocked_savelist(int num)
+{
+    MesFileEntry mes_file_entry;
+    TigWindowModalDialogInfo modal_info;
+    TigWindowModalDialogChoice choice;
+
+    if (!gamelib_slot_recovery_blocked_get()) {
+        return;
+    }
+
+    mes_file_entry.num = num;
+    mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
+
+    modal_info.type = TIG_WINDOW_MODAL_DIALOG_TYPE_OK;
+    modal_info.x = 237;
+    modal_info.y = 232;
+    modal_info.text = mes_file_entry.str;
+    modal_info.keys[TIG_WINDOW_MODAL_DIALOG_CHOICE_OK] = 'y';
+    modal_info.keys[TIG_WINDOW_MODAL_DIALOG_CHOICE_CANCEL] = 'n';
+    modal_info.process = NULL;
+    modal_info.redraw = gamelib_redraw;
+    hrp_center(&(modal_info.x), &(modal_info.y));
+    tig_window_modal_dialog(&modal_info, &choice);
 }
 
 // 0x541F20
@@ -2203,10 +2873,10 @@ void mainmenu_ui_load_game_create(void)
     mainmenu_ui_window_type = MM_WINDOW_LOAD_GAME;
     window = main_menu_window_info[mainmenu_ui_window_type];
 
-    sub_542200();
+    mainmenu_ui_close_game_screens();
 
-    if (dword_64C37C) {
-        gamelib_savelist_create_module(dword_64C37C, &mainmenu_ui_gsl);
+    if (mainmenu_ui_savelist_module_name) {
+        gamelib_savelist_create_module(mainmenu_ui_savelist_module_name, &mainmenu_ui_gsl);
     } else {
         gamelib_savelist_create(&mainmenu_ui_gsl);
     }
@@ -2242,13 +2912,13 @@ void mainmenu_ui_load_game_create(void)
 
     mainmenu_ui_create_window_func(false);
 
-    if (!main_menu_button_create_ex(&stru_5C45D8, 0, 0, 0x2)) {
+    if (!main_menu_button_create_ex(&mainmenu_ui_load_game_texttoggle_button, 0, 0, 0x2)) {
         tig_debug_printf("MainMenu-UI: mainmenu_ui_create_load_game: ERROR: Failed to create button.\n");
         exit(EXIT_FAILURE);
     }
 
-    stru_64C260.scrollbar_rect = stru_5C4798;
-    stru_64C260.flags = SB_INFO_VALID
+    mainmenu_ui_scrollbar_info.scrollbar_rect = mainmenu_ui_scrollbar_rect;
+    mainmenu_ui_scrollbar_info.flags = SB_INFO_VALID
         | SB_INFO_CONTENT_RECT
         | SB_INFO_MAX_VALUE
         | SB_INFO_MIN_VALUE
@@ -2256,27 +2926,27 @@ void mainmenu_ui_load_game_create(void)
         | SB_INFO_VALUE
         | SB_INFO_ON_VALUE_CHANGED
         | SB_INFO_ON_REFRESH;
-    stru_64C260.min_value = 0;
-    stru_64C260.max_value = window->max_top_index + 1;
-    if (stru_64C260.max_value > 0) {
-        stru_64C260.max_value--;
+    mainmenu_ui_scrollbar_info.min_value = 0;
+    mainmenu_ui_scrollbar_info.max_value = window->max_top_index + 1;
+    if (mainmenu_ui_scrollbar_info.max_value > 0) {
+        mainmenu_ui_scrollbar_info.max_value--;
     }
-    stru_64C260.value = window->selected_index < 7 ? 0 : window->selected_index;
-    stru_64C260.line_step = 1;
-    stru_64C260.on_value_changed = sub_542280;
-    stru_64C260.on_refresh = sub_5422A0;
-    stru_64C260.content_rect.x = 34;
-    stru_64C260.content_rect.y = 110;
-    stru_64C260.content_rect.width = 195;
-    stru_64C260.content_rect.height = 232;
-    scrollbar_ui_control_create(&stru_64C220, &stru_64C260, mainmenu_ui_window_handle);
+    mainmenu_ui_scrollbar_info.value = window->selected_index < 7 ? 0 : window->selected_index;
+    mainmenu_ui_scrollbar_info.line_step = 1;
+    mainmenu_ui_scrollbar_info.on_value_changed = mainmenu_ui_scrollbar_value_changed;
+    mainmenu_ui_scrollbar_info.on_refresh = mainmenu_ui_scrollbar_refresh_rect;
+    mainmenu_ui_scrollbar_info.content_rect.x = 34;
+    mainmenu_ui_scrollbar_info.content_rect.y = 110;
+    mainmenu_ui_scrollbar_info.content_rect.width = 195;
+    mainmenu_ui_scrollbar_info.content_rect.height = 232;
+    scrollbar_ui_control_create(&mainmenu_ui_scrollbar, &mainmenu_ui_scrollbar_info, mainmenu_ui_window_handle);
 
-    dword_64C450 = false;
+    mainmenu_ui_load_game_lens_passthrough = false;
 
     pc_obj = player_get_local_pc_obj();
 
     pc_lens.window_handle = mainmenu_ui_window_handle;
-    pc_lens.rect = &stru_5C4780;
+    pc_lens.rect = &mainmenu_ui_save_load_pc_lens_rect;
     tig_art_interface_id_create(746, 0, 0, 0, &(pc_lens.art_id));
 
     if (pc_obj != OBJ_HANDLE_NULL) {
@@ -2287,15 +2957,21 @@ void mainmenu_ui_load_game_create(void)
         intgame_pc_lens_do(PC_LENS_MODE_BLACKOUT, &pc_lens);
     } else {
         intgame_pc_lens_do(PC_LENS_MODE_PASSTHROUGH, &pc_lens);
-        dword_64C450 = true;
+        mainmenu_ui_load_game_lens_passthrough = true;
     }
 
-    scrollbar_ui_control_redraw(stru_64C220);
+    scrollbar_ui_control_redraw(mainmenu_ui_scrollbar);
     tig_window_display();
+
+    mainmenu_ui_report_blocked_savelist(5001); // "Save Game Corrupt!  Load Failed!"
 }
 
+// NOTE: Body identical to 0x541D40 (`mainmenu_ui_options_close_game_screens`)
+// in the original as well; see the note there. This is the copy the load/save
+// and quick-load paths use.
+//
 // 0x542200
-void sub_542200(void)
+void mainmenu_ui_close_game_screens(void)
 {
     inven_ui_destroy();
     charedit_close();
@@ -2309,7 +2985,7 @@ void sub_542200(void)
 // 0x542230
 void mainmenu_ui_load_game_destroy(void)
 {
-    scrollbar_ui_control_destroy(stru_64C220);
+    scrollbar_ui_control_destroy(mainmenu_ui_scrollbar);
 
     if (mainmenu_ui_gsi_loaded) {
         gamelib_saveinfo_exit(&mainmenu_ui_gsi);
@@ -2319,19 +2995,19 @@ void mainmenu_ui_load_game_destroy(void)
     gamelib_savelist_destroy(&mainmenu_ui_gsl);
 
     intgame_pc_lens_do(PC_LENS_MODE_NONE, NULL);
-    if (dword_64C37C != NULL)
-        FREE(dword_64C37C);
-    dword_64C37C = NULL;
+    if (mainmenu_ui_savelist_module_name != NULL)
+        FREE(mainmenu_ui_savelist_module_name);
+    mainmenu_ui_savelist_module_name = NULL;
 }
 
 // 0x542280
-void sub_542280(int a1)
+void mainmenu_ui_scrollbar_value_changed(int a1)
 {
     main_menu_window_info[mainmenu_ui_window_type]->top_index = a1;
 }
 
 // 0x5422A0
-void sub_5422A0(TigRect* rect)
+void mainmenu_ui_scrollbar_refresh_rect(TigRect* rect)
 {
     (void)rect;
 
@@ -2354,18 +3030,18 @@ bool mainmenu_ui_load_game_execute(int btn)
     strncpy(name, mainmenu_ui_gsl.names[index], 8);
     name[8] = '\0';
 
-    return sub_5432B0(name);
+    return mainmenu_ui_load_game_by_name(name);
 }
 
 // 0x542420
 bool mainmenu_ui_load_game_button_pressed(tig_button_handle_t button_handle)
 {
-    if (button_handle != stru_5C45D8.button_handle) {
+    if (button_handle != mainmenu_ui_load_game_texttoggle_button.button_handle) {
         return false;
     }
 
-    dword_5C4790 = 0;
-    main_menu_window_info[mainmenu_ui_window_type]->refresh_func(&stru_5C46C0);
+    mainmenu_ui_saveinfo_text_shown = false;
+    main_menu_window_info[mainmenu_ui_window_type]->refresh_func(&mainmenu_ui_saveinfo_thumbnail_dst_rect);
 
     return true;
 }
@@ -2380,7 +3056,7 @@ bool mainmenu_ui_load_game_button_released(tig_button_handle_t button_handle)
 
     for (index = 0; index < 2; index++) {
         if (button_handle == window->buttons[index].button_handle) {
-            sub_5480C0(index + 2);
+            mainmenu_ui_window_cmd(index + 2);
             return true;
         }
     }
@@ -2391,9 +3067,9 @@ bool mainmenu_ui_load_game_button_released(tig_button_handle_t button_handle)
         return true;
     }
 
-    if (button_handle == stru_5C45D8.button_handle) {
-        dword_5C4790 = 1;
-        window->refresh_func(&stru_5C46C0);
+    if (button_handle == mainmenu_ui_load_game_texttoggle_button.button_handle) {
+        mainmenu_ui_saveinfo_text_shown = true;
+        window->refresh_func(&mainmenu_ui_saveinfo_thumbnail_dst_rect);
         return true;
     }
 
@@ -2412,13 +3088,13 @@ void mainmenu_ui_load_game_mouse_up(int x, int y)
     if (window->selected_index >= window->cnt) {
         window->selected_index = -1;
     }
-    sub_542560();
+    mainmenu_ui_load_saveinfo_reload();
     window->refresh_func(NULL);
-    scrollbar_ui_control_redraw(stru_64C220);
+    scrollbar_ui_control_redraw(mainmenu_ui_scrollbar);
 }
 
 // 0x542560
-void sub_542560(void)
+void mainmenu_ui_load_saveinfo_reload(void)
 {
     MainMenuWindowInfo* window;
 
@@ -2457,15 +3133,15 @@ void mainmenu_ui_load_game_refresh(TigRect* rect)
     tig_art_interface_id_create(window->background_art_num, 0, 0, 0, &art_id);
     tig_art_frame_data(art_id, &art_frame_data);
     if (tig_art_anim_data(art_id, &art_anim_data) == TIG_OK) {
-        src_rect.x = stru_5C4798.x;
-        src_rect.y = stru_5C4798.y;
-        src_rect.width = stru_5C4798.width + 1;
-        src_rect.height = stru_5C4798.height + 1;
+        src_rect.x = mainmenu_ui_scrollbar_rect.x;
+        src_rect.y = mainmenu_ui_scrollbar_rect.y;
+        src_rect.width = mainmenu_ui_scrollbar_rect.width + 1;
+        src_rect.height = mainmenu_ui_scrollbar_rect.height + 1;
 
-        dst_rect.x = stru_5C4798.x;
-        dst_rect.y = stru_5C4798.y;
-        dst_rect.width = stru_5C4798.width + 1;
-        dst_rect.height = stru_5C4798.height + 1;
+        dst_rect.x = mainmenu_ui_scrollbar_rect.x;
+        dst_rect.y = mainmenu_ui_scrollbar_rect.y;
+        dst_rect.width = mainmenu_ui_scrollbar_rect.width + 1;
+        dst_rect.height = mainmenu_ui_scrollbar_rect.height + 1;
 
         art_blit_info.art_id = art_id;
         art_blit_info.flags = 0;
@@ -2506,11 +3182,11 @@ void mainmenu_ui_load_game_refresh(TigRect* rect)
                     break;
                 }
 
-                font = window->selected_index == index ? dword_64C240 : dword_64C210[0];
+                font = window->selected_index == index ? mainmenu_ui_selected_font : mainmenu_ui_text_fonts[0];
                 tig_font_push(font);
-                name = sub_543040(index);
+                name = mainmenu_ui_savelist_display_name(index);
                 if (*name != '\0') {
-                    sub_542D00(name, &dst_rect, font);
+                    mainmenu_ui_draw_text_ellipsized(name, &dst_rect, font);
                 }
                 dst_rect.y += 20;
                 tig_font_pop();
@@ -2519,10 +3195,10 @@ void mainmenu_ui_load_game_refresh(TigRect* rect)
     }
 
     if (rect == NULL
-        || (stru_5C46C0.x < rect->x + rect->width
-            && stru_5C46C0.y < rect->y + rect->height
-            && rect->x < stru_5C46C0.x + stru_5C46C0.width
-            && rect->y < stru_5C46C0.y + stru_5C46C0.height)) {
+        || (mainmenu_ui_saveinfo_thumbnail_dst_rect.x < rect->x + rect->width
+            && mainmenu_ui_saveinfo_thumbnail_dst_rect.y < rect->y + rect->height
+            && rect->x < mainmenu_ui_saveinfo_thumbnail_dst_rect.x + mainmenu_ui_saveinfo_thumbnail_dst_rect.width
+            && rect->y < mainmenu_ui_saveinfo_thumbnail_dst_rect.y + mainmenu_ui_saveinfo_thumbnail_dst_rect.height)) {
         if (window->selected_index > -1) {
             if (!mainmenu_ui_gsi_loaded
                 && mainmenu_ui_gsl.count > 0
@@ -2533,18 +3209,18 @@ void mainmenu_ui_load_game_refresh(TigRect* rect)
             if (mainmenu_ui_gsi_loaded) {
                 if (mainmenu_ui_gsi.thumbnail_video_buffer != NULL) {
                     if (tig_video_buffer_data(mainmenu_ui_gsi.thumbnail_video_buffer, &video_buffer_data) == TIG_OK) {
-                        stru_5C46B0.width = video_buffer_data.width;
-                        stru_5C46B0.height = video_buffer_data.height;
+                        mainmenu_ui_saveinfo_thumbnail_src_rect.width = video_buffer_data.width;
+                        mainmenu_ui_saveinfo_thumbnail_src_rect.height = video_buffer_data.height;
 
-                        stru_5C46C0.width = video_buffer_data.width;
-                        stru_5C46C0.height = video_buffer_data.height;
+                        mainmenu_ui_saveinfo_thumbnail_dst_rect.width = video_buffer_data.width;
+                        mainmenu_ui_saveinfo_thumbnail_dst_rect.height = video_buffer_data.height;
 
                         win_blit_info.type = TIG_WINDOW_BLIT_VIDEO_BUFFER_TO_WINDOW;
                         win_blit_info.vb_blit_flags = 0;
                         win_blit_info.src_video_buffer = mainmenu_ui_gsi.thumbnail_video_buffer;
-                        win_blit_info.src_rect = &stru_5C46B0;
+                        win_blit_info.src_rect = &mainmenu_ui_saveinfo_thumbnail_src_rect;
                         win_blit_info.dst_window_handle = mainmenu_ui_window_handle;
-                        win_blit_info.dst_rect = &stru_5C46C0;
+                        win_blit_info.dst_rect = &mainmenu_ui_saveinfo_thumbnail_dst_rect;
 
                         if (tig_window_blit(&win_blit_info) != TIG_OK) {
                             tig_debug_printf("MMUI: ERROR: mmUIMPLoadGameRefreshFunc FAILED to refresh!\n");
@@ -2552,26 +3228,26 @@ void mainmenu_ui_load_game_refresh(TigRect* rect)
                     }
                 }
 
-                font = dword_64C210[0];
+                font = mainmenu_ui_text_fonts[0];
                 tig_font_push(font);
 
                 if (mainmenu_ui_gsi.version == 25) {
-                    if (dword_5C4790) {
-                        sub_542DF0(mainmenu_ui_gsi.pc_name, &stru_5C46D0, font);
+                    if (mainmenu_ui_saveinfo_text_shown) {
+                        mainmenu_ui_draw_centered_text(mainmenu_ui_gsi.pc_name, &mainmenu_ui_saveinfo_pc_name_rect, font);
                         if (mainmenu_ui_gsi.pc_portrait != 0) {
                             portrait_draw_native(OBJ_HANDLE_NULL,
                                 mainmenu_ui_gsi.pc_portrait,
                                 mainmenu_ui_window_handle,
-                                stru_5C46E0.x,
-                                stru_5C46E0.y);
+                                mainmenu_ui_saveinfo_portrait_rect.x,
+                                mainmenu_ui_saveinfo_portrait_rect.y);
                         }
 
                         mes_file_entry.num = 5051; // "Level %d"
                         mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
                         snprintf(str, sizeof(str), mes_file_entry.str, mainmenu_ui_gsi.pc_level);
-                        sub_542DF0(str, &stru_5C4720, font);
+                        mainmenu_ui_draw_centered_text(str, &mainmenu_ui_saveinfo_level_rect, font);
 
-                        sub_542DF0(mainmenu_ui_gsi.description, &stru_5C4730, font);
+                        mainmenu_ui_draw_centered_text(mainmenu_ui_gsi.description, &mainmenu_ui_saveinfo_description_rect, font);
 
                         if (map_by_type(MAP_TYPE_START_MAP) == mainmenu_ui_gsi.map) {
                             area = area_get_nearest_area_in_range(mainmenu_ui_gsi.pc_location, true);
@@ -2587,37 +3263,37 @@ void mainmenu_ui_load_game_refresh(TigRect* rect)
                             area_name = mes_file_entry.str;
                         }
 
-                        sub_542DF0(area_name, &stru_5C46F0, font);
+                        mainmenu_ui_draw_centered_text(area_name, &mainmenu_ui_saveinfo_area_rect, font);
 
                         datetime_format_date(&(mainmenu_ui_gsi.datetime), str, sizeof(str));
-                        sub_542EA0(str, &stru_5C4710, font);
+                        mainmenu_ui_draw_right_aligned_text(str, &mainmenu_ui_saveinfo_date_rect, font);
 
                         datetime_format_time(&(mainmenu_ui_gsi.datetime), str, sizeof(str));
-                        sub_542EA0(str, &stru_5C4700, font);
+                        mainmenu_ui_draw_right_aligned_text(str, &mainmenu_ui_saveinfo_time_rect, font);
 
                         story_state_desc = script_story_state_info(mainmenu_ui_gsi.story_state);
                         if (story_state_desc != NULL && *story_state_desc != '\0') {
-                            mmUITextWriteCenteredToArray(story_state_desc, stru_5C4740, 4, font);
+                            mmUITextWriteCenteredToArray(story_state_desc, mainmenu_ui_story_state_rects, 4, font);
                         }
                     }
                 } else {
                     mes_file_entry.num = 5004; // "Version Mismatch!"
                     mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
-                    sub_542DF0(mes_file_entry.str, &stru_5C46D0, font);
+                    mainmenu_ui_draw_centered_text(mes_file_entry.str, &mainmenu_ui_saveinfo_pc_name_rect, font);
                 }
                 tig_font_pop();
             } else {
-                tig_window_fill(mainmenu_ui_window_handle, &stru_5C46C0, tig_color_make(0, 0, 0));
+                tig_window_fill(mainmenu_ui_window_handle, &mainmenu_ui_saveinfo_thumbnail_dst_rect, tig_color_make(0, 0, 0));
 
-                font = dword_64C218[0];
+                font = mainmenu_ui_text_fonts_red[0];
                 tig_font_push(font);
                 mes_file_entry.num = 5005; // "Empty"
                 mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
-                sub_542DF0(mes_file_entry.str, &stru_5C46D0, font);
+                mainmenu_ui_draw_centered_text(mes_file_entry.str, &mainmenu_ui_saveinfo_pc_name_rect, font);
                 tig_font_pop();
             }
         } else {
-            tig_window_fill(mainmenu_ui_window_handle, &stru_5C46C0, tig_color_make(0, 0, 0));
+            tig_window_fill(mainmenu_ui_window_handle, &mainmenu_ui_saveinfo_thumbnail_dst_rect, tig_color_make(0, 0, 0));
         }
 
         tig_art_interface_id_create(748, 0, 0, 0, &art_id);
@@ -2647,7 +3323,7 @@ void mainmenu_ui_load_game_refresh(TigRect* rect)
 }
 
 // 0x542D00
-void sub_542D00(char* str, TigRect* rect, tig_font_handle_t font)
+void mainmenu_ui_draw_text_ellipsized(char* str, TigRect* rect, tig_font_handle_t font)
 {
     TigFont font_desc;
     TigRect text_rect;
@@ -2661,26 +3337,29 @@ void sub_542D00(char* str, TigRect* rect, tig_font_handle_t font)
     text_rect = *rect;
 
     if (font_desc.width < rect->width) {
-        sub_5418A0(str, &text_rect, font, 0);
+        mainmenu_ui_draw_text(str, &text_rect, font, 0);
         return;
     }
 
     font_desc.width = 0;
     font_desc.height = 0;
-    font_desc.str = off_5C407C;
+    font_desc.str = mainmenu_ui_ellipsis;
     font_desc.flags = 0;
     tig_font_measure(&font_desc);
 
     text_rect.width -= font_desc.width;
-    sub_5418A0(str, &text_rect, font, 1);
+    mainmenu_ui_draw_text(str, &text_rect, font, 1);
 
-    text_rect.x += font_desc.width;
+    // FIX (porting bug #199): the ellipsis follows the truncated text
+    // (0x542D00 advances x by the reduced width); CE advanced it by the
+    // ellipsis' own width, drawing "..." over the text's first letters.
+    text_rect.x += text_rect.width;
     text_rect.width = font_desc.width;
-    sub_5418A0(off_5C407C, &text_rect, font, 0);
+    mainmenu_ui_draw_text(mainmenu_ui_ellipsis, &text_rect, font, 0);
 }
 
 // 0x542DF0
-void sub_542DF0(char* str, TigRect* rect, tig_font_handle_t font)
+void mainmenu_ui_draw_centered_text(char* str, TigRect* rect, tig_font_handle_t font)
 {
     TigFont font_desc;
     TigRect text_rect;
@@ -2697,11 +3376,11 @@ void sub_542DF0(char* str, TigRect* rect, tig_font_handle_t font)
         text_rect.width = font_desc.width + 20;
     }
 
-    sub_5418A0(str, &text_rect, font, 0);
+    mainmenu_ui_draw_text(str, &text_rect, font, 0);
 }
 
 // 0x542EA0
-void sub_542EA0(char* str, TigRect* rect, tig_font_handle_t font)
+void mainmenu_ui_draw_right_aligned_text(char* str, TigRect* rect, tig_font_handle_t font)
 {
     TigFont font_desc;
     TigRect text_rect;
@@ -2718,7 +3397,7 @@ void sub_542EA0(char* str, TigRect* rect, tig_font_handle_t font)
         text_rect.width = font_desc.width + 10;
     }
 
-    sub_5418A0(str, &text_rect, font, 0);
+    mainmenu_ui_draw_text(str, &text_rect, font, 0);
 }
 
 // 0x542F50
@@ -2742,7 +3421,7 @@ void mmUITextWriteCenteredToArray(char* str, TigRect* rects, int cnt, tig_font_h
         if (font_desc.width < text_rect.width) {
             text_rect.x += (text_rect.width - font_desc.width) / 2;
             text_rect.width = font_desc.width;
-            sub_5418A0(curr, &text_rect, font, 0);
+            mainmenu_ui_draw_text(curr, &text_rect, font, 0);
             rects++;
             cnt--;
 
@@ -2755,7 +3434,10 @@ void mmUITextWriteCenteredToArray(char* str, TigRect* rects, int cnt, tig_font_h
             *space = ' ';
             space = NULL;
         } else {
-            pch = strrchr(str, ' ');
+            // FIX (porting bug #393): the break is searched for in the current
+            // line (0x542FF5 `push 0x20`, 0x542FF7 `push esi`); CE searched the
+            // whole string and could walk back into lines already drawn.
+            pch = strrchr(curr, ' ');
             if (pch == NULL) {
                 tig_debug_printf("MainMenuUI: mmUITextWriteCenteredToArray: ERROR: Coudn't fit entire to string to print: '%s'!\n", str);
                 break;
@@ -2777,7 +3459,7 @@ void mmUITextWriteCenteredToArray(char* str, TigRect* rects, int cnt, tig_font_h
 }
 
 // 0x543040
-char* sub_543040(int index)
+char* mainmenu_ui_savelist_display_name(int index)
 {
     if (mainmenu_ui_gsl.names != NULL) {
         return mainmenu_ui_gsl.names[index] + 8;
@@ -2787,7 +3469,7 @@ char* sub_543040(int index)
 }
 
 // 0x543060
-void sub_543060(void)
+void mainmenu_ui_load_select_prev(void)
 {
     MainMenuWindowInfo* window;
 
@@ -2795,17 +3477,17 @@ void sub_543060(void)
     if (window->selected_index > 0) {
         window->selected_index--;
         if (window->selected_index < window->top_index) {
-            scrollbar_ui_control_set(stru_64C220, SCROLLBAR_CURRENT_VALUE, window->selected_index);
+            scrollbar_ui_control_set(mainmenu_ui_scrollbar, SCROLLBAR_CURRENT_VALUE, window->selected_index);
         }
         gsound_play_sfx(0, 1);
-        sub_542560();
+        mainmenu_ui_load_saveinfo_reload();
         window->refresh_func(NULL);
-        scrollbar_ui_control_redraw(stru_64C220);
+        scrollbar_ui_control_redraw(mainmenu_ui_scrollbar);
     }
 }
 
 // 0x5430D0
-void sub_5430D0(void)
+void mainmenu_ui_load_select_next(void)
 {
     MainMenuWindowInfo* window;
 
@@ -2813,12 +3495,12 @@ void sub_5430D0(void)
     if (window->selected_index < window->cnt - 1) {
         window->selected_index++;
         if (window->selected_index > window->top_index + window->content_rect.height / 20) {
-            scrollbar_ui_control_set(stru_64C220, SCROLLBAR_CURRENT_VALUE, window->selected_index - window->content_rect.height / 20);
+            scrollbar_ui_control_set(mainmenu_ui_scrollbar, SCROLLBAR_CURRENT_VALUE, window->selected_index - window->content_rect.height / 20);
         }
         gsound_play_sfx(0, 1);
-        sub_542560();
+        mainmenu_ui_load_saveinfo_reload();
         window->refresh_func(NULL);
-        scrollbar_ui_control_redraw(stru_64C220);
+        scrollbar_ui_control_redraw(mainmenu_ui_scrollbar);
     }
 }
 
@@ -2858,7 +3540,7 @@ bool mainmenu_ui_load_game_handle_delete(void)
 }
 
 // 0x543220
-bool sub_543220(void)
+bool mainmenu_ui_quick_load(void)
 {
     const char* path;
     char name[256];
@@ -2877,7 +3559,7 @@ bool sub_543220(void)
     strncpy(name, path, 8);
     name[8] = '\0';
 
-    rc = sub_5432B0(name);
+    rc = mainmenu_ui_load_game_by_name(name);
     if (mainmenu_ui_gsi_loaded) {
         gamelib_saveinfo_exit(&mainmenu_ui_gsi);
         mainmenu_ui_gsi_loaded = false;
@@ -2887,16 +3569,16 @@ bool sub_543220(void)
 }
 
 // 0x5432B0
-bool sub_5432B0(const char* name)
+bool mainmenu_ui_load_game_by_name(const char* name)
 {
     MesFileEntry mes_file_entry;
     UiMessage ui_message;
 
-    sub_542200();
+    mainmenu_ui_close_game_screens();
 
     if (mainmenu_ui_gsi.version == 25) {
         mainmenu_ui_reset();
-        sub_40DAB0();
+        player_destroy();
 
         if (gamelib_load(name)) {
             gamelib_current_mode_name_set(mainmenu_ui_gsi.module_name);
@@ -2909,7 +3591,7 @@ bool sub_5432B0(const char* name)
             ui_display_msg(&ui_message);
 
             mainmenu_ui_start_new_game = false;
-            sub_5412D0();
+            mainmenu_ui_dismiss();
 
             return true;
         }
@@ -2937,7 +3619,7 @@ void mainmenu_ui_save_game_create(void)
     mainmenu_ui_window_type = MM_WINDOW_SAVE_GAME;
     window = main_menu_window_info[mainmenu_ui_window_type];
 
-    sub_542200();
+    mainmenu_ui_close_game_screens();
     gamelib_savelist_create(&mainmenu_ui_gsl);
     gamelib_savelist_sort(&mainmenu_ui_gsl, GAME_SAVE_LIST_ORDER_DATE, false);
     mainmenu_ui_textedit_buffer[0] = '\0';
@@ -2956,13 +3638,13 @@ void mainmenu_ui_save_game_create(void)
     window->top_index = 0;
     mainmenu_ui_create_window_func(false);
 
-    if (!main_menu_button_create_ex(&stru_5C4838, 0, 0, 2)) {
+    if (!main_menu_button_create_ex(&mainmenu_ui_save_game_texttoggle_button, 0, 0, 2)) {
         tig_debug_printf("MainMenu-UI: mainmenu_ui_create_save_game: ERROR: Failed to create button.\n");
         exit(EXIT_FAILURE);
     }
 
-    stru_64C260.scrollbar_rect = stru_5C4798;
-    stru_64C260.flags = SB_INFO_VALID
+    mainmenu_ui_scrollbar_info.scrollbar_rect = mainmenu_ui_scrollbar_rect;
+    mainmenu_ui_scrollbar_info.flags = SB_INFO_VALID
         | SB_INFO_CONTENT_RECT
         | SB_INFO_MAX_VALUE
         | SB_INFO_MIN_VALUE
@@ -2970,25 +3652,25 @@ void mainmenu_ui_save_game_create(void)
         | SB_INFO_VALUE
         | SB_INFO_ON_VALUE_CHANGED
         | SB_INFO_ON_REFRESH;
-    stru_64C260.min_value = 0;
-    stru_64C260.max_value = window->max_top_index + 1;
-    if (stru_64C260.max_value > 0) {
-        stru_64C260.max_value--;
+    mainmenu_ui_scrollbar_info.min_value = 0;
+    mainmenu_ui_scrollbar_info.max_value = window->max_top_index + 1;
+    if (mainmenu_ui_scrollbar_info.max_value > 0) {
+        mainmenu_ui_scrollbar_info.max_value--;
     }
-    stru_64C260.value = 0;
-    stru_64C260.line_step = 1;
-    stru_64C260.on_value_changed = sub_542280;
-    stru_64C260.on_refresh = sub_5422A0;
-    stru_64C260.content_rect.x = 34;
-    stru_64C260.content_rect.y = 110;
-    stru_64C260.content_rect.width = 195;
-    stru_64C260.content_rect.height = 232;
-    scrollbar_ui_control_create(&stru_64C220, &stru_64C260, mainmenu_ui_window_handle);
+    mainmenu_ui_scrollbar_info.value = 0;
+    mainmenu_ui_scrollbar_info.line_step = 1;
+    mainmenu_ui_scrollbar_info.on_value_changed = mainmenu_ui_scrollbar_value_changed;
+    mainmenu_ui_scrollbar_info.on_refresh = mainmenu_ui_scrollbar_refresh_rect;
+    mainmenu_ui_scrollbar_info.content_rect.x = 34;
+    mainmenu_ui_scrollbar_info.content_rect.y = 110;
+    mainmenu_ui_scrollbar_info.content_rect.width = 195;
+    mainmenu_ui_scrollbar_info.content_rect.height = 232;
+    scrollbar_ui_control_create(&mainmenu_ui_scrollbar, &mainmenu_ui_scrollbar_info, mainmenu_ui_window_handle);
 
     pc_obj = player_get_local_pc_obj();
 
     pc_lens.window_handle = mainmenu_ui_window_handle;
-    pc_lens.rect = &stru_5C4780;
+    pc_lens.rect = &mainmenu_ui_save_load_pc_lens_rect;
     tig_art_interface_id_create(746, 0, 0, 0, &(pc_lens.art_id));
 
     if (pc_obj != OBJ_HANDLE_NULL) {
@@ -2996,15 +3678,17 @@ void mainmenu_ui_save_game_create(void)
     }
 
     intgame_pc_lens_do(PC_LENS_MODE_PASSTHROUGH, &pc_lens);
-    scrollbar_ui_control_redraw(stru_64C220);
+    scrollbar_ui_control_redraw(mainmenu_ui_scrollbar);
 
     tig_window_display();
+
+    mainmenu_ui_report_blocked_savelist(5003); // "Save Game Corrupt!  Save Failed!"
 }
 
 // 0x543580
 void mainmenu_ui_save_game_destroy(void)
 {
-    scrollbar_ui_control_destroy(stru_64C220);
+    scrollbar_ui_control_destroy(mainmenu_ui_scrollbar);
 
     if (mainmenu_ui_gsi_loaded) {
         gamelib_saveinfo_exit(&mainmenu_ui_gsi);
@@ -3081,7 +3765,7 @@ bool mainmenu_ui_save_game_execute(int btn)
         }
     }
 
-    sub_542200();
+    mainmenu_ui_close_game_screens();
 
     if (mainmenu_ui_textedit_buffer[0] != '\0') {
         char* pch = mainmenu_ui_textedit_buffer;
@@ -3115,7 +3799,7 @@ bool mainmenu_ui_save_game_execute(int btn)
     ui_message.type = UI_MSG_TYPE_EXCLAMATION;
     ui_message.str = mes_file_entry.str;
     ui_display_msg(&ui_message);
-    sub_5412D0();
+    mainmenu_ui_dismiss();
     mainmenu_ui_textedit_buffer[0] = '\0';
 
     return true;
@@ -3124,12 +3808,12 @@ bool mainmenu_ui_save_game_execute(int btn)
 // 0x543850
 bool mainmenu_ui_save_game_button_pressed(tig_button_handle_t button_handle)
 {
-    if (button_handle != stru_5C4838.button_handle) {
+    if (button_handle != mainmenu_ui_save_game_texttoggle_button.button_handle) {
         return false;
     }
 
-    dword_5C4790 = 0;
-    main_menu_window_info[mainmenu_ui_window_type]->refresh_func(&stru_5C46C0);
+    mainmenu_ui_saveinfo_text_shown = false;
+    main_menu_window_info[mainmenu_ui_window_type]->refresh_func(&mainmenu_ui_saveinfo_thumbnail_dst_rect);
 
     return true;
 }
@@ -3143,7 +3827,7 @@ bool mainmenu_ui_save_game_button_released(tig_button_handle_t button_handle)
     window = main_menu_window_info[mainmenu_ui_window_type];
     for (index = 0; index < 2; index++) {
         if (button_handle == window->buttons[index].button_handle) {
-            sub_5480C0(index + 2);
+            mainmenu_ui_window_cmd(index + 2);
             return true;
         }
     }
@@ -3154,9 +3838,9 @@ bool mainmenu_ui_save_game_button_released(tig_button_handle_t button_handle)
         return true;
     }
 
-    if (button_handle == stru_5C4838.button_handle) {
-        dword_5C4790 = 1;
-        window->refresh_func(&stru_5C46C0);
+    if (button_handle == mainmenu_ui_save_game_texttoggle_button.button_handle) {
+        mainmenu_ui_saveinfo_text_shown = true;
+        window->refresh_func(&mainmenu_ui_saveinfo_thumbnail_dst_rect);
         return true;
     }
 
@@ -3175,9 +3859,9 @@ void mainmenu_ui_save_game_mouse_up(int x, int y)
     if (window->selected_index >= window->cnt) {
         window->selected_index = window->cnt - 1;
     }
-    sub_544290();
+    mainmenu_ui_save_saveinfo_reload();
     window->refresh_func(NULL);
-    scrollbar_ui_control_redraw(stru_64C220);
+    scrollbar_ui_control_redraw(mainmenu_ui_scrollbar);
 }
 
 // 0x543990
@@ -3203,15 +3887,15 @@ void mainmenu_ui_save_game_refresh(TigRect* rect)
     tig_art_interface_id_create(window->background_art_num, 0, 0, 0, &art_id);
     tig_art_frame_data(art_id, &art_frame_data);
     if (tig_art_anim_data(art_id, &art_anim_data) == TIG_OK) {
-        src_rect.x = stru_5C4798.x;
-        src_rect.y = stru_5C4798.y;
-        src_rect.width = stru_5C4798.width + 1;
-        src_rect.height = stru_5C4798.height + 1;
+        src_rect.x = mainmenu_ui_scrollbar_rect.x;
+        src_rect.y = mainmenu_ui_scrollbar_rect.y;
+        src_rect.width = mainmenu_ui_scrollbar_rect.width + 1;
+        src_rect.height = mainmenu_ui_scrollbar_rect.height + 1;
 
-        dst_rect.x = stru_5C4798.x;
-        dst_rect.y = stru_5C4798.y;
-        dst_rect.width = stru_5C4798.width + 1;
-        dst_rect.height = stru_5C4798.height + 1;
+        dst_rect.x = mainmenu_ui_scrollbar_rect.x;
+        dst_rect.y = mainmenu_ui_scrollbar_rect.y;
+        dst_rect.width = mainmenu_ui_scrollbar_rect.width + 1;
+        dst_rect.height = mainmenu_ui_scrollbar_rect.height + 1;
 
         art_blit_info.art_id = art_id;
         art_blit_info.flags = 0;
@@ -3227,9 +3911,10 @@ void mainmenu_ui_save_game_refresh(TigRect* rect)
             && rect->y < window->content_rect.y + window->content_rect.height)) {
         dst_rect = window->content_rect;
 
+        // FIX (porting bug #250): a failed fill is logged and the list still
+        // drawn (0x543b0b je 0x543b1a, no exit); CE quit the game.
         if (tig_window_fill(mainmenu_ui_window_handle, &dst_rect, tig_color_make(0, 0, 0)) != TIG_OK) {
             tig_debug_printf("mmUIMPSaveGameRefreshFunc: ERROR: tig_window_fill2 failed!\n");
-            exit(EXIT_FAILURE);
         }
 
         int max_y = dst_rect.y + dst_rect.height - 1;
@@ -3242,16 +3927,16 @@ void mainmenu_ui_save_game_refresh(TigRect* rect)
                 break;
             }
 
-            font = window->selected_index == idx ? dword_64C240 : dword_64C210[0];
+            font = window->selected_index == idx ? mainmenu_ui_selected_font : mainmenu_ui_text_fonts[0];
             tig_font_push(font);
 
             char* name;
             if (idx > 0) {
-                name = sub_543040(idx - 1);
+                name = mainmenu_ui_savelist_display_name(idx - 1);
             } else if (idx == 0) {
                 if (textedit_ui_is_focused()) {
                     name = NULL;
-                    sub_544100(mainmenu_ui_textedit_buffer, &dst_rect, font);
+                    mainmenu_ui_textedit_draw(mainmenu_ui_textedit_buffer, &dst_rect, font);
                 } else {
                     mes_file_entry.num = 5055;
                     mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
@@ -3260,7 +3945,7 @@ void mainmenu_ui_save_game_refresh(TigRect* rect)
             }
 
             if (name != NULL && *name != '\0') {
-                sub_542D00(name, &dst_rect, font);
+                mainmenu_ui_draw_text_ellipsized(name, &dst_rect, font);
             }
 
             dst_rect.y += 20;
@@ -3269,10 +3954,10 @@ void mainmenu_ui_save_game_refresh(TigRect* rect)
     }
 
     if (rect == NULL
-        || (stru_5C46C0.x < rect->x + rect->width
-            && stru_5C46C0.y < rect->y + rect->height
-            && rect->x < stru_5C46C0.x + stru_5C46C0.width
-            && rect->y < stru_5C46C0.y + stru_5C46C0.height)) {
+        || (mainmenu_ui_saveinfo_thumbnail_dst_rect.x < rect->x + rect->width
+            && mainmenu_ui_saveinfo_thumbnail_dst_rect.y < rect->y + rect->height
+            && rect->x < mainmenu_ui_saveinfo_thumbnail_dst_rect.x + mainmenu_ui_saveinfo_thumbnail_dst_rect.width
+            && rect->y < mainmenu_ui_saveinfo_thumbnail_dst_rect.y + mainmenu_ui_saveinfo_thumbnail_dst_rect.height)) {
         if (window->selected_index > 0) {
             if (!mainmenu_ui_gsi_loaded
                 && mainmenu_ui_gsl.count > 0
@@ -3283,18 +3968,18 @@ void mainmenu_ui_save_game_refresh(TigRect* rect)
             if (mainmenu_ui_gsi_loaded) {
                 if (mainmenu_ui_gsi.thumbnail_video_buffer != NULL) {
                     if (tig_video_buffer_data(mainmenu_ui_gsi.thumbnail_video_buffer, &video_buffer_data) == TIG_OK) {
-                        stru_5C46B0.width = video_buffer_data.width;
-                        stru_5C46B0.height = video_buffer_data.height;
+                        mainmenu_ui_saveinfo_thumbnail_src_rect.width = video_buffer_data.width;
+                        mainmenu_ui_saveinfo_thumbnail_src_rect.height = video_buffer_data.height;
 
-                        stru_5C46C0.width = video_buffer_data.width;
-                        stru_5C46C0.height = video_buffer_data.height;
+                        mainmenu_ui_saveinfo_thumbnail_dst_rect.width = video_buffer_data.width;
+                        mainmenu_ui_saveinfo_thumbnail_dst_rect.height = video_buffer_data.height;
 
                         win_blit_info.type = TIG_WINDOW_BLIT_VIDEO_BUFFER_TO_WINDOW;
                         win_blit_info.vb_blit_flags = 0;
                         win_blit_info.src_video_buffer = mainmenu_ui_gsi.thumbnail_video_buffer;
-                        win_blit_info.src_rect = &stru_5C46B0;
+                        win_blit_info.src_rect = &mainmenu_ui_saveinfo_thumbnail_src_rect;
                         win_blit_info.dst_window_handle = mainmenu_ui_window_handle;
-                        win_blit_info.dst_rect = &stru_5C46C0;
+                        win_blit_info.dst_rect = &mainmenu_ui_saveinfo_thumbnail_dst_rect;
 
                         if (tig_window_blit(&win_blit_info) != TIG_OK) {
                             tig_debug_printf("MMUI: ERROR: mmUIMPSaveGameRefreshFunc FAILED to refresh!\n");
@@ -3302,25 +3987,25 @@ void mainmenu_ui_save_game_refresh(TigRect* rect)
                     }
                 }
 
-                font = dword_64C210[0];
+                font = mainmenu_ui_text_fonts[0];
                 tig_font_push(font);
 
-                if (dword_5C4790) {
-                    sub_542DF0(mainmenu_ui_gsi.pc_name, &stru_5C46D0, font);
+                if (mainmenu_ui_saveinfo_text_shown) {
+                    mainmenu_ui_draw_centered_text(mainmenu_ui_gsi.pc_name, &mainmenu_ui_saveinfo_pc_name_rect, font);
                     if (mainmenu_ui_gsi.pc_portrait != 0) {
                         portrait_draw_native(OBJ_HANDLE_NULL,
                             mainmenu_ui_gsi.pc_portrait,
                             mainmenu_ui_window_handle,
-                            stru_5C46E0.x,
-                            stru_5C46E0.y);
+                            mainmenu_ui_saveinfo_portrait_rect.x,
+                            mainmenu_ui_saveinfo_portrait_rect.y);
                     }
 
                     mes_file_entry.num = 5051; // "Level %d"
                     mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
                     snprintf(str, sizeof(str), mes_file_entry.str, mainmenu_ui_gsi.pc_level);
-                    sub_542DF0(str, &stru_5C4720, font);
+                    mainmenu_ui_draw_centered_text(str, &mainmenu_ui_saveinfo_level_rect, font);
 
-                    sub_542DF0(mainmenu_ui_gsi.description, &stru_5C4730, font);
+                    mainmenu_ui_draw_centered_text(mainmenu_ui_gsi.description, &mainmenu_ui_saveinfo_description_rect, font);
 
                     if (map_by_type(MAP_TYPE_START_MAP) == mainmenu_ui_gsi.map) {
                         area = area_get_nearest_area_in_range(mainmenu_ui_gsi.pc_location, true);
@@ -3336,33 +4021,33 @@ void mainmenu_ui_save_game_refresh(TigRect* rect)
                         area_name = mes_file_entry.str;
                     }
 
-                    sub_542DF0(area_name, &stru_5C46F0, font);
+                    mainmenu_ui_draw_centered_text(area_name, &mainmenu_ui_saveinfo_area_rect, font);
 
                     datetime_format_date(&(mainmenu_ui_gsi.datetime), str, sizeof(str));
-                    sub_542EA0(str, &stru_5C4710, font);
+                    mainmenu_ui_draw_right_aligned_text(str, &mainmenu_ui_saveinfo_date_rect, font);
 
                     datetime_format_time(&(mainmenu_ui_gsi.datetime), str, sizeof(str));
-                    sub_542EA0(str, &stru_5C4700, font);
+                    mainmenu_ui_draw_right_aligned_text(str, &mainmenu_ui_saveinfo_time_rect, font);
 
                     story_state_desc = script_story_state_info(mainmenu_ui_gsi.story_state);
                     if (story_state_desc != NULL && *story_state_desc != '\0') {
-                        mmUITextWriteCenteredToArray(story_state_desc, stru_5C4740, 4, font);
+                        mmUITextWriteCenteredToArray(story_state_desc, mainmenu_ui_story_state_rects, 4, font);
                     }
                 }
 
                 tig_font_pop();
             } else {
-                tig_window_fill(mainmenu_ui_window_handle, &stru_5C46C0, tig_color_make(0, 0, 0));
+                tig_window_fill(mainmenu_ui_window_handle, &mainmenu_ui_saveinfo_thumbnail_dst_rect, tig_color_make(0, 0, 0));
 
-                font = dword_64C218[0];
+                font = mainmenu_ui_text_fonts_red[0];
                 tig_font_push(font);
                 mes_file_entry.num = 5005; // "Empty"
                 mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
-                sub_542DF0(mes_file_entry.str, &stru_5C46D0, font);
+                mainmenu_ui_draw_centered_text(mes_file_entry.str, &mainmenu_ui_saveinfo_pc_name_rect, font);
                 tig_font_pop();
             }
         } else {
-            tig_window_fill(mainmenu_ui_window_handle, &stru_5C46C0, tig_color_make(0, 0, 0));
+            tig_window_fill(mainmenu_ui_window_handle, &mainmenu_ui_saveinfo_thumbnail_dst_rect, tig_color_make(0, 0, 0));
         }
 
         tig_art_interface_id_create(748, 0, 0, 0, &art_id);
@@ -3383,7 +4068,7 @@ void mainmenu_ui_save_game_refresh(TigRect* rect)
             art_blit_info.src_rect = &src_rect;
             art_blit_info.dst_rect = &dst_rect;
             if (tig_window_blit_art(mainmenu_ui_window_handle, &art_blit_info) != TIG_OK) {
-                // FIXME: Misleading message.
+                // NOTE: verified against 0x5440D9 - the binary really contains the "mmUIMPLoadGameRefreshFunc" string (0x5C5AC0) here.
                 tig_debug_printf("MMUI: mmUIMPLoadGameRefreshFunc: ERROR: FAILED to refresh!\n");
             }
         }
@@ -3393,7 +4078,7 @@ void mainmenu_ui_save_game_refresh(TigRect* rect)
 }
 
 // 0x544100
-void sub_544100(const char* str, TigRect* rect, tig_font_handle_t font)
+void mainmenu_ui_textedit_draw(const char* str, TigRect* rect, tig_font_handle_t font)
 {
     char mutable_str[200];
     TigFont font_desc;
@@ -3414,7 +4099,15 @@ void sub_544100(const char* str, TigRect* rect, tig_font_handle_t font)
     if (font_desc.width < rect->width) {
         text_rect.x += (rect->width - font_desc.width) / 2;
         text_rect.width = font_desc.width;
-        sub_5418A0(mutable_str, &text_rect, font, 0);
+        mainmenu_ui_draw_text(mutable_str, &text_rect, font, 0);
+    } else {
+        // FIX (porting bug #247): text too wide for its rect is drawn
+        // trimmed from the left with the I-beam at its end (0x5441bc jge
+        // 0x5441e1, flags 2 at 0x5441e1); CE drew nothing.
+        strcat(mutable_str, "|");
+        mainmenu_ui_draw_text(mutable_str, &text_rect, font, 0x2);
+        tig_font_pop();
+        return;
     }
 
     // CE: There's a bug in the original game regarding cursor positioning. It
@@ -3442,13 +4135,13 @@ void sub_544100(const char* str, TigRect* rect, tig_font_handle_t font)
     text_rect.width = font_desc.width;
 
     // Put I-beam into the right place.
-    sub_5418A0(mutable_str, &text_rect, font, 0);
+    mainmenu_ui_draw_text(mutable_str, &text_rect, font, 0);
 
     tig_font_pop();
 }
 
 // 0x544210
-void sub_544210(void)
+void mainmenu_ui_save_select_prev(void)
 {
     MainMenuWindowInfo* window;
 
@@ -3456,13 +4149,13 @@ void sub_544210(void)
     if (window->selected_index > 0) {
         window->selected_index--;
         gsound_play_sfx(0, 1);
-        sub_544290();
+        mainmenu_ui_save_saveinfo_reload();
         window->refresh_func(NULL);
     }
 }
 
 // 0x544250
-void sub_544250(void)
+void mainmenu_ui_save_select_next(void)
 {
     MainMenuWindowInfo* window;
 
@@ -3470,23 +4163,23 @@ void sub_544250(void)
     if (window->selected_index < window->cnt - 1) {
         window->selected_index++;
         gsound_play_sfx(0, 1);
-        sub_544290();
+        mainmenu_ui_save_saveinfo_reload();
         window->refresh_func(NULL);
     }
 }
 
 // 0x544290
-void sub_544290(void)
+void mainmenu_ui_save_saveinfo_reload(void)
 {
     MainMenuWindowInfo* window;
 
     window = main_menu_window_info[mainmenu_ui_window_type];
-    sub_549450();
+    mainmenu_ui_textedit_unfocus();
 
     if (!mainmenu_ui_gsi_loaded) {
         if (window->selected_index == 0) {
             mainmenu_ui_textedit_buffer[0] = 0;
-            sub_5493C0(mainmenu_ui_textedit_buffer, 23);
+            mainmenu_ui_textedit_focus(mainmenu_ui_textedit_buffer, 23);
         }
         return;
     }
@@ -3500,7 +4193,7 @@ void sub_544290(void)
         }
     } else {
         mainmenu_ui_textedit_buffer[0] = 0;
-        sub_5493C0(mainmenu_ui_textedit_buffer, 23);
+        mainmenu_ui_textedit_focus(mainmenu_ui_textedit_buffer, 23);
     }
 }
 
@@ -3581,7 +4274,7 @@ void mainmenu_ui_last_save_create(void)
             tig_window_display();
             strncpy(name, path, 8);
             name[8] = '\0';
-            sub_5432B0(name);
+            mainmenu_ui_load_game_by_name(name);
 
             if (mainmenu_ui_gsi_loaded) {
                 gamelib_saveinfo_exit(&mainmenu_ui_gsi);
@@ -3591,7 +4284,7 @@ void mainmenu_ui_last_save_create(void)
     } else {
         mainmenu_ui_active = true;
         mainmenu_ui_close(true);
-        dword_64C38C = true;
+        mainmenu_ui_skip_window_stack_push = true;
     }
 
     tig_mouse_show();
@@ -3607,7 +4300,7 @@ void mainmenu_ui_intro_create(void)
     mainmenu_ui_pop_window_stack();
     mainmenu_ui_window_type = MM_WINDOW_SINGLE_PLAYER;
     mainmenu_ui_open();
-    dword_64C38C = true;
+    mainmenu_ui_skip_window_stack_push = true;
 }
 
 // 0x544640
@@ -3618,7 +4311,7 @@ void mainmenu_ui_credits_create(void)
     mainmenu_ui_pop_window_stack();
     mainmenu_ui_window_type = MM_WINDOW_MAINMENU;
     mainmenu_ui_open();
-    dword_64C38C = true;
+    mainmenu_ui_skip_window_stack_push = true;
     slide_ui_start(SLIDE_UI_TYPE_CREDITS);
 
     if (mainmenu_ui_active) {
@@ -3640,13 +4333,13 @@ void mainmenu_ui_create_single_player(void)
     mainmenu_ui_window_type = MM_WINDOW_SINGLE_PLAYER;
     mainmenu_ui_create_window();
     mainmenu_ui_draw_version();
-    sub_5576B0();
+    intgame_interface_background_refresh();
 }
 
 // 0x5446D0
 void mainmenu_ui_pick_new_or_pregen_create(void)
 {
-    dword_64C454 = CHAREDIT_MODE_CREATE;
+    mainmenu_ui_charedit_mode = CHAREDIT_MODE_CREATE;
     mainmenu_ui_window_type = MM_WINDOW_PICK_NEW_OR_PREGEN;
     mainmenu_ui_create_window();
     mainmenu_ui_draw_version();
@@ -3703,14 +4396,14 @@ void mainmenu_ui_new_char_refresh(TigRect* rect)
 
         str = mainmenu_ui_textedit_buffer[0] != '\0' ? mainmenu_ui_textedit_buffer : " ";
 
-        // FIXME: Useless.
+        // NOTE: verified against 0x54489F - original calls mes_get_msg(500) and discards the result.
         mes_file_entry.num = 500; // "Choose Name"
         mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
 
         if (textedit_ui_is_focused()) {
-            sub_544100(str, &mainmenu_ui_shared_char_name_rect, dword_64C218[1]);
+            mainmenu_ui_textedit_draw(str, &mainmenu_ui_shared_char_name_rect, mainmenu_ui_text_fonts_red[1]);
         } else {
-            sub_542DF0(str, &mainmenu_ui_shared_char_name_rect, dword_64C218[1]);
+            mainmenu_ui_draw_centered_text(str, &mainmenu_ui_shared_char_name_rect, mainmenu_ui_text_fonts_red[1]);
         }
     }
 }
@@ -3746,7 +4439,7 @@ void mmUISharedCharRefreshFunc(int64_t obj, TigRect* rect)
             mainmenu_ui_shared_char_portrait_rect.y);
     }
 
-    font = dword_64C218[0];
+    font = mainmenu_ui_text_fonts_red[0];
     tig_font_push(font);
     if (rect == NULL
         || (mainmenu_ui_shared_char_gender_rect.x < rect->x + rect->width
@@ -3756,7 +4449,7 @@ void mmUISharedCharRefreshFunc(int64_t obj, TigRect* rect)
         if (tig_window_fill(mainmenu_ui_window_handle, &mainmenu_ui_shared_char_gender_rect, tig_color_make(0, 0, 0)) == TIG_OK) {
             mes_file_entry.num = 740 + gender; // "Female", "Male"
             mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
-            sub_542DF0(mes_file_entry.str, &mainmenu_ui_shared_char_gender_rect, font);
+            mainmenu_ui_draw_centered_text(mes_file_entry.str, &mainmenu_ui_shared_char_gender_rect, font);
         }
     }
 
@@ -3768,7 +4461,7 @@ void mmUISharedCharRefreshFunc(int64_t obj, TigRect* rect)
         if (tig_window_fill(mainmenu_ui_window_handle, &mainmenu_ui_shared_char_race_rect, tig_color_make(0, 0, 0)) == TIG_OK) {
             mes_file_entry.num = 720 + race; // "Human", "Dwarf", "Elf", etc.
             mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
-            sub_542DF0(mes_file_entry.str, &mainmenu_ui_shared_char_race_rect, font);
+            mainmenu_ui_draw_centered_text(mes_file_entry.str, &mainmenu_ui_shared_char_race_rect, font);
         }
     }
 
@@ -3779,7 +4472,7 @@ void mmUISharedCharRefreshFunc(int64_t obj, TigRect* rect)
             && rect->y < mainmenu_ui_shared_char_background_rect.y + mainmenu_ui_shared_char_background_rect.height)) {
         if (tig_window_fill(mainmenu_ui_window_handle, &mainmenu_ui_shared_char_background_rect, tig_color_make(0, 0, 0)) == TIG_OK) {
             background = background_text_get(obj);
-            sub_542DF0(background_description_get_name(background),
+            mainmenu_ui_draw_centered_text(background_description_get_name(background),
                 &mainmenu_ui_shared_char_background_rect,
                 font);
         }
@@ -3793,12 +4486,12 @@ void mmUISharedCharRefreshFunc(int64_t obj, TigRect* rect)
             && rect->y < mainmenu_ui_shared_char_desc_view_rect.y + mainmenu_ui_shared_char_desc_view_rect.height)) {
         if (tig_window_fill(mainmenu_ui_window_handle, &mainmenu_ui_shared_char_desc_view_rect, tig_color_make(0, 0, 0)) == TIG_OK) {
             if (mainmenu_ui_new_char_hover_mode == MMUI_NEW_CHAR_HOVER_MODE_GENDER) {
-                font = dword_64C210[0];
+                font = mainmenu_ui_text_fonts[0];
                 tig_font_push(font);
                 mes_file_entry.num = 742 + gender;
                 mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
                 if (mes_file_entry.str[0] != '\0') {
-                    sub_542DF0(mes_file_entry.str, &mainmenu_ui_shared_char_desc_body_rect, font);
+                    mainmenu_ui_draw_centered_text(mes_file_entry.str, &mainmenu_ui_shared_char_desc_body_rect, font);
                 } else {
                     tig_debug_printf("MainMenu-UI: mmUISharedCharRefreshFunc: ERROR: Failed to find Racial Description!\n");
                 }
@@ -3806,30 +4499,30 @@ void mmUISharedCharRefreshFunc(int64_t obj, TigRect* rect)
             } else {
                 background = background_text_get(obj);
                 if (background > 1000 && mainmenu_ui_new_char_hover_mode == MMUI_NEW_CHAR_HOVER_MODE_BACKGROUND) {
-                    font = dword_64C210[0];
+                    font = mainmenu_ui_text_fonts[0];
                     tig_font_push(font);
-                    sub_542DF0(background_description_get_body(background),
+                    mainmenu_ui_draw_centered_text(background_description_get_body(background),
                         &mainmenu_ui_shared_char_desc_view_rect,
                         font);
                     tig_font_pop();
                 } else {
-                    font = dword_64C210[1];
+                    font = mainmenu_ui_text_fonts[1];
                     tig_font_push(font);
                     mes_file_entry.num = 745; // "Race"
                     mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
                     if (mes_file_entry.str[0] != '\0') {
-                        sub_542DF0(mes_file_entry.str, &mainmenu_ui_shared_char_desc_title_rect, font);
+                        mainmenu_ui_draw_centered_text(mes_file_entry.str, &mainmenu_ui_shared_char_desc_title_rect, font);
                     } else {
                         tig_debug_printf("MainMenu-UI: mmUISharedCharRefreshFunc: ERROR: Failed to find Racial Description!\n");
                     }
                     tig_font_pop();
 
-                    font = dword_64C210[0];
+                    font = mainmenu_ui_text_fonts[0];
                     tig_font_push(font);
                     mes_file_entry.num = 770 + 2 * race + gender;
                     mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
                     if (mes_file_entry.str[0] != '\0') {
-                        sub_542DF0(mes_file_entry.str, &mainmenu_ui_shared_char_desc_body_rect, font);
+                        mainmenu_ui_draw_centered_text(mes_file_entry.str, &mainmenu_ui_shared_char_desc_body_rect, font);
                     } else {
                         tig_debug_printf("MainMenu-UI: mmUISharedCharRefreshFunc: ERROR: Failed to find Racial Description!\n");
                     }
@@ -3844,26 +4537,26 @@ void mmUISharedCharRefreshFunc(int64_t obj, TigRect* rect)
             && mainmenu_ui_shared_char_stats_view_rect.y < rect->y + rect->height
             && rect->x < mainmenu_ui_shared_char_stats_view_rect.x + mainmenu_ui_shared_char_stats_view_rect.width
             && rect->y < mainmenu_ui_shared_char_stats_view_rect.y + mainmenu_ui_shared_char_stats_view_rect.height)) {
-        font = dword_64C210[1];
+        font = mainmenu_ui_text_fonts[1];
         tig_font_push(font);
         if (tig_window_fill(mainmenu_ui_window_handle, &mainmenu_ui_shared_char_stats_title_rect, tig_color_make(0, 0, 0)) == TIG_OK) {
             mes_file_entry.num = 739; // "Initial Stats"
             mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
-            sub_542DF0(mes_file_entry.str,
+            mainmenu_ui_draw_centered_text(mes_file_entry.str,
                 &mainmenu_ui_shared_char_stats_title_rect,
                 font);
         }
         tig_font_pop();
 
-        font = dword_64C210[0];
+        font = mainmenu_ui_text_fonts[0];
         tig_font_push(font);
         for (index = 0; index < 15; index++) {
-            if (tig_window_fill(mainmenu_ui_window_handle, &(stru_5C4F50[index]), tig_color_make(0, 0, 0)) == TIG_OK) {
+            if (tig_window_fill(mainmenu_ui_window_handle, &(mainmenu_ui_stat_rects[index]), tig_color_make(0, 0, 0)) == TIG_OK) {
                 snprintf(str, sizeof(str),
                     "%s: %d",
-                    stat_short_name(dword_5C5130[index]),
-                    stat_level_get(obj, dword_5C5130[index]));
-                sub_5418A0(str, &(stru_5C4F50[index]), font, 0);
+                    stat_short_name(mainmenu_ui_stat_list[index]),
+                    stat_level_get(obj, mainmenu_ui_stat_list[index]));
+                mainmenu_ui_draw_text(str, &(mainmenu_ui_stat_rects[index]), font, 0);
             }
         }
         tig_font_pop();
@@ -3887,10 +4580,10 @@ bool mainmenu_ui_new_char_button_released(tig_button_handle_t button_handle)
 
     if (index >= 10) {
         if (button_handle == mainmenu_ui_new_char_name_button.button_handle
-            && sub_549520() == NULL) {
-            strcpy(byte_64C0F0, mainmenu_ui_textedit_buffer);
+            && mainmenu_ui_textedit_focused_buffer() == NULL) {
+            strcpy(mainmenu_ui_textedit_saved_buffer, mainmenu_ui_textedit_buffer);
             mainmenu_ui_textedit_buffer[0] = '\0';
-            sub_5493C0(mainmenu_ui_textedit_buffer, 23);
+            mainmenu_ui_textedit_focus(mainmenu_ui_textedit_buffer, 23);
         }
 
         return true;
@@ -3955,12 +4648,12 @@ bool mainmenu_ui_new_char_button_released(tig_button_handle_t button_handle)
         }
         return true;
     case 8:
-        if (!dword_5C3620 && mainmenu_ui_new_char_prev_gender(pc_obj)) {
+        if (!mainmenu_ui_female_chars_missing && mainmenu_ui_new_char_prev_gender(pc_obj)) {
             window->refresh_func(NULL);
         }
         return true;
     case 9:
-        if (!dword_5C3620 && mainmenu_ui_new_char_next_gender(pc_obj)) {
+        if (!mainmenu_ui_female_chars_missing && mainmenu_ui_new_char_next_gender(pc_obj)) {
             window->refresh_func(NULL);
         }
         return true;
@@ -4020,11 +4713,11 @@ bool mainmenu_ui_new_char_set_gender(int64_t obj, int gender)
 
     race = stat_level_get(obj, STAT_RACE);
     if (gender == GENDER_FEMALE
-        && !stru_5C5170[race].available_for_female) {
+        && !mainmenu_ui_race_available_for_female(race)) {
         return false;
     }
 
-    object_set_gender_and_race(obj, stru_5C5170[race].body_type, gender, race);
+    object_set_gender_and_race(obj, mainmenu_ui_race_body_type(race), gender, race);
     object_set_current_aid(obj, obj_field_int32_get(obj, OBJ_F_CURRENT_AID));
 
     if (portrait_find_first(obj, &portrait)) {
@@ -4056,13 +4749,13 @@ bool mainmenu_ui_new_char_prev_race(int64_t obj)
         if (stat_level_get(obj, STAT_GENDER) == GENDER_FEMALE) {
             do {
                 race--;
-            } while (race >= 0 && !stru_5C5170[race].available_for_female);
+            } while (race >= 0 && !mainmenu_ui_race_available_for_female(race));
 
             if (race < 0) {
                 return false;
             }
 
-            if (!stru_5C5170[race].available_for_female) {
+            if (!mainmenu_ui_race_available_for_female(race)) {
                 return false;
             }
         } else {
@@ -4073,9 +4766,9 @@ bool mainmenu_ui_new_char_prev_race(int64_t obj)
             return false;
         }
     } else {
-        race = 7;
+        race = mainmenu_ui_race_last();
         if (stat_level_get(obj, STAT_GENDER) == GENDER_FEMALE) {
-            while (race >= 0 && !stru_5C5170[race].available_for_female) {
+            while (race >= 0 && !mainmenu_ui_race_available_for_female(race)) {
                 race--;
             }
 
@@ -4083,7 +4776,7 @@ bool mainmenu_ui_new_char_prev_race(int64_t obj)
                 return false;
             }
 
-            if (!stru_5C5170[race].available_for_female) {
+            if (!mainmenu_ui_race_available_for_female(race)) {
                 return false;
             }
         }
@@ -4103,12 +4796,12 @@ void mainmenu_ui_new_char_set_race(int64_t obj, int race)
 
     gender = stat_level_get(obj, STAT_GENDER);
     if (gender == GENDER_FEMALE) {
-        gender = !stru_5C5170[race].available_for_female
+        gender = !mainmenu_ui_race_available_for_female(race)
             ? GENDER_MALE
             : GENDER_FEMALE;
     }
 
-    object_set_gender_and_race(obj, stru_5C5170[race].body_type, gender, race);
+    object_set_gender_and_race(obj, mainmenu_ui_race_body_type(race), gender, race);
     object_set_current_aid(obj, obj_field_int32_get(obj, OBJ_F_CURRENT_AID));
 
     if (portrait_find_first(obj, &portrait)) {
@@ -4122,18 +4815,18 @@ bool mainmenu_ui_new_char_next_race(int64_t obj)
     int race;
 
     race = stat_level_get(obj, STAT_RACE);
-    if (race < 7) {
+    if (race < mainmenu_ui_race_last()) {
         if (stat_level_get(obj, STAT_GENDER) == GENDER_FEMALE) {
             do {
                 race++;
-            } while (race < 7 && !stru_5C5170[race].available_for_female);
+            } while (race < mainmenu_ui_race_last() && !mainmenu_ui_race_available_for_female(race));
 
-            if (race >= 8) {
-                // FIXME: Unreachable.
+            if (race > mainmenu_ui_race_last()) {
+                // NOTE: verified against 0x545615-0x545618 - the binary contains this dead race>=8 check (race>=11 under the Race Mod).
                 return false;
             }
 
-            if (!stru_5C5170[race].available_for_female) {
+            if (!mainmenu_ui_race_available_for_female(race)) {
                 race = RACE_HUMAN;
             }
         } else {
@@ -4142,22 +4835,25 @@ bool mainmenu_ui_new_char_next_race(int64_t obj)
     } else {
         race = RACE_HUMAN;
         if (stat_level_get(obj, STAT_GENDER) == GENDER_FEMALE) {
-            while (!stru_5C5170[race].available_for_female) {
+            // FIX (porting bug #207): the search stops at the last race
+            // (0x545651 `cmp eax,0x5C51AC; jl`), as the branch above does; CE's
+            // loop had no bound and would run off the table.
+            while (race < mainmenu_ui_race_last() && !mainmenu_ui_race_available_for_female(race)) {
                 race++;
             }
 
-            if (race >= 8) {
-                // FIXME: Unreachable.
+            if (race > mainmenu_ui_race_last()) {
+                // NOTE: verified against 0x545658-0x54565B - the binary contains this dead race>=8 check (race>=11 under the Race Mod).
                 return false;
             }
 
-            if (!stru_5C5170[race].available_for_female) {
+            if (!mainmenu_ui_race_available_for_female(race)) {
                 return false;
             }
         }
     }
 
-    if (race < 8) {
+    if (race <= mainmenu_ui_race_last()) {
         background_clear(obj);
         mainmenu_ui_new_char_set_race(obj, race);
         return true;
@@ -4243,7 +4939,7 @@ void mainmenu_ui_pregen_char_create(void)
 {
     mainmenu_ui_window_type = MM_WINDOW_PREGEN_CHAR;
     mainmenu_ui_pregen_char_idx = 1;
-    qword_64C460 = obj_pool_perm_lookup(obj_get_id(sub_4685A0(BP_MERWIN_TUMBLEBROOK)));
+    mainmenu_ui_pregen_char_obj = obj_pool_perm_lookup(obj_get_id(proto_get_by_description(BP_MERWIN_TUMBLEBROOK)));
     mainmenu_ui_create_window();
 }
 
@@ -4252,17 +4948,17 @@ void mainmenu_ui_pregen_char_refresh(TigRect* rect)
 {
     char* name;
 
-    mmUISharedCharRefreshFunc(qword_64C460, rect);
+    mmUISharedCharRefreshFunc(mainmenu_ui_pregen_char_obj, rect);
     if (rect == NULL
         || (mainmenu_ui_shared_char_name_rect.x < rect->x + rect->width
             && mainmenu_ui_shared_char_name_rect.y < rect->y + rect->height
             && rect->x < mainmenu_ui_shared_char_name_rect.x + mainmenu_ui_shared_char_name_rect.width
             && rect->y < mainmenu_ui_shared_char_name_rect.y + mainmenu_ui_shared_char_name_rect.height)) {
-        tig_font_push(dword_64C218[1]);
+        tig_font_push(mainmenu_ui_text_fonts_red[1]);
         if (tig_window_fill(mainmenu_ui_window_handle, &mainmenu_ui_shared_char_name_rect, tig_color_make(0, 0, 0)) == TIG_OK) {
-            obj_field_string_get(qword_64C460, OBJ_F_PC_PLAYER_NAME, &name);
+            obj_field_string_get(mainmenu_ui_pregen_char_obj, OBJ_F_PC_PLAYER_NAME, &name);
             if (name != NULL) {
-                sub_542DF0(name, &mainmenu_ui_shared_char_name_rect, dword_64C218[1]);
+                mainmenu_ui_draw_centered_text(name, &mainmenu_ui_shared_char_name_rect, mainmenu_ui_text_fonts_red[1]);
                 FREE(name);
             }
         }
@@ -4295,7 +4991,7 @@ bool mainmenu_ui_pregen_char_button_released(tig_button_handle_t button_handle)
         if (window->execute_func != NULL && !window->execute_func(0)) {
             return true;
         }
-        sub_5412D0();
+        mainmenu_ui_dismiss();
         return true;
     case 1:
         mainmenu_ui_close(true);
@@ -4306,7 +5002,7 @@ bool mainmenu_ui_pregen_char_button_released(tig_button_handle_t button_handle)
         } else {
             mainmenu_ui_pregen_char_idx = mainmenu_ui_pregen_char_cnt - 1;
         }
-        qword_64C460 = obj_pool_perm_lookup(obj_get_id(sub_4685A0(mainmenu_ui_pregen_char_idx + BP_GENERIC_PC)));
+        mainmenu_ui_pregen_char_obj = obj_pool_perm_lookup(obj_get_id(proto_get_by_description(mainmenu_ui_pregen_char_idx + BP_GENERIC_PC)));
         window->refresh_func(NULL);
         return true;
     case 3:
@@ -4315,7 +5011,7 @@ bool mainmenu_ui_pregen_char_button_released(tig_button_handle_t button_handle)
         } else {
             mainmenu_ui_pregen_char_idx = 1;
         }
-        qword_64C460 = obj_pool_perm_lookup(obj_get_id(sub_4685A0(mainmenu_ui_pregen_char_idx + BP_GENERIC_PC)));
+        mainmenu_ui_pregen_char_obj = obj_pool_perm_lookup(obj_get_id(proto_get_by_description(mainmenu_ui_pregen_char_idx + BP_GENERIC_PC)));
         window->refresh_func(NULL);
         return true;
     default:
@@ -4345,15 +5041,22 @@ bool mainmenu_ui_pregen_char_execute(int btn)
 
     for (index = 0; index < mainmenu_ui_pregen_char_cnt - 1; index++) {
         mes_file_entry.num = 551 + index;
-        mes_get_msg(mainmenu_ui_mainmenu_mes_file, &mes_file_entry);
+        // FIX (card RM1): a character with no flag line sets no flag. The
+        // Race Mod's `mainmenu.mes` has no {563}-{565} for its three, and
+        // the missing-line text parsed as flag 0. Stock has every line.
+        if (!mes_search(mainmenu_ui_mainmenu_mes_file, &mes_file_entry)) {
+            continue;
+        }
         flag = atoi(mes_file_entry.str);
-        if (flag > 0) {
+        // FIX (porting bug #252): flag 0 is a flag too (0x545c06 jl); CE
+        // skipped it. Latent: the shipped list names flags 2350-2361.
+        if (flag >= 0) {
             script_global_flag_set(flag, mainmenu_ui_pregen_char_idx - 1 == index);
         }
     }
 
     item_wield_best_all(player_create_info.obj, OBJ_HANDLE_NULL);
-    sub_5412D0();
+    mainmenu_ui_dismiss();
 
     return true;
 }
@@ -4377,7 +5080,7 @@ void mainmenu_ui_charedit_destroy(void)
 bool mainmenu_ui_charedit_button_released(tig_button_handle_t button_handle)
 {
     if (button_handle == mainmenu_ui_charedit_buttons[0].button_handle) {
-        sub_5480C0(2);
+        mainmenu_ui_window_cmd(2);
         return true;
     }
 
@@ -4397,10 +5100,10 @@ void mainmenu_ui_charedit_refresh(TigRect* rect)
     (void)rect;
 
     pc_obj = player_get_local_pc_obj();
-    if (!charedit_open(pc_obj, dword_64C454)) {
+    if (!charedit_open(pc_obj, mainmenu_ui_charedit_mode)) {
         mainmenu_ui_close(true);
     }
-    dword_64C454 = CHAREDIT_MODE_3;
+    mainmenu_ui_charedit_mode = CHAREDIT_MODE_3;
 }
 
 // 0x545E20
@@ -4422,7 +5125,7 @@ void mainmenu_ui_shop_destroy(void)
 bool mainmenu_ui_shop_button_released(tig_button_handle_t button_handle)
 {
     if (button_handle == mainmenu_ui_shop_buttons[0].button_handle) {
-        sub_5412D0();
+        mainmenu_ui_dismiss();
         return true;
     }
 
@@ -4448,7 +5151,7 @@ void mainmenu_ui_shop_refresh(TigRect* rect)
     pc_obj = player_get_local_pc_obj();
     item_generate_inventory(pc_obj);
     if (map_by_type(MAP_TYPE_SHOPPING_MAP) == 0) {
-        sub_5412D0();
+        mainmenu_ui_dismiss();
         return;
     }
 
@@ -4467,20 +5170,20 @@ void mainmenu_ui_shop_refresh(TigRect* rect)
     mainmenu_ui_start_new_game = true;
 
     if (npc_obj == OBJ_HANDLE_NULL) {
-        sub_5412D0();
+        mainmenu_ui_dismiss();
         return;
     }
 
     reaction_forget(npc_obj, pc_obj);
-    sub_463E20(npc_obj);
+    item_inventory_restock_contents(npc_obj);
 
     substitute_inventory_obj = critter_substitute_inventory_get(npc_obj);
     if (substitute_inventory_obj != OBJ_HANDLE_NULL) {
-        sub_463E20(substitute_inventory_obj);
+        item_inventory_restock_contents(substitute_inventory_obj);
     }
 
     if (!inven_ui_open(pc_obj, npc_obj, INVEN_UI_MODE_BARTER)) {
-        sub_5412D0();
+        mainmenu_ui_dismiss();
         return;
     }
 }
@@ -4576,7 +5279,7 @@ void mainmenu_ui_create_window_func(bool should_display)
     int idx;
     int rc;
 
-    if (dword_64C388) {
+    if (mainmenu_ui_suppress_display) {
         should_display = false;
     }
 
@@ -4621,7 +5324,7 @@ void mainmenu_ui_create_window_func(bool should_display)
 
             if (tig_window_create(&window_data, &mainmenu_ui_window_handle) != TIG_OK) {
                 tig_debug_printf("mainmenu_ui_create_window_func: ERROR: tig_art_anim_data failed!\n");
-                exit(EXIT_SUCCESS); // FIXME: Should be `EXIT_FAILURE`.
+                exit(EXIT_SUCCESS); // NOTE: verified against 0x546645 - original exits 0 (EXIT_SUCCESS).
             }
 
             tig_window_blit_art(mainmenu_ui_window_handle, &art_blit_info);
@@ -4701,15 +5404,18 @@ void mainmenu_ui_create_window_func(bool should_display)
             if (tig_window_create(&window_data, &mainmenu_ui_top_bar_cover_window_handle) != TIG_OK) {
                 if (!v1) {
                     tig_debug_printf("mainmenu_ui_create_window_func: ERROR: tig_art_anim_data2 failed!\n");
-                    exit(EXIT_SUCCESS); // FIXME: Should be `EXIT_FAILURE`.
+                    exit(EXIT_SUCCESS); // NOTE: verified against 0x546825 - original exits 0 (EXIT_SUCCESS).
                 }
+            } else {
+                // FIX (porting bug #249): the cover is blitted only when its
+                // window was created (0x54673f jne 0x54680e, 0x546812 jne
+                // 0x54675c past the blit); CE blitted to the failed handle.
+                tig_window_blit_art(mainmenu_ui_top_bar_cover_window_handle, &art_blit_info);
             }
-
-            tig_window_blit_art(mainmenu_ui_top_bar_cover_window_handle, &art_blit_info);
         } else {
             if (!v1) {
                 tig_debug_printf("mainmenu_ui_create_window_func: ERROR: tig_art_anim_data2 failed!\n");
-                exit(EXIT_SUCCESS); // FIXME: Should be `EXIT_FAILURE`.
+                exit(EXIT_SUCCESS); // NOTE: verified against 0x546825 - original exits 0 (EXIT_SUCCESS).
             }
         }
     }
@@ -4720,9 +5426,9 @@ void mainmenu_ui_create_window_func(bool should_display)
         art_blit_info.flags = 0;
 
         for (idx = 0; idx < 2; idx++) {
-            if (window->field_3C[idx].field_0 != -1) {
-                tig_art_interface_id_create(window->field_3C[idx].field_0, 0, 0, 0, &art_id);
-                stru_64B870[idx].art_id = art_id;
+            if (window->anims[idx].art_num != -1) {
+                tig_art_interface_id_create(window->anims[idx].art_num, 0, 0, 0, &art_id);
+                mainmenu_ui_anims[idx].art_id = art_id;
                 if (tig_art_frame_data(art_id, &art_frame_data) != TIG_OK) {
                     tig_debug_printf("mainmenu_ui_create_window_func: ERROR: tig_art_frame_data failed!\n");
                     exit(EXIT_FAILURE);
@@ -4731,8 +5437,8 @@ void mainmenu_ui_create_window_func(bool should_display)
                 src_rect.width = art_frame_data.width;
                 src_rect.height = art_frame_data.height;
 
-                dst_rect.x = window->field_3C[idx].x;
-                dst_rect.y = window->field_3C[idx].y;
+                dst_rect.x = window->anims[idx].x;
+                dst_rect.y = window->anims[idx].y;
                 dst_rect.width = art_frame_data.width;
                 dst_rect.height = art_frame_data.height;
 
@@ -4741,7 +5447,7 @@ void mainmenu_ui_create_window_func(bool should_display)
             }
         }
 
-        sub_547EF0();
+        mainmenu_ui_anims_start();
     }
 
     mes_file_entry.num = window->num;
@@ -4750,15 +5456,15 @@ void mainmenu_ui_create_window_func(bool should_display)
 
     if ((window->refresh_text_flags & 0x1) != 0) {
         if ((window->refresh_text_flags & 0x8) != 0) {
-            font = dword_64C228[0][0];
+            font = mainmenu_ui_menu_fonts[0][0];
         } else {
-            font = dword_64C0CC[0][0];
+            font = mainmenu_ui_body_fonts[0][0];
         }
     } else {
         if ((window->refresh_text_flags & 0x10) != 0) {
-            font = dword_64C218[0];
+            font = mainmenu_ui_text_fonts_red[0];
         } else {
-            font = dword_64C210[0];
+            font = mainmenu_ui_text_fonts[0];
         }
     }
 
@@ -4863,7 +5569,7 @@ void mainmenu_ui_refresh_text(tig_window_handle_t window_handle, const char* str
     text_rect = *rect;
 
     if ((flags & 0x1) == 0) {
-        fonts = (flags & 0x10) != 0 ? dword_64C0CC[0] : dword_64C210;
+        fonts = (flags & 0x10) != 0 ? mainmenu_ui_body_fonts[0] : mainmenu_ui_text_fonts;
 
         if ((flags & 0x20) == 0) {
             tig_font_push(fonts[0]);
@@ -4888,9 +5594,9 @@ void mainmenu_ui_refresh_text(tig_window_handle_t window_handle, const char* str
         tig_font_pop();
     } else {
         if ((flags & 0x08) != 0) {
-            fonts = dword_64C228[(flags & 0x2) != 0 ? 1 : 0];
+            fonts = mainmenu_ui_menu_fonts[(flags & 0x2) != 0 ? 1 : 0];
         } else {
-            fonts = dword_64C0CC[(flags & 0x2) != 0 ? 1 : 0];
+            fonts = mainmenu_ui_body_fonts[(flags & 0x2) != 0 ? 1 : 0];
         }
 
         if ((flags & 0x20) == 0) {
@@ -4932,8 +5638,8 @@ void mainmenu_ui_refresh_text(tig_window_handle_t window_handle, const char* str
 
         for (pass = 0; pass < 3; pass++) {
             tig_font_push(fonts[pass]);
-            text_rect.x += dword_5C4070[pass];
-            text_rect.y += dword_5C4070[pass];
+            text_rect.x += mainmenu_ui_text_pass_offsets[pass];
+            text_rect.y += mainmenu_ui_text_pass_offsets[pass];
             if (tig_window_text_write(window_handle, str, &text_rect) != TIG_OK) {
                 tig_debug_printf("mainmenu_ui_refresh_text: ERROR: tig_window_text_write2 failed!\n");
             }
@@ -4943,16 +5649,16 @@ void mainmenu_ui_refresh_text(tig_window_handle_t window_handle, const char* str
 }
 
 // 0x546DD0
-void sub_546DD0(void)
+void mainmenu_ui_windows_destroy(void)
 {
     int index;
 
     if (mainmenu_ui_active) {
-        sub_549450();
+        mainmenu_ui_textedit_unfocus();
         timeevent_clear_all_typed(TIMEEVENT_TYPE_MAINMENU);
 
         for (index = 0; index < 2; index++) {
-            stru_64B870[index].art_id = TIG_ART_ID_INVALID;
+            mainmenu_ui_anims[index].art_id = TIG_ART_ID_INVALID;
         }
 
         if (mainmenu_ui_window_handle != TIG_WINDOW_HANDLE_INVALID
@@ -5036,7 +5742,7 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                     || msg->data.mouse.y < mainmenu_ui_window_partial_rect.y
                     || msg->data.mouse.x >= mainmenu_ui_window_partial_rect.x + mainmenu_ui_window_partial_rect.width
                     || msg->data.mouse.y >= mainmenu_ui_window_partial_rect.y + mainmenu_ui_window_partial_rect.height)) {
-                sub_549450();
+                mainmenu_ui_textedit_unfocus();
             }
         }
 
@@ -5051,9 +5757,12 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                 return true;
             case MM_WINDOW_OPTIONS:
                 if (intgame_pc_lens_check_pt(msg->data.mouse.x, msg->data.mouse.y)) {
-                    if (stru_5C36B0[mainmenu_ui_type][0]) {
-                        if (!options_ui_load_module()) {
-                            sub_5412D0();
+                    if (mainmenu_ui_type_flags[mainmenu_ui_type][0]) {
+                        // FIX (porting bug #221): the options close when the
+                        // module loads (0x54704B `test eax,eax; je` past the
+                        // dismiss); CE dismissed on a failed load instead.
+                        if (options_ui_load_module()) {
+                            mainmenu_ui_dismiss();
                         }
                     } else {
                         gsound_play_sfx(0, 1);
@@ -5064,8 +5773,8 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                 break;
             case MM_WINDOW_LOAD_GAME:
                 if (intgame_pc_lens_check_pt(msg->data.mouse.x, msg->data.mouse.y)) {
-                    if (dword_64C450) {
-                        sub_5412D0();
+                    if (mainmenu_ui_load_game_lens_passthrough) {
+                        mainmenu_ui_dismiss();
                     } else {
                         mainmenu_ui_close(true);
                     }
@@ -5074,7 +5783,7 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                 break;
             case MM_WINDOW_SAVE_GAME:
                 if (intgame_pc_lens_check_pt(msg->data.mouse.x, msg->data.mouse.y)) {
-                    sub_5412D0();
+                    mainmenu_ui_dismiss();
                     return true;
                 }
                 break;
@@ -5147,8 +5856,8 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                     }
 
                     if (window->buttons[idx].field_10 == 0) {
-                        sub_5412D0();
-                        if (stru_5C36B0[mainmenu_ui_type][1]
+                        mainmenu_ui_dismiss();
+                        if (mainmenu_ui_type_flags[mainmenu_ui_type][1]
                             || mainmenu_ui_window_type == MM_WINDOW_MAINMENU
                             || mainmenu_ui_window_type == MM_WINDOW_MAINMENU_IN_PLAY) {
                             mainmenu_ui_exit_game();
@@ -5160,7 +5869,7 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                     if (window->buttons[idx].field_10 == -2) {
                         mainmenu_ui_close(true);
                         if (mainmenu_ui_window_type == MM_WINDOW_0) {
-                            sub_5412D0();
+                            mainmenu_ui_dismiss();
                         }
                     }
                     return true;
@@ -5190,10 +5899,10 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
             }
 
             if (v2 == 0) {
-                if (msg->data.button.button_handle == stru_5C45D8.button_handle) {
-                    v2 = stru_5C45D8.field_2C;
-                } else if (msg->data.button.button_handle == stru_5C4838.button_handle) {
-                    v2 = stru_5C4838.field_2C;
+                if (msg->data.button.button_handle == mainmenu_ui_load_game_texttoggle_button.button_handle) {
+                    v2 = mainmenu_ui_load_game_texttoggle_button.field_2C;
+                } else if (msg->data.button.button_handle == mainmenu_ui_save_game_texttoggle_button.button_handle) {
+                    v2 = mainmenu_ui_save_game_texttoggle_button.field_2C;
                 } else {
                     return false;
                 }
@@ -5242,10 +5951,10 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
             }
 
             if (v2 == 0) {
-                if (msg->data.button.button_handle == stru_5C45D8.button_handle) {
-                    v2 = stru_5C45D8.field_2C;
-                } else if (msg->data.button.button_handle == stru_5C4838.button_handle) {
-                    v2 = stru_5C4838.field_2C;
+                if (msg->data.button.button_handle == mainmenu_ui_load_game_texttoggle_button.button_handle) {
+                    v2 = mainmenu_ui_load_game_texttoggle_button.field_2C;
+                } else if (msg->data.button.button_handle == mainmenu_ui_save_game_texttoggle_button.button_handle) {
+                    v2 = mainmenu_ui_save_game_texttoggle_button.field_2C;
                 } else {
                     return false;
                 }
@@ -5280,17 +5989,21 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                 return true;
             case MM_WINDOW_MAINMENU:
                 if (msg->data.keyboard.scancode == SDL_SCANCODE_ESCAPE
-                    && dword_64C43C > 1) {
+                    && mainmenu_ui_mainmenu_create_count > 1) {
                     gsound_play_sfx(0, 1);
-                    sub_5412D0();
+                    mainmenu_ui_dismiss();
                     mainmenu_ui_window_type = 0;
                     mainmenu_ui_exit_game();
+                    // FIX (porting bug #222): the Escape that leaves the game
+                    // is consumed (0x5476CC returns the key compare's 1); CE
+                    // passed it on.
+                    return true;
                 }
                 return false;
             case MM_WINDOW_OPTIONS:
                 if (msg->data.keyboard.scancode == SDL_SCANCODE_O) {
-                    if (!stru_5C36B0[mainmenu_ui_type][1]) {
-                        sub_5412D0();
+                    if (!mainmenu_ui_type_flags[mainmenu_ui_type][1]) {
+                        mainmenu_ui_dismiss();
                     }
                     return true;
                 }
@@ -5301,14 +6014,14 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                     gsound_play_sfx(0, 1);
                     mainmenu_ui_close(true);
                     if (mainmenu_ui_window_type == MM_WINDOW_0) {
-                        sub_5412D0();
+                        mainmenu_ui_dismiss();
                     }
                     return true;
                 case SDL_SCANCODE_UP:
-                    sub_543060();
+                    mainmenu_ui_load_select_prev();
                     return true;
                 case SDL_SCANCODE_DOWN:
-                    sub_5430D0();
+                    mainmenu_ui_load_select_next();
                     return true;
                 case SDL_SCANCODE_BACKSPACE:
                 case SDL_SCANCODE_DELETE:
@@ -5317,7 +6030,7 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                     return true;
                 case SDL_SCANCODE_RETURN:
                 case SDL_SCANCODE_KP_ENTER:
-                    sub_5480C0(2);
+                    mainmenu_ui_window_cmd(2);
                     return true;
                 default:
                     break;
@@ -5329,14 +6042,14 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                     gsound_play_sfx(0, 1);
                     mainmenu_ui_close(true);
                     if (mainmenu_ui_window_type == MM_WINDOW_0) {
-                        sub_5412D0();
+                        mainmenu_ui_dismiss();
                     }
                     return true;
                 case SDL_SCANCODE_UP:
-                    sub_544210();
+                    mainmenu_ui_save_select_prev();
                     return true;
                 case SDL_SCANCODE_DOWN:
-                    sub_544250();
+                    mainmenu_ui_save_select_next();
                     return true;
                 case SDL_SCANCODE_BACKSPACE:
                 case SDL_SCANCODE_DELETE:
@@ -5345,7 +6058,7 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                     return true;
                 case SDL_SCANCODE_RETURN:
                 case SDL_SCANCODE_KP_ENTER:
-                    sub_5480C0(2);
+                    mainmenu_ui_window_cmd(2);
                     return true;
                 default:
                     break;
@@ -5357,7 +6070,7 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                     gsound_play_sfx(0, 1);
                     mainmenu_ui_close(true);
                     if (mainmenu_ui_window_type == MM_WINDOW_0) {
-                        sub_5412D0();
+                        mainmenu_ui_dismiss();
                     }
                     return true;
                 default:
@@ -5366,7 +6079,7 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                 return false;
             }
         } else {
-            if (sub_549A60()) {
+            if (mainmenu_ui_key_shortcuts_disable_count_get()) {
                 return false;
             }
 
@@ -5374,7 +6087,7 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                 && msg->data.keyboard.key == SDLK_RETURN
                 && iso_interface_window_get() != ROTWIN_TYPE_QUANTITY) {
                 gsound_play_sfx(0, 1);
-                sub_5480C0(2);
+                mainmenu_ui_window_cmd(2);
                 return true;
             }
 
@@ -5411,8 +6124,8 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
             }
 
             if (window->buttons[idx].field_10 == 0) {
-                sub_5412D0();
-                if (stru_5C36B0[mainmenu_ui_type][1]
+                mainmenu_ui_dismiss();
+                if (mainmenu_ui_type_flags[mainmenu_ui_type][1]
                     || mainmenu_ui_window_type == MM_WINDOW_MAINMENU
                     || mainmenu_ui_window_type == MM_WINDOW_MAINMENU_IN_PLAY) {
                     mainmenu_ui_exit_game();
@@ -5424,7 +6137,7 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
             if (window->buttons[idx].field_10 == -2) {
                 mainmenu_ui_close(true);
                 if (mainmenu_ui_window_type == MM_WINDOW_0) {
-                    sub_5412D0();
+                    mainmenu_ui_dismiss();
                 }
                 return true;
             }
@@ -5435,18 +6148,42 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                     switch (idx) {
                     case 3:
                         if (mainmenu_ui_confirm_quit() == TIG_WINDOW_MODAL_DIALOG_CHOICE_OK) {
-                            // FIXME: Looks wrong.
+                            // NOTE: Faithful. The original pushes the literal 3
+                            // too, at 0x547C83:
+                            //
+                            //     call 0x541690   ; mainmenu_ui_confirm_quit
+                            //     test eax, eax
+                            //     jne  0x547D7D   ; not OK -> return true
+                            //     push 0x3
+                            //     call 0x538840   ; tig_button_hide
+                            //     ...
+                            //     push 0x3
+                            //     call 0x549310   ; mainmenu_ui_return_to_mainmenu
+                            //
+                            // So Troika passes the *switch index* where
+                            // `tig_button_hide` wants a `tig_button_handle_t`.
+                            // It reads wrong and it is theirs; whichever button
+                            // happens to hold handle 3 is hidden. Not repaired
+                            // because the intended handle cannot be recovered.
+                            //
+                            // The original also skips the
+                            // `mainmenu_ui_return_to_mainmenu` call when
+                            // `tig_net` is active (`ds:0x62AC6C & 1` at
+                            // 0x547C8A, deferring via 0x4A38B0 instead). CE
+                            // defines `tig_net_is_active()` as 0
+                            // (`src/net_compat.h`), so that path is unreachable
+                            // here by design, not dropped by accident.
                             tig_button_hide(3);
 
-                            return sub_549310(3);
+                            return mainmenu_ui_return_to_mainmenu(3);
                         }
                         return true;
                     case 4:
-                        if (!stru_5C36B0[mainmenu_ui_type][0]) {
+                        if (!mainmenu_ui_type_flags[mainmenu_ui_type][0]) {
                             mainmenu_ui_close(true);
 
                             if (mainmenu_ui_window_type == MM_WINDOW_0) {
-                                sub_5412D0();
+                                mainmenu_ui_dismiss();
                             }
                         }
                         return true;
@@ -5457,18 +6194,22 @@ bool mainmenu_ui_message_filter(TigMessage* msg)
                     switch (idx) {
                     case 1:
                         if (mainmenu_ui_confirm_quit() == TIG_WINDOW_MODAL_DIALOG_CHOICE_OK) {
-                            // FIXME: Looks wrong.
+                            // NOTE: Faithful, same shape as the MM_WINDOW_
+                            // MAINMENU_IN_PLAY case above - see the note there.
+                            // Here the original pushes `esi` rather than a
+                            // literal (0x547D25), but it has just tested
+                            // `cmp si, 1` to reach this arm, so the value is 1.
                             tig_button_hide(1);
 
-                            return sub_549310(1);
+                            return mainmenu_ui_return_to_mainmenu(1);
                         }
                         return true;
                     case 2:
-                        if (!stru_5C36B0[mainmenu_ui_type][0]) {
+                        if (!mainmenu_ui_type_flags[mainmenu_ui_type][0]) {
                             mainmenu_ui_close(true);
 
                             if (mainmenu_ui_window_type == MM_WINDOW_0) {
-                                sub_5412D0();
+                                mainmenu_ui_dismiss();
                             }
                         }
                         return true;
@@ -5507,7 +6248,7 @@ void mainmenu_ui_refresh_button_text(int btn, unsigned int flags)
     window = main_menu_window_info[mainmenu_ui_window_type];
     button = &(window->buttons[btn]);
 
-    // FIXME: Result is not being checked.
+    // NOTE: verified against 0x547E2B - original ignores the return value and uses the out-param only.
     tig_button_is_hidden(button->button_handle, &hidden);
     if (!hidden) {
         mes_file_entry.num = window->num;
@@ -5532,7 +6273,7 @@ void mainmenu_ui_refresh_button_text(int btn, unsigned int flags)
 }
 
 // 0x547EF0
-void sub_547EF0(void)
+void mainmenu_ui_anims_start(void)
 {
     TigArtAnimData art_anim_data;
     DateTime datetime;
@@ -5540,16 +6281,16 @@ void sub_547EF0(void)
     int index;
 
     for (index = 0; index < 2; index++) {
-        if (tig_art_anim_data(stru_64B870[index].art_id, &art_anim_data) == TIG_OK
+        if (tig_art_anim_data(mainmenu_ui_anims[index].art_id, &art_anim_data) == TIG_OK
             && art_anim_data.num_frames > 1) {
-            stru_64B870[index].max_frame = art_anim_data.num_frames - 1;
-            stru_64B870[index].fps = 1000 / art_anim_data.fps;
-            stru_64B870[index].x = main_menu_window_info[mainmenu_ui_window_type]->field_3C[index].x;
-            stru_64B870[index].y = main_menu_window_info[mainmenu_ui_window_type]->field_3C[index].y;
+            mainmenu_ui_anims[index].max_frame = art_anim_data.num_frames - 1;
+            mainmenu_ui_anims[index].fps = 1000 / art_anim_data.fps;
+            mainmenu_ui_anims[index].x = main_menu_window_info[mainmenu_ui_window_type]->anims[index].x;
+            mainmenu_ui_anims[index].y = main_menu_window_info[mainmenu_ui_window_type]->anims[index].y;
 
             timeevent.type = TIMEEVENT_TYPE_MAINMENU;
             timeevent.params[0].integer_value = index;
-            sub_45A950(&datetime, stru_64B870[index].fps);
+            datetime_from_milliseconds(&datetime, mainmenu_ui_anims[index].fps);
             timeevent_add_delay(&timeevent, &datetime);
         }
     }
@@ -5568,14 +6309,19 @@ bool mainmenu_ui_process_callback(TimeEvent* timeevent)
     TimeEvent next_timeevent;
 
     index = timeevent->params[0].integer_value;
-    if (stru_64B870[index].art_id == TIG_ART_ID_INVALID) {
+    if (mainmenu_ui_anims[index].art_id == TIG_ART_ID_INVALID) {
         return true;
     }
 
-    next_art_id = tig_art_id_frame_inc(stru_64B870[index].art_id);
-    if (tig_art_id_frame_get(next_art_id) >= stru_64B870[index].max_frame) {
+    next_art_id = tig_art_id_frame_inc(mainmenu_ui_anims[index].art_id);
+    if (tig_art_id_frame_get(next_art_id) >= mainmenu_ui_anims[index].max_frame) {
         next_art_id = tig_art_id_frame_set(next_art_id, 0);
     }
+
+    // FIX (porting bug #251): the animation keeps its advanced frame
+    // (0x547fed); CE redrew frame 1 forever. Latent: no menu window has an
+    // animation.
+    mainmenu_ui_anims[index].art_id = next_art_id;
 
     if (tig_art_frame_data(next_art_id, &art_frame_data) == TIG_OK) {
         src_rect.x = 0;
@@ -5583,8 +6329,8 @@ bool mainmenu_ui_process_callback(TimeEvent* timeevent)
         src_rect.width = art_frame_data.width;
         src_rect.height = art_frame_data.height;
 
-        dst_rect.x = stru_64B870[index].x;
-        dst_rect.y = stru_64B870[index].y;
+        dst_rect.x = mainmenu_ui_anims[index].x;
+        dst_rect.y = mainmenu_ui_anims[index].y;
         dst_rect.width = art_frame_data.width;
         dst_rect.height = art_frame_data.height;
 
@@ -5599,24 +6345,34 @@ bool mainmenu_ui_process_callback(TimeEvent* timeevent)
 
     next_timeevent.type = TIMEEVENT_TYPE_MAINMENU;
     next_timeevent.params[0].integer_value = index;
-    sub_45A950(&datetime, stru_64B870[index].fps);
+    datetime_from_milliseconds(&datetime, mainmenu_ui_anims[index].fps);
     timeevent_add_delay(&next_timeevent, &datetime);
 
     return true;
 }
 
+// Command dispatch for the generic MM window machinery:
+//   0 scroll up, 1 scroll down (top_index -1/+1, clamped),
+//   2 execute: run the window's execute_func(-1) and advance to the next
+//     window (load/save OK, charedit/shop continue, RETURN keys),
+//   3 close the current window (load/save cancel),
+//   4/5 toggle window->flags bit 0x1 off/on and adjust selected_index for
+//     flags 0x2/0x4 - NOTE: no caller in CE, and none in the original
+//     either: the two 0x5480C0 call sites in the exe's message filter
+//     (0x5477C3, 0x547B08) both push 2.
+//
 // 0x5480C0
-void sub_5480C0(int a1)
+void mainmenu_ui_window_cmd(int a1)
 {
     MainMenuWindowInfo* window;
 
     window = main_menu_window_info[mainmenu_ui_window_type];
     switch (a1) {
     case 0:
-        sub_548FF0(window->top_index - 1);
+        mainmenu_ui_top_index_set(window->top_index - 1);
         return;
     case 1:
-        sub_548FF0(window->top_index + 1);
+        mainmenu_ui_top_index_set(window->top_index + 1);
         return;
     case 2:
         if (window->execute_func != NULL) {
@@ -5627,7 +6383,7 @@ void sub_5480C0(int a1)
         }
         if (mainmenu_ui_active) {
             if (mainmenu_ui_window_type == MM_WINDOW_SHOP) {
-                sub_5412D0();
+                mainmenu_ui_dismiss();
             } else {
                 mainmenu_ui_close(false);
                 mainmenu_ui_window_type++;
@@ -5709,7 +6465,7 @@ void mmUIWinRefreshScrollBar(void)
 }
 
 // 0x548FF0
-void sub_548FF0(int a1)
+void mainmenu_ui_top_index_set(int a1)
 {
     MainMenuWindowInfo* curr_window_info;
 
@@ -5730,7 +6486,7 @@ void sub_548FF0(int a1)
 }
 
 // 0x549310
-bool sub_549310(tig_button_handle_t button_handle)
+bool mainmenu_ui_return_to_mainmenu(tig_button_handle_t button_handle)
 {
     if (button_handle != TIG_BUTTON_HANDLE_INVALID) {
         tig_button_show(button_handle);
@@ -5750,7 +6506,7 @@ bool sub_549310(tig_button_handle_t button_handle)
         || !gameuilib_mod_load()) {
         tig_debug_printf("MainMenu: Unable to load default module %s.\n",
             gamelib_default_module_name_get());
-        exit(EXIT_SUCCESS); // FIXME: Should be EXIT_FAILURE.
+        exit(EXIT_SUCCESS); // NOTE: verified against 0x5493B5 - original exits 0 (EXIT_SUCCESS).
     }
 
     mainmenu_ui_reset();
@@ -5759,13 +6515,13 @@ bool sub_549310(tig_button_handle_t button_handle)
 }
 
 // 0x5493C0
-void sub_5493C0(char* buffer, int size)
+void mainmenu_ui_textedit_focus(char* buffer, int size)
 {
     MainMenuWindowInfo* curr_window_info;
 
-    if (!dword_64C428) {
+    if (!mainmenu_ui_textedit_focused) {
         if (mainmenu_ui_textedit_buffer[0] != '\0') {
-            strcpy(byte_64C0F0, buffer);
+            strcpy(mainmenu_ui_textedit_saved_buffer, buffer);
         }
 
         mainmenu_ui_textedit.size = size;
@@ -5774,31 +6530,31 @@ void sub_5493C0(char* buffer, int size)
             : 0;
         mainmenu_ui_textedit.buffer = buffer;
         textedit_ui_focus(&mainmenu_ui_textedit);
-        dword_64C428 = true;
+        mainmenu_ui_textedit_focused = true;
 
         curr_window_info = main_menu_window_info[mainmenu_ui_window_type];
         curr_window_info->refresh_func(&(curr_window_info->content_rect));
 
-        sub_549A40();
+        mainmenu_ui_key_shortcuts_disable();
     }
 }
 
 // 0x549450
-void sub_549450(void)
+void mainmenu_ui_textedit_unfocus(void)
 {
     MainMenuWindowInfo* curr_window_info;
 
-    if (dword_64C428) {
+    if (mainmenu_ui_textedit_focused) {
         if (mainmenu_ui_textedit.buffer[0] == '\0') {
-            strcpy(mainmenu_ui_textedit.buffer, byte_64C0F0);
+            strcpy(mainmenu_ui_textedit.buffer, mainmenu_ui_textedit_saved_buffer);
         }
         textedit_ui_unfocus(&mainmenu_ui_textedit);
-        dword_64C428 = false;
+        mainmenu_ui_textedit_focused = false;
 
         curr_window_info = main_menu_window_info[mainmenu_ui_window_type];
         curr_window_info->refresh_func(&(curr_window_info->content_rect));
 
-        sub_549A50();
+        mainmenu_ui_key_shortcuts_enable();
     }
 }
 
@@ -5813,7 +6569,7 @@ void mainmenu_ui_textedit_on_enter(TextEdit* textedit)
         strncpy(mainmenu_ui_textedit_buffer, mes_file_entry.str, 23);
     }
 
-    sub_549450();
+    mainmenu_ui_textedit_unfocus();
 
     if (mainmenu_ui_window_type == MM_WINDOW_SAVE_GAME) {
         mainmenu_ui_save_game_execute(-1);
@@ -5821,9 +6577,9 @@ void mainmenu_ui_textedit_on_enter(TextEdit* textedit)
 }
 
 // 0x549520
-char* sub_549520(void)
+char* mainmenu_ui_textedit_focused_buffer(void)
 {
-    return dword_64C428 != 0 ? mainmenu_ui_textedit.buffer : NULL;
+    return mainmenu_ui_textedit_focused != 0 ? mainmenu_ui_textedit.buffer : NULL;
 }
 
 // 0x549540
@@ -5837,7 +6593,7 @@ void mainmenu_ui_textedit_on_change(TextEdit* textedit)
     curr_window_info->refresh_func(&(curr_window_info->content_rect));
 
     if (mainmenu_ui_window_type == MM_WINDOW_SAVE_GAME) {
-        scrollbar_ui_control_redraw(stru_64C220);
+        scrollbar_ui_control_redraw(mainmenu_ui_scrollbar);
     }
 }
 
@@ -5850,7 +6606,9 @@ void mainmenu_ui_exit_game(void)
     gameuilib_exit();
     gamelib_exit();
     tig_exit();
-    tig_memory_print_stats(TIG_MEMORY_STATS_PRINT_GROUPED_BLOCKS);
+    // FIX (porting bug #253): the exit report lists every block (0x5495a3
+    // push 2); CE grouped them. Debug log only.
+    tig_memory_print_stats(TIG_MEMORY_STATS_PRINT_ALL_BLOCKS);
     exit(EXIT_SUCCESS);
 }
 
@@ -5861,7 +6619,7 @@ void mainmenu_ui_progressbar_init(int max_value)
 
     if (mainmenu_ui_active) {
         if (main_menu_window_info[mainmenu_ui_window_type]->refresh_func != NULL) {
-            main_menu_window_info[mainmenu_ui_window_type]->refresh_func(&stru_5C4538);
+            main_menu_window_info[mainmenu_ui_window_type]->refresh_func(&mainmenu_ui_progressbar_rect);
         }
     }
 }
@@ -5873,13 +6631,17 @@ void mainmenu_ui_progressbar_update(int value)
 
     if (mainmenu_ui_active) {
         if (main_menu_window_info[mainmenu_ui_window_type]->refresh_func != NULL) {
-            main_menu_window_info[mainmenu_ui_window_type]->refresh_func(&stru_5C4538);
+            main_menu_window_info[mainmenu_ui_window_type]->refresh_func(&mainmenu_ui_progressbar_rect);
         }
     }
 }
 
+// NOTE: Unreferenced in CE; the original's charedit/shop screens call it
+// (0x581958, 0x581E69, 0x583B29, 0x583C88) where CE reaches the table
+// directly. Kept as the exported accessor it is in the original.
+//
 // 0x5496C0
-MainMenuWindowInfo* sub_5496C0(int index)
+MainMenuWindowInfo* mainmenu_ui_window_info_get(int index)
 {
     return main_menu_window_info[index];
 }
@@ -5937,7 +6699,7 @@ void mainmenu_ui_feedback_loading_completed(void)
 }
 
 // 0x549820
-tig_window_handle_t sub_549820(void)
+tig_window_handle_t mainmenu_ui_window_handle_get(void)
 {
     return mainmenu_ui_window_handle;
 }
@@ -5995,8 +6757,12 @@ tig_font_handle_t mainmenu_ui_font(MainMenuFont font, MainMenuColor color)
     return mainmenu_ui_fonts_tbl[font][color];
 }
 
+// NOTE: Unreferenced in CE. The original's shop/charedit screens call it on
+// open (0x548BD5, 0x582845, 0x583819, 0x5850AB, 0x5883C5); CE refreshes its
+// button texts inline instead.
+//
 // 0x549960
-void sub_549960(void)
+void mainmenu_ui_button_texts_refresh(void)
 {
     int index;
 
@@ -6005,51 +6771,61 @@ void sub_549960(void)
     }
 }
 
+// Installs a return path over the current window: the caller's list of
+// window types goes on the stack above the entry already pushed for the
+// active window.
+//
+// NOTE: Unreferenced in CE. The original's charedit/shop/pregen screens build
+// their multi-window return paths with it (0x5818A4, 0x5834ED, 0x583B02,
+// 0x584BE6, 0x585E07); CE pushes and pops its stack explicitly instead.
+//
 // 0x549990
-void sub_549990(int* a1, int num)
+void mainmenu_ui_window_stack_set(int* a1, int num)
 {
     memcpy(&(mainmenu_ui_window_stack[1]), a1, sizeof(*a1) * num);
     mainmenu_ui_num_windows = num + 1;
 }
 
 // 0x549A40
-void sub_549A40(void)
+void mainmenu_ui_key_shortcuts_disable(void)
 {
-    dword_64C468++;
+    mainmenu_ui_key_shortcuts_disable_count++;
 }
 
 // 0x549A50
-void sub_549A50(void)
+void mainmenu_ui_key_shortcuts_enable(void)
 {
-    dword_64C468--;
+    mainmenu_ui_key_shortcuts_disable_count--;
 }
 
 // 0x549A60
-int sub_549A60(void)
+int mainmenu_ui_key_shortcuts_disable_count_get(void)
 {
-    return dword_64C468;
+    return mainmenu_ui_key_shortcuts_disable_count;
 }
 
 // 0x549A70
-void sub_549A70(void)
+void mainmenu_ui_female_chars_missing_clear(void)
 {
-    dword_5C3620 = false;
+    mainmenu_ui_female_chars_missing = false;
 }
 
 // 0x549A80
-void sub_549A80(void)
+void mainmenu_ui_female_chars_probe(void)
 {
     int64_t obj;
 
-    if (!dword_5C3620) {
-        obj = obj_pool_perm_lookup(obj_get_id(sub_4685A0(BP_VICTORIA_WARRINGTON)));
+    if (!mainmenu_ui_female_chars_missing) {
+        obj = obj_pool_perm_lookup(obj_get_id(proto_get_by_description(BP_VICTORIA_WARRINGTON)));
         if (obj != OBJ_HANDLE_NULL
             && tig_art_exists(obj_field_int32_get(obj, OBJ_F_CURRENT_AID)) == TIG_OK) {
-            dword_5C3620 = false;
-            mainmenu_ui_pregen_char_cnt = 13;
+            mainmenu_ui_female_chars_missing = false;
+            // UAP (0x549AE1, Race Mod): three more, from `ArcanumXRaces.dat`
+            // (descriptions 16079-16081).
+            mainmenu_ui_pregen_char_cnt = uap_race_mod_enabled() ? 16 : 13;
             mainmenu_ui_new_char_window_info.num_buttons = 10;
         } else {
-            dword_5C3620 = true;
+            mainmenu_ui_female_chars_missing = true;
         }
     }
 }

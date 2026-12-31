@@ -3,12 +3,15 @@
 #include <stdio.h>
 
 #include "game/effect.h"
+#include "game/feature.h"
 #include "game/item.h"
 #include "game/mes.h"
 #include "game/object.h"
+#include "game/portrait.h"
 #include "game/proto.h"
 #include "game/skill.h"
 #include "game/stat.h"
+#include "game/uap.h"
 
 #define FIRST_DESCRIPTION_ID 1000
 #define BACKGROUND_BLOCK_SIZE 10
@@ -363,7 +366,7 @@ void background_generate_inventory(int64_t obj)
 
         tok = strtok(str, " \t\n");
         while (tok != NULL) {
-            proto_obj = sub_4685A0(atoi(tok));
+            proto_obj = proto_get_by_description(atoi(tok));
             loc = obj_field_int64_get(obj, OBJ_F_LOCATION);
             if (object_create(proto_obj, loc, &item_obj)) {
                 // Mark item as identified.
@@ -377,6 +380,45 @@ void background_generate_inventory(int64_t obj)
             tok = strtok(NULL, " \t\n");
         }
     }
+}
+
+int background_educate_levels(int educator, int follower, bool uap, int* levels, int max)
+{
+    int count = 0;
+    int training;
+
+    if (!uap) {
+        // The original (0x4C29AE-0x4C29E6): only above Apprentice, from one
+        // above the follower's training up to one below the educator's.
+        if (educator <= TRAINING_APPRENTICE) {
+            return 0;
+        }
+        for (training = follower + 1; training < educator && count < max; training++) {
+            levels[count++] = training;
+        }
+        return count;
+    }
+
+    // UAP (0x4C29B1, 0x4C29CD, 0x4C29D0, 0x4C29E6): MasterEducator, ported as
+    // the patch has it. From Apprentice up; the follower's own training is set
+    // first, unchanged, and the loop repeats only while the next level equals
+    // the educator's, so a follower exactly one below is raised to equal the
+    // educator and one further below gains nothing. The patched instructions:
+    // `jle` -> `jl`, `inc` -> `nop`, `jge` -> `je`, `jl` -> `je`.
+    if (educator < TRAINING_APPRENTICE) {
+        return 0;
+    }
+    training = follower;
+    if (training == educator) {
+        return 0;
+    }
+    do {
+        if (count < max) {
+            levels[count++] = training;
+        }
+        training++;
+    } while (training == educator);
+    return count;
 }
 
 /**
@@ -394,9 +436,14 @@ void background_educate_followers(int64_t obj)
     int educator_training;
     int follower_training;
 
-    // Validate that the object is a PC with the "Educator" background.
+    // Validate that the object is a PC with the "Educator" background. CE
+    // (`uap master educator`; release 1, R1): UAP's optional MasterEducator
+    // add-on drops the background test (0x4C2982) - "educator background
+    // effect always on" - and changes the basic-skill pass below; the
+    // tech-skill pass it leaves as it is.
     if (obj_field_int32_get(obj, OBJ_F_TYPE) != OBJ_TYPE_PC
-        || background_get(obj) != BACKGROUND_EDUCATOR) {
+        || (background_get(obj) != BACKGROUND_EDUCATOR
+            && !feature_enabled(FEATURE_UAP_MASTER_EDUCATOR))) {
         return;
     }
 
@@ -405,17 +452,23 @@ void background_educate_followers(int64_t obj)
     // Update basic skills for all followers.
     for (skill = 0; skill < BASIC_SKILL_COUNT; skill++) {
         educator_training = basic_skill_training_get(obj, skill);
-        if (educator_training > TRAINING_APPRENTICE) {
-            node = followers.head;
-            while (node != NULL) {
-                // Increment follower training up to the educator's level.
-                follower_training = basic_skill_training_get(node->obj, skill) + 1;
-                while (follower_training < educator_training) {
-                    basic_skill_training_set(node->obj, skill, follower_training);
-                    follower_training++;
-                }
-                node = node->next;
+        node = followers.head;
+        while (node != NULL) {
+            // Increment follower training up to the educator's level.
+            int levels[TRAINING_COUNT + 1];
+            int count;
+            int index;
+
+            follower_training = basic_skill_training_get(node->obj, skill);
+            count = background_educate_levels(educator_training,
+                follower_training,
+                feature_enabled(FEATURE_UAP_MASTER_EDUCATOR),
+                levels,
+                TRAINING_COUNT + 1);
+            for (index = 0; index < count; index++) {
+                basic_skill_training_set(node->obj, skill, levels[index]);
             }
+            node = node->next;
         }
     }
 
@@ -487,6 +540,29 @@ bool background_get_items(char* dest, size_t size, int background)
 }
 
 /**
+ * The race part of a background prefix.
+ *
+ * CE: split out of `background_is_legal` (card RM1).
+ */
+static const char* background_race_specifier(int race)
+{
+    // UAP (0x4C2B90, Race Mod): backgrounds read the portrait table, so the
+    // three races use their own prefixes for backgrounds too.
+    if (uap_race_mod_enabled()) {
+        return portrait_race_specifier(race, true);
+    }
+
+    // FIX: the table has 8 races. A Dark Elf, Ogre or Orc PC, only from a
+    // save made with the Race Mod, read past it into the gender letters.
+    // The portrait table's parent races instead.
+    if (race >= (int)SDL_arraysize(background_race_specifiers)) {
+        return portrait_race_specifier(race, false);
+    }
+
+    return background_race_specifiers[race];
+}
+
+/**
  * Checks if a background is legal for a given PC based on race and gender.
  *
  * NOTE: This function looks very similar to `portrait_is_valid`, but the
@@ -507,7 +583,7 @@ bool background_is_legal(int64_t obj, char* str)
         // Construct the exact background prefix.
         snprintf(buffer, sizeof(buffer),
             "%s%c",
-            background_race_specifiers[race],
+            background_race_specifier(race),
             background_gender_specifiers[gender]);
 
         // Convert the condition string to uppercase for comparison.

@@ -3,6 +3,9 @@
 #include <math.h>
 #include <stdio.h>
 
+#include <SDL3/SDL_stdinc.h>
+
+#include "game/feature.h"
 #include "game/gamelib.h"
 #include "game/hrp.h"
 #include "game/location.h"
@@ -114,6 +117,8 @@ static tig_sound_handle_t gsound_play_sfx_at_loc_ex(int id, int loops, int64_t l
 static void gsound_scheme_stop(int fade_duration, int index);
 static void gsound_scheme_stop_all(int fade_duration);
 static void gsound_update(void);
+static int gsound_combat_shuffle_area_track(void);
+static void gsound_combat_shuffle_next(void);
 static void gsound_scheme_path(const char* name, char* buffer, size_t maxlen);
 static bool gsound_scheme_is_active(int scheme_idx, int* index_ptr);
 static void gsound_scheme_load(int scheme_idx);
@@ -339,6 +344,42 @@ static int64_t sound_maximum_radius[TIG_SOUND_SIZE_COUNT];
  */
 static int gsound_combat_music_active;
 
+// CE (`combat music shuffle`): the tracks a fight draws from, every music file
+// the stock schemes play plus `Interlude`. Not saved: a fight resumed from a
+// save is silent, as stock.
+static const char* gsound_combat_shuffle_tracks[] = {
+    "Arcanum",
+    "Caladon",
+    "Caladon_Catacombs",
+    "Cities",
+    "Dungeons",
+    "DwarvenMusic",
+    "Interlude",
+    "Isle_of_Despair",
+    "Kerghan",
+    "Mines",
+    "Qintara",
+    "Tarant",
+    "Tarant_Sewers",
+    "Towns",
+    "Tulla",
+    "Vendegoth",
+    "Villages",
+    "Void",
+    "Wilderness",
+};
+
+#define GSOUND_COMBAT_SHUFFLE_TRACKS ((int)(sizeof(gsound_combat_shuffle_tracks) / sizeof(*gsound_combat_shuffle_tracks)))
+
+// CE: whether `gsound_update` keeps a shuffled track playing, whether the
+// current track has been heard playing (tig starts a stream on its next tick,
+// so not playing before then is not finished), the track the area was playing
+// when the fight began and the track last played (-1: none).
+static bool gsound_combat_shuffle_on;
+static bool gsound_combat_shuffle_heard;
+static int gsound_combat_shuffle_area = -1;
+static int gsound_combat_shuffle_last = -1;
+
 /**
  * Cached Y-axis coordinate of gsound_origin_location.
  *
@@ -495,11 +536,15 @@ bool gsound_init(GameInitInfo* init_info)
         }
 
         // Small, maximum volume.
+        //
+        // FIX (porting bug #309): it is the small size's cap (0x41ad3a and
+        // 0x41ad41 store 0x5d55a0, the table's first slot); CE stored it as
+        // the medium cap, which key 22 then overwrote, and left small at 0.
         mes_file_entry.num = 12;
         if (mes_search(tmp_mes_file, &mes_file_entry)) {
-            sound_maximum_volume[TIG_SOUND_SIZE_MEDIUM] = atoi(mes_file_entry.str);
+            sound_maximum_volume[TIG_SOUND_SIZE_SMALL] = atoi(mes_file_entry.str);
         } else {
-            sound_maximum_volume[TIG_SOUND_SIZE_MEDIUM] = 40;
+            sound_maximum_volume[TIG_SOUND_SIZE_SMALL] = 40;
         }
 
         // Medium, minimum radius.
@@ -643,6 +688,8 @@ void gsound_reset(void)
     gsound_origin_x = 0;
     gsound_origin_y = 0;
     gsound_combat_music_active = false;
+    // CE (`combat music shuffle`): `gsound_stop_all` ends the track too.
+    gsound_combat_shuffle_on = false;
     gsound_lock_cnt = 0;
     gsound_stop_all(0);
 }
@@ -871,7 +918,10 @@ void gsound_calc_positional_params(int64_t x, int64_t y, int* volume_ptr, int* e
     // isometric projection mapping.
     dx = x - gsound_listener_x;
     dy = GSOUND_ISOMETRIC_Y_SCALE * (y - gsound_listener_y);
-    distance = (int64_t)sqrt((double)(dx * dx + dy * dy));
+    // FIX (porting bug #311): the distance is rounded to the nearest, from a
+    // float (0x41b4a4 fstp DWORD, 0x41b4ad frndint); CE truncated, so it
+    // could come out one short at the radius boundaries.
+    distance = (int64_t)lrintf((float)sqrt((double)(dx * dx + dy * dy)));
 
     // Absolute horizontal offset used for stereo panning.
     dx = x - gsound_listener_x;
@@ -935,8 +985,12 @@ void gsound_calc_positional_params(int64_t x, int64_t y, int* volume_ptr, int* e
         }
     }
 
+    // FIX (porting bug #310): the volume is scaled by the size's cap from
+    // soundparams.mes (0x41b507 loads it, 0x41b6e9-0x41b701 multiply and
+    // divide by 100); CE ignored the caps, so small and medium positional
+    // sounds played up to 100% instead of 40% and 70%.
     if (volume_ptr != NULL) {
-        *volume_ptr = volume;
+        *volume_ptr = sound_maximum_volume[size] * volume / 100;
     }
 
     if (extra_volume_ptr != NULL) {
@@ -1187,6 +1241,17 @@ void gsound_update(void)
     int volume;
     int extra_volume;
 
+    // CE (`combat music shuffle`): a finished combat track gives way to the
+    // next. A track that never started (sound locked) is retried.
+    if (gsound_combat_shuffle_on) {
+        if (tig_sound_is_playing(gsound_combat_music_handle)) {
+            gsound_combat_shuffle_heard = true;
+        } else if (gsound_combat_shuffle_heard || gsound_combat_music_handle == TIG_SOUND_HANDLE_INVALID) {
+            tig_sound_destroy(gsound_combat_music_handle);
+            gsound_combat_shuffle_next();
+        }
+    }
+
     hour = datetime_current_hour();
 
     for (type = 0; type < GSOUND_SCHEME_SLOTS; type++) {
@@ -1220,6 +1285,13 @@ void gsound_update(void)
 
                     // Fire and forget.
                     gsound_play_sfx_func(path, 1, volume, extra_volume, 0);
+
+                    // FIX (porting bug #312): one ambient sound per scheme per
+                    // tick; the rest of the scheme waits for the next tick
+                    // (0x41bcae-0x41bcb2 move to the next scheme after the
+                    // call); CE kept going, so ambience was denser and drew
+                    // more random numbers.
+                    break;
                 }
             } else if (sound->is_transition) {
                 // Transition song: monitor for completion and restore previous
@@ -1439,8 +1511,11 @@ Sound* gsound_scheme_parse_entry(SoundScheme* scheme, const char* path)
         return NULL;
     }
 
+    // FIX: a full scheme refuses the entry; the original frees the copy and
+    // then reads through its null sound (0x41bf99 jge 0x41c166, 0x41c16c),
+    // which would crash. Only mod data reaches 25 entries.
     if (scheme->count >= GSOUND_SCHEME_MAX_SOUNDS) {
-        // No more slots.
+        FREE(copy);
         return NULL;
     }
 
@@ -1480,12 +1555,14 @@ Sound* gsound_scheme_parse_entry(SoundScheme* scheme, const char* path)
             sound->song = true;
 
             // `/over`: play once and then restore the previous scheme.
+            //
+            // FIX (porting bug #314): `/over` takes precedence and skips the
+            // `/loop` test (0x41c130 sets it, 0x41c134 jumps past); CE tested
+            // both, so an entry with both looped and never played once.
             if (strstr(pch, "/over") != NULL) {
                 sound->is_transition = true;
-            }
-
-            // `/loop`: repeat indefinitely within the active hour window.
-            if (strstr(pch, "/loop") != NULL) {
+            } else if (strstr(pch, "/loop") != NULL) {
+                // `/loop`: repeat indefinitely within the active hour window.
                 sound->loop = true;
                 gsound_scheme_parse_param(pch, "/time:", &(sound->time_start), &(sound->time_end));
             }
@@ -1538,10 +1615,12 @@ Sound* gsound_scheme_parse_entry(SoundScheme* scheme, const char* path)
         sound->volume_max = GSOUND_VOLUME_MAX;
     }
 
+    // FIX (porting bug #313): an over-range left balance clamps to the
+    // maximum (0x41c235-0x41c23a), as the right does; CE set it to 0.
     if (sound->balance_left < 0) {
         sound->balance_left = 0;
     } else if (sound->balance_left > GSOUND_VOLUME_MAX) {
-        sound->balance_left = 0;
+        sound->balance_left = GSOUND_VOLUME_MAX;
     }
 
     if (sound->balance_right < 0) {
@@ -1720,6 +1799,15 @@ void gsound_start_combat_music(int64_t obj)
     char path[TIG_MAX_PATH];
     int type;
 
+    // CE (`uap no combat music`; release 1, R1): UAP's optional NoCombatMusic
+    // add-on writes `ret` over this function's first byte (0x41C4D0).
+    if (feature_enabled(FEATURE_UAP_NO_COMBAT_MUSIC)) {
+        if (!gsound_combat_music_active && obj != OBJ_HANDLE_NULL) {
+            tig_debug_printf("gsound: combat music off (uap no combat music)\n");
+        }
+        return;
+    }
+
     if (gsound_combat_music_active) {
         return;
     }
@@ -1741,6 +1829,14 @@ void gsound_start_combat_music(int64_t obj)
         }
     }
 
+    // CE (`combat music shuffle`): note the area's track before it stops.
+    gsound_combat_shuffle_on = feature_enabled(FEATURE_COMBAT_MUSIC_SHUFFLE);
+    if (gsound_combat_shuffle_on) {
+        gsound_combat_shuffle_area = gsound_combat_shuffle_area_track();
+        tig_debug_printf("gsound: combat shuffle skips the area's %s\n",
+            gsound_combat_shuffle_area >= 0 ? gsound_combat_shuffle_tracks[gsound_combat_shuffle_area] : "(none playing)");
+    }
+
     // Fade out any currently playing ambient/music scheme.
     gsound_scheme_stop_all(GSOUND_SCHEME_FADE_MS);
 
@@ -1749,7 +1845,14 @@ void gsound_start_combat_music(int64_t obj)
     // Play a randomly chosen tension stinger, then loop the main combat track.
     snprintf(path, sizeof(path), "sound\\music\\combat %d.mp3", random_between(1, GSOUND_COMBAT_MUSIC_TRACKS));
     gsound_combat_tension_handle = gsound_play_music_once(path, 0);
-    gsound_combat_music_handle = gsound_play_music_indefinitely("sound\\music\\combatmusic.mp3", 0);
+    if (gsound_combat_shuffle_on) {
+        // CE: the first track, alongside the sting as stock's loop is.
+        gsound_combat_shuffle_next();
+    } else {
+        gsound_combat_music_handle = gsound_play_music_indefinitely("sound\\music\\combatmusic.mp3", 0);
+    }
+    // CE (release 1, R1): say so, so a run can show music starting or not.
+    tig_debug_printf("gsound: combat music on (%s)\n", path);
 }
 
 /**
@@ -1780,9 +1883,95 @@ void gsound_stop_combat_music(int64_t obj)
     tig_sound_destroy(gsound_combat_music_handle);
 
     gsound_combat_music_active = false;
+    gsound_combat_shuffle_on = false;
 
     // Resume the scheme that was playing before combat started.
     gsound_play_scheme(gsound_pre_combat_scheme_idxs[0], gsound_pre_combat_scheme_idxs[1]);
+}
+
+// CE (`combat music shuffle`): the next track, `roll` taken modulo the tracks
+// left once `area` and `last` are skipped, so each is equally likely.
+int gsound_combat_shuffle_pick(int count, int area, int last, unsigned int roll)
+{
+    int candidates;
+    int index;
+
+    candidates = count;
+    if (area >= 0 && area < count) {
+        candidates--;
+    }
+    if (last >= 0 && last < count && last != area) {
+        candidates--;
+    }
+
+    // Every track excluded: repeat rather than fall silent.
+    if (candidates <= 0) {
+        return last >= 0 && last < count ? last : 0;
+    }
+
+    roll %= (unsigned int)candidates;
+    for (index = 0; index < count; index++) {
+        if (index != area && index != last) {
+            if (roll == 0) {
+                break;
+            }
+            roll--;
+        }
+    }
+
+    return index;
+}
+
+// CE (`combat music shuffle`): the shuffle track a stock scheme is playing as
+// its song, or -1.
+static int gsound_combat_shuffle_area_track(void)
+{
+    int type;
+    int idx;
+    Sound* sound;
+    const char* name;
+    int track;
+    char file[TIG_MAX_PATH];
+
+    for (type = 0; type < GSOUND_SCHEME_SLOTS; type++) {
+        for (idx = 0; idx < gsound_active_schemes[type].count; idx++) {
+            sound = &(gsound_active_schemes[type].sounds[idx]);
+            if (sound->song && tig_sound_is_playing(sound->sound_handle)) {
+                name = strrchr(sound->path, '\\');
+                name = name != NULL ? name + 1 : sound->path;
+                for (track = 0; track < GSOUND_COMBAT_SHUFFLE_TRACKS; track++) {
+                    snprintf(file, sizeof(file), "%s.mp3", gsound_combat_shuffle_tracks[track]);
+                    if (tig_strcasecmp(name, file) == 0) {
+                        return track;
+                    }
+                }
+            }
+        }
+    }
+
+    return -1;
+}
+
+// CE (`combat music shuffle`): starts the next track, played once.
+static void gsound_combat_shuffle_next(void)
+{
+    char path[TIG_MAX_PATH];
+    int track;
+
+    // Not `random_between`: a draw timed by the music would move the game's
+    // random sequence mid-fight, and replays with it.
+    track = gsound_combat_shuffle_pick(GSOUND_COMBAT_SHUFFLE_TRACKS,
+        gsound_combat_shuffle_area,
+        gsound_combat_shuffle_last,
+        SDL_rand_bits());
+    snprintf(path, sizeof(path), "sound\\music\\%s.mp3", gsound_combat_shuffle_tracks[track]);
+    gsound_combat_music_handle = gsound_play_music_once(path, 0);
+    gsound_combat_shuffle_heard = false;
+    gsound_combat_shuffle_last = track;
+
+    if (gsound_combat_music_handle != TIG_SOUND_HANDLE_INVALID) {
+        tig_debug_printf("gsound: combat track %s\n", path);
+    }
 }
 
 /**

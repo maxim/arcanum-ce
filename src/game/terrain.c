@@ -23,31 +23,31 @@ typedef struct TerrainHeader {
 // Serializeable.
 static_assert(sizeof(TerrainHeader) == 0x20, "wrong size");
 
-static void sub_4E80C0(int a1, int a2, TigVideoBuffer* vb, TigRect* rect);
-static void sub_4E88C0(int64_t sec, uint16_t tid, void (*callback)(uint64_t sec));
+static void terrain_editor_render(int a1, int a2, TigVideoBuffer* vb, TigRect* rect);
+static void terrain_tid_set(int64_t sec, uint16_t tid, void (*callback)(uint64_t sec));
 static const char* terrain_base_name(int terrain_type);
 static int terrain_match_base_name(const char* base_name);
 static void terrain_color(int terrain_type, int* red, int* green, int* blue);
-static void sub_4E8CE0(int a1, int a2, int a3, int a4, uint16_t* value);
-static int sub_4E8D60(int a1, int a2, int a3);
-static int64_t sub_4E8E60(int a1);
+static void terrain_tid_pack(int a1, int a2, int a3, int a4, uint16_t* value);
+static uint16_t terrain_tid_random(int base, int from, int transition);
+static int64_t terrain_sec_file_num(int a1);
 static bool terrain_init_types(void);
-static bool sub_4E8F40(void);
+static bool terrain_scan_types(void);
 static bool terrain_init_transitions(void);
 static bool terrain_parse_transition(char* str, int* from_terrain_type, int* to_terrain_type);
-static bool sub_4E92B0(int from, int to, bool* transitions, int* a4);
-static bool sub_4E9310(int* a1, int a2, int a3, bool* transitions);
-static uint16_t sub_4E93A0(int from, int to);
-static bool sub_4E93E0(int from, int to);
-static int sub_4E9410(int64_t a1);
-static void sub_4E9470(void* dst, uint16_t* src);
-static void sub_4E9490(void* dst, void* src, int size);
-static uint16_t* sub_4E9540(int64_t a1);
-static bool sub_4E9580(TigFile* stream);
-static bool sub_4E9680(TigFile* stream);
+static bool terrain_transition_find_route(int from, int to, bool* transitions, int* a4);
+static bool terrain_transition_route_dfs(int* a1, int a2, int a3, bool* transitions);
+static uint16_t terrain_transition_tid(int from, int to);
+static bool terrain_transition_is_valid(int from, int to);
+static int terrain_row_cache_load(int64_t a1);
+static void terrain_row_decompress(void* dst, uint16_t* src);
+static void terrain_row_inflate(void* dst, void* src, int size);
+static uint16_t* terrain_row_find(int64_t a1);
+static bool terrain_load(TigFile* stream);
+static bool terrain_save(TigFile* stream);
 
 // 0x5B9968
-static int64_t qword_5B9968[] = {
+static int64_t terrain_transition_codes[] = {
     -1,
     1,
     (2 << 26) | 1,
@@ -66,6 +66,13 @@ static int64_t qword_5B9968[] = {
     -1,
 };
 
+// NOTE: Unreferenced, so it keeps its placeholder name. Nothing in CE reads it,
+// and 0x5B99E8 has no references in the original either, so no code ever gave
+// the values a meaning. The contents (1, 3, 2, 6, 4, 12, 8, 9) are corner-mask
+// bit pairs of the same family terrain_transition_codes is indexed by, which
+// suggests an abandoned second path through the transition lookup - but that is
+// inference, and a name would state it as fact.
+//
 // 0x5B99E8
 static int dword_5B99E8[] = {
     1,
@@ -79,16 +86,22 @@ static int dword_5B99E8[] = {
 };
 
 // 0x603748
-static int dword_603748[TERRAIN_TYPE_MAX];
+static int terrain_sector_count[TERRAIN_TYPE_MAX];
 
 // 0x6037C8
 static char terrain_save_path[TIG_MAX_PATH];
 
 // 0x6038CC
-static int dword_6038CC;
+// A four-slot round-robin cache of decompressed terrain rows, spread over
+// three globals: this is the next slot to evict, `terrain_row_cache` holds the
+// rows and `terrain_row_cache_key` the y each slot currently holds.
+// `terrain_row_cache_load` fills a slot and advances `(slot + 1) % 4`; `terrain_tid_get` scans
+// the four keys for a hit and reads `terrain_row_cache[idx][x]`. Decompressing
+// a row is what this avoids - see the "Error decompressing terrain data" path.
+static int terrain_row_cache_next;
 
 // 0x6038D0
-static int16_t* dword_6038D0[4];
+static int16_t* terrain_row_cache[4];
 
 // 0x6038E0
 static bool terrain_editor;
@@ -97,10 +110,10 @@ static bool terrain_editor;
 static char terrain_base_path[TIG_MAX_PATH];
 
 // 0x6039E8
-static int* dword_6039E8;
+static int* terrain_transitions;
 
 // 0x6039EC
-static uint16_t* dword_6039EC;
+static uint16_t* terrain_tiles;
 
 // 0x6039F0
 static TerrainHeader terrain_header;
@@ -109,19 +122,23 @@ static TerrainHeader terrain_header;
 static bool terrain_modified;
 
 // 0x603A14
-static int dword_603A14;
+static int terrain_type_count;
 
 // 0x603A18
-static int dword_603A18;
+static int terrain_tiles_size;
 
 // 0x603A1C
 static mes_file_handle_t terrain_mes_file;
 
 // 0x603A20
-static int dword_603A20[TERRAIN_TYPE_MAX];
+// Bit 0 set means the terrain type blocks movement, and it comes from the
+// data rather than from code: `terrain_init_types` marks the type when its
+// `terrain.mes` name contains the marker "/b". `terrain_is_blocked` tests both
+// of a sector's two types against it.
+static int terrain_type_blocking[TERRAIN_TYPE_MAX];
 
 // 0x603AA0
-static int64_t qword_603AA0[4];
+static int64_t terrain_row_cache_key[4];
 
 // 0x4E7B00
 bool terrain_init(GameInitInfo* init_info)
@@ -134,7 +151,7 @@ bool terrain_init(GameInitInfo* init_info)
         return false;
     }
 
-    if (!sub_4E8F40()) {
+    if (!terrain_scan_types()) {
         return false;
     }
 
@@ -155,9 +172,9 @@ void terrain_reset(void)
 // 0x4E7B60
 void terrain_exit(void)
 {
-    if (dword_6039E8 != NULL) {
-        FREE(dword_6039E8);
-        dword_6039E8 = NULL;
+    if (terrain_transitions != NULL) {
+        FREE(terrain_transitions);
+        terrain_transitions = NULL;
     }
 
     mes_unload(terrain_mes_file);
@@ -176,11 +193,11 @@ bool terrain_map_new(MapNewInfo* new_map_info)
     terrain_header.height = new_map_info->height;
     terrain_header.base_terrain_type = new_map_info->base_terrain_type;
 
-    dword_603A18 = sizeof(uint16_t) * (int)terrain_header.width * (int)terrain_header.height;
-    dword_6039EC = (uint16_t*)MALLOC(dword_603A18);
+    terrain_tiles_size = sizeof(uint16_t) * (int)terrain_header.width * (int)terrain_header.height;
+    terrain_tiles = (uint16_t*)MALLOC(terrain_tiles_size);
 
     for (index = 0; index < terrain_header.height * terrain_header.width; index++) {
-        dword_6039EC[index] = sub_4E8D60(new_map_info->base_terrain_type, new_map_info->base_terrain_type, 15);
+        terrain_tiles[index] = terrain_tid_random(new_map_info->base_terrain_type, new_map_info->base_terrain_type, 15);
     }
 
     snprintf(terrain_base_path, sizeof(terrain_base_path), "%s\\terrain.tdf", new_map_info->base_path);
@@ -229,28 +246,39 @@ bool terrain_open(const char* base_path, const char* save_path)
         return false;
     }
 
-    dword_603A18 = tig_file_filelength(stream) - sizeof(terrain_header);
+    // FIX: the dimensions size the row cache and, in the editor, the tile
+    // array; only the version was checked, so a header claiming a huge or
+    // negative map allocated accordingly (review 2026-10-22, finding 4).
+    // 32768 a side keeps the tile count inside an `int`.
+    if (terrain_header.width <= 0 || terrain_header.height <= 0
+        || terrain_header.width > 32768 || terrain_header.height > 32768) {
+        tig_debug_println("Implausible terrain dimensions");
+        tig_file_fclose(stream);
+        return false;
+    }
+
+    terrain_tiles_size = tig_file_filelength(stream) - sizeof(terrain_header);
 
     if ((terrain_header.flags & 0x1) != 0) {
         if (terrain_editor) {
             v1 = true;
-            dword_603A18 = sizeof(int16_t) * (int)terrain_header.width * (int)terrain_header.height;
+            terrain_tiles_size = sizeof(int16_t) * (int)terrain_header.width * (int)terrain_header.height;
         } else {
             int index;
 
             for (index = 0; index < 4; index++) {
-                dword_6038D0[index] = (int16_t*)MALLOC(sizeof(int16_t) * terrain_header.width);
-                qword_603AA0[index] = -1;
+                terrain_row_cache[index] = (int16_t*)MALLOC(sizeof(int16_t) * terrain_header.width);
+                terrain_row_cache_key[index] = -1;
             }
 
-            dword_6038CC = 0;
+            terrain_row_cache_next = 0;
         }
     }
 
-    dword_6039EC = (uint16_t*)MALLOC(dword_603A18);
+    terrain_tiles = (uint16_t*)MALLOC(terrain_tiles_size);
 
     if (v1) {
-        if (!sub_4E9580(stream)) {
+        if (!terrain_load(stream)) {
             tig_debug_println("Unable to decompress terrain data");
             tig_file_fclose(stream);
             return false;
@@ -258,7 +286,7 @@ bool terrain_open(const char* base_path, const char* save_path)
 
         terrain_header.flags &= ~0x1;
     } else {
-        if (tig_file_fread(dword_6039EC, dword_603A18, 1, stream) != 1) {
+        if (tig_file_fread(terrain_tiles, terrain_tiles_size, 1, stream) != 1) {
             tig_debug_println("Unable to read terrain data");
             tig_file_fclose(stream);
             return false;
@@ -277,13 +305,16 @@ void terrain_map_close(void)
 
     if ((terrain_header.flags & 0x1) != 0) {
         for (index = 0; index < 4; index++) {
-            FREE(dword_6038D0[index]);
+            FREE(terrain_row_cache[index]);
+            // FIX (porting bug #189): the freed row is forgotten (0x4E7E9B
+            // stores 0 after the free); CE left the pointer dangling.
+            terrain_row_cache[index] = NULL;
         }
     }
 
-    if (dword_6039EC != NULL) {
-        FREE(dword_6039EC);
-        dword_6039EC = NULL;
+    if (terrain_tiles != NULL) {
+        FREE(terrain_tiles);
+        terrain_tiles = NULL;
     }
 
     memset(&terrain_header, 0, sizeof(terrain_header));
@@ -293,7 +324,7 @@ void terrain_map_close(void)
 }
 
 // 0x4E7EF0
-void sub_4E7EF0(void)
+void terrain_reload(void)
 {
     char drive[COMPAT_MAX_DRIVE];
     char dir[COMPAT_MAX_DIR];
@@ -309,7 +340,7 @@ void sub_4E7EF0(void)
 }
 
 // 0x4E7F90
-bool sub_4E7F90(void)
+bool terrain_editor_dump_bmp(void)
 {
     TigVideoBufferCreateInfo vb_create_info;
     TigVideoBuffer* vb;
@@ -328,7 +359,7 @@ bool sub_4E7F90(void)
     }
 
     vb_create_info.flags = TIG_VIDEO_BUFFER_CREATE_SYSTEM_MEMORY;
-    vb_create_info.width = (int)terrain_header.width; // TODO: Check casts.
+    vb_create_info.width = (int)terrain_header.width; // NOTE: Verified against 0x4E7FBE-0x4E7FD1 - original loads the low 32 bits of the 64-bit width/height; (int) cast is faithful.
     vb_create_info.height = (int)terrain_header.height;
     vb_create_info.background_color = 0;
     if (tig_video_buffer_create(&vb_create_info, &vb) != TIG_OK) {
@@ -337,18 +368,37 @@ bool sub_4E7F90(void)
 
     rect.x = 0;
     rect.y = 0;
-    rect.width = (int)terrain_header.width; // TODO: Check casts.
+    rect.width = (int)terrain_header.width; // NOTE: Verified against 0x4E7FCD/0x4E7FD5 - same int64->int32 truncation as above.
     rect.height = (int)terrain_header.height;
-    sub_4E80C0(0, 0, vb, &rect);
+    terrain_editor_render(0, 0, vb, &rect);
 
     vb_to_bmp_info.flags = 0;
     vb_to_bmp_info.video_buffer = vb;
     compat_splitpath(terrain_base_path, drive, dir, fname, NULL);
-    // NOTE: Original is slightly different and looks wrong.
-    compat_makepath(vb_to_bmp_info.path, drive, dir, fname, "bmp");
+
+    // FIX: Was `compat_makepath(path, drive, dir, fname, "bmp")`.
+    //
+    // The original drops the trailing separator from `dir` and then passes the
+    // result in the *fname* slot with no dir at all (0x4E7FE9-0x4E8003):
+    //
+    //     FUN_0058A3B0(terrain_base_path, drive, dir, fname, 0)   ; _splitpath
+    //     ... inline strlen over `dir` ...
+    //     dir[~len - 2] = '\0'                                    ; strlen - 1
+    //     FUN_0058B67B(path, drive, 0, dir, 0x5B9AD0)             ; _makepath, "bmp"
+    //
+    // `terrain_base_path` is always "<base>\\terrain.tdf" (the only two writers
+    // are the `snprintf`s above), so `dir` is "<base>\\" and the original writes
+    // the dump to **<base>.bmp**, a sibling of the terrain directory. Passing
+    // `dir` and `fname` through unchanged wrote <base>\terrain.bmp instead.
+    //
+    // Unexercised either way: everything here is behind `terrain_editor`, and
+    // `main.c` sets `game_init_info.editor = false`. `terrain_editor_render`, which fills
+    // the buffer being dumped, is still marked incomplete.
+    dir[strlen(dir) - 1] = '\0';
+    compat_makepath(vb_to_bmp_info.path, drive, NULL, dir, "bmp");
     vb_to_bmp_info.rect = NULL;
     if (tig_video_buffer_save_to_bmp(&vb_to_bmp_info) != TIG_OK) {
-        // FIXME: Leaking `vb`.
+        // NOTE: Verified against 0x4E8096-0x4E809E - original leaks vb on save failure; transcription faithful.
         return false;
     }
 
@@ -358,7 +408,11 @@ bool sub_4E7F90(void)
 }
 
 // 0x4E80C0
-void sub_4E80C0(int a1, int a2, TigVideoBuffer* vb, TigRect* rect)
+// NOTE: Incomplete transcription - the original has a real body here (it
+// renders the terrain bitmap into the video buffer for the editor dump).
+// Never exercised: everything calling this is behind `terrain_editor`, and
+// main.c sets editor = false.
+void terrain_editor_render(int a1, int a2, TigVideoBuffer* vb, TigRect* rect)
 {
     // TODO: Incomplete.
 }
@@ -375,46 +429,43 @@ void terrain_sector_path(int64_t sector_id, char* path)
     const char* to;
     const char* from;
 
-    tid = sub_4E87F0(sector_id);
-    base = sub_4E8DC0(tid);
+    tid = terrain_tid_get(sector_id);
+    base = terrain_tid_base(tid);
 
-    if (base < 0 || base >= dword_603A14) {
+    if (base < 0 || base >= terrain_type_count) {
         tig_debug_printf("Error: Invalid base in terrain_sector_path\n  tid: %d  base: %d\n", tid, base);
     }
 
-    v1 = sub_4E8DD0(tid);
-    v2 = sub_4E8DE0(tid);
+    v1 = terrain_tid_from(tid);
+    v2 = terrain_tid_transition(tid);
     if (base == v1 || v2 == 0) {
-        v3 = sub_4E8DF0(tid);
-        v4 = sub_4E8E60(v3);
+        v3 = terrain_tid_tile(tid);
+        v4 = terrain_sec_file_num(v3);
 
         to = terrain_base_name(base);
         if (to == NULL) {
             tig_debug_printf("Error: terrain_base_name failed in terrain_sector_path\n  tid: %d  base: $d\n", tid);
         }
 
-        strcpy(path, "terrain\\");
-        strcat(path, to);
+        // FIX: bounded writes; every caller passes a TIG_MAX_PATH buffer, and
+        // the terrain names come from terrain.mes (review 2026-10-22,
+        // finding 5).
+        snprintf(path, TIG_MAX_PATH, "terrain\\%s", to);
     } else {
-        v4 = qword_5B9968[v2];
+        v4 = terrain_transition_codes[v2];
         if (v4 != -1) {
             from = terrain_base_name(base);
             to = terrain_base_name(v1);
         } else {
             from = terrain_base_name(v1);
             to = terrain_base_name(base);
-            v4 = qword_5B9968[15 - v2];
+            v4 = terrain_transition_codes[15 - v2];
         }
 
-        strcpy(path, "terrain\\");
-        strcat(path, from);
-        strcat(path, " to ");
-        strcat(path, to);
+        snprintf(path, TIG_MAX_PATH, "terrain\\%s to %s", from, to);
     }
 
-    strcat(path, "\\");
-    SDL_lltoa(v4, &(path[strlen(path)]), 10);
-    strcat(path, ".sec");
+    snprintf(path + strlen(path), TIG_MAX_PATH - strlen(path), "\\%lld.sec", (long long)v4);
 }
 
 // 0x4E86F0
@@ -426,7 +477,7 @@ void terrain_fill(Sector* sector)
     tig_art_tile_id_create(7, 7, 15, 0, 0, 0, 0, 0, &art_id);
 
     for (index = 0; index < 4096; index++) {
-        sector->tiles.art_ids[index] = sub_4D7480(art_id, 7, 0, 15);
+        sector->tiles.art_ids[index] = tile_variant_art_id_get(art_id, 7, 0, 15);
     }
 }
 
@@ -449,12 +500,12 @@ bool terrain_flush(void)
         hdr = terrain_header;
         hdr.flags = terrain_header.flags | 0x1;
         if (tig_file_fwrite(&hdr, sizeof(hdr), 1, stream) != 1) {
-            // FIXME: Leaks `stream`.
+            // NOTE: Verified against 0x4E87AA-0x4E87B7 - original leaks the stream on fwrite failure; transcription faithful.
             return false;
         }
 
-        if (!sub_4E9680(stream)) {
-            // FIXME: Leaks `stream`.
+        if (!terrain_save(stream)) {
+            // NOTE: Verified against 0x4E87C1-0x4E87C9 - original leaks the stream when terrain_save fails; transcription faithful.
             return false;
         }
 
@@ -466,7 +517,7 @@ bool terrain_flush(void)
 }
 
 // 0x4E87F0
-uint16_t sub_4E87F0(int64_t sec)
+uint16_t terrain_tid_get(int64_t sec)
 {
     int idx;
     int64_t x;
@@ -482,24 +533,24 @@ uint16_t sub_4E87F0(int64_t sec)
     }
 
     if ((terrain_header.flags & 0x1) == 0) {
-        return dword_6039EC[x + y * terrain_header.width];
+        return terrain_tiles[x + y * terrain_header.width];
     }
 
     for (idx = 0; idx < 4; idx++) {
-        if (qword_603AA0[idx] == y) {
+        if (terrain_row_cache_key[idx] == y) {
             break;
         }
     }
 
     if (idx == 4) {
-        idx = sub_4E9410(y);
+        idx = terrain_row_cache_load(y);
     }
 
-    return dword_6038D0[idx][x];
+    return terrain_row_cache[idx][x];
 }
 
 // 0x4E88C0
-void sub_4E88C0(int64_t sec, uint16_t tid, void (*callback)(uint64_t sec))
+void terrain_tid_set(int64_t sec, uint16_t tid, void (*callback)(uint64_t sec))
 {
     int x;
     int y;
@@ -507,7 +558,7 @@ void sub_4E88C0(int64_t sec, uint16_t tid, void (*callback)(uint64_t sec))
     x = (int)SECTOR_X(sec);
     y = (int)SECTOR_Y(sec);
 
-    dword_6039EC[terrain_header.width * y + x] = tid;
+    terrain_tiles[terrain_header.width * y + x] = tid;
 
     if (callback != NULL) {
         callback(sec);
@@ -521,7 +572,7 @@ const char* terrain_base_name(int terrain_type)
 {
     MesFileEntry mes_file_entry;
 
-    if (terrain_type >= 0 && terrain_type < dword_603A14) {
+    if (terrain_type >= 0 && terrain_type < terrain_type_count) {
         mes_file_entry.num = terrain_type;
 
         if (mes_search(terrain_mes_file, &mes_file_entry)) {
@@ -540,7 +591,7 @@ int terrain_match_base_name(const char* base_name)
     mes_file_entry.num = 0;
     if (mes_search(terrain_mes_file, &mes_file_entry)) {
         do {
-            if (SDL_strcasecmp(base_name, mes_file_entry.str) == 0) {
+            if (tig_strcasecmp(base_name, mes_file_entry.str) == 0) {
                 return mes_file_entry.num;
             }
         } while (mes_find_next(terrain_mes_file, &mes_file_entry));
@@ -560,7 +611,7 @@ void terrain_color(int terrain_type, int* red, int* green, int* blue)
     *green = 0;
     *blue = 0;
 
-    if (terrain_type >= 0 && terrain_type < dword_603A14) {
+    if (terrain_type >= 0 && terrain_type < terrain_type_count) {
         mes_file_entry.num = terrain_type + FIRST_TERRAIN_COLOR_ID;
         if (mes_search(terrain_mes_file, &mes_file_entry)) {
             strcpy(buffer, mes_file_entry.str);
@@ -584,43 +635,70 @@ void terrain_color(int terrain_type, int* red, int* green, int* blue)
 }
 
 // 0x4E8CE0
-void sub_4E8CE0(int a1, int a2, int a3, int a4, uint16_t* value)
+void terrain_tid_pack(int a1, int a2, int a3, int a4, uint16_t* value)
 {
     a1 = SDL_clamp(a1, 0, 31);
     a2 = SDL_clamp(a2, 0, 31);
     a3 = SDL_clamp(a3, 0, 15);
     a4 = SDL_clamp(a4, 0, 3);
 
-    // TODO: Check.
-    *value = (uint16_t)(a4 | (a3 << 2) | (a2 << 4) | (a1 << 11));
+    // FIX (porting bug #187): the "from" type sits at bit 6 (0x4E8D45
+    // `shl 5; or; shl 4; or; shl 2; or` = a1<<11 | a2<<6 | a3<<2 | a4), where
+    // terrain_tid_from reads it; CE packed it at bit 4, over the transition.
+    *value = (uint16_t)(a4 | (a3 << 2) | (a2 << 6) | (a1 << 11));
 }
 
 // 0x4E8D60
-int sub_4E8D60(int a1, int a2, int a3)
+uint16_t terrain_tid_random(int base, int from, int transition)
 {
-    // TODO: Incomplete.
+    uint16_t value;
+    int tile;
+
+    // Transcribed from the original: with no transition the "from" side is
+    // the base itself, and with the all-transitions code 15 the base stands
+    // in for the from side; a real transition between two different types
+    // skips the random variant and packs the endpoints directly.
+    tile = 0;
+    if (transition == 0) {
+        base = from;
+    } else if (transition == 15) {
+        from = base;
+    } else if (base != from) {
+        terrain_tid_pack(base, from, transition, 0, &value);
+        return value;
+    }
+
+    if (terrain_sector_count[base] > 1) {
+        tile = random_between(0, terrain_sector_count[base] - 1);
+    }
+
+    // FIX (porting bug #188): the random variant is packed with NO
+    // transition (0x4E8D91 `xor edi,edi` before the pack at 0x4E8DAC); CE
+    // passed the caller's code through, 15 for the editor's new map.
+    terrain_tid_pack(base, from, 0, tile, &value);
+    return value;
 }
 
 // 0x4E8DC0
-int sub_4E8DC0(uint16_t a1)
+int terrain_tid_base(uint16_t a1)
 {
     return (a1 >> 11) & 0x1F;
 }
 
 // 0x4E8DD0
-int sub_4E8DD0(uint16_t a1)
+int terrain_tid_from(uint16_t a1)
 {
     return (a1 >> 6) & 0x1F;
 }
 
 // 0x4E8DE0
-int sub_4E8DE0(uint16_t a1)
+int terrain_tid_transition(uint16_t a1)
 {
     return (a1 >> 2) & 0xF;
 }
 
 // 0x4E8DF0
-int sub_4E8DF0(uint16_t a1)
+int terrain_tid_tile(uint16_t a1)
 {
     return a1 & 3;
 }
@@ -630,16 +708,16 @@ bool terrain_is_blocked(int64_t sec)
 {
     uint16_t v1;
 
-    v1 = sub_4E87F0(sec);
+    v1 = terrain_tid_get(sec);
     if (v1 == 0xFFFF) {
         return true;
     }
 
-    if ((dword_603A20[sub_4E8DC0(v1)] & 1) != 0) {
+    if ((terrain_type_blocking[terrain_tid_base(v1)] & 1) != 0) {
         return true;
     }
 
-    if ((dword_603A20[sub_4E8DD0(v1)] & 1) != 0) {
+    if ((terrain_type_blocking[terrain_tid_from(v1)] & 1) != 0) {
         return true;
     }
 
@@ -647,9 +725,12 @@ bool terrain_is_blocked(int64_t sec)
 }
 
 // 0x4E8E60
-int64_t sub_4E8E60(int a1)
+int64_t terrain_sec_file_num(int a1)
 {
-    // TODO: Check.
+    // The parity formula is the original's: 0x4E8E60 masks the index with
+    // 0x80000001, so it keeps bit 0 and shifts the halved index into bit 26.
+    // The shipped .sec names agree - base terrains are numbered
+    // 0, 1, 67108864, 67108865 for tiles 0..3.
     int64_t v1 = a1;
     return (v1 % 2) | ((v1 / 2) << 26);
 }
@@ -669,7 +750,7 @@ bool terrain_init_types(void)
 
         pch = strstr(mes_file_entry.str, "/b");
         if (pch != NULL) {
-            dword_603A20[index] = 1;
+            terrain_type_blocking[index] = 1;
 
             do {
                 pch--;
@@ -683,7 +764,7 @@ bool terrain_init_types(void)
 }
 
 // 0x4E8F40
-bool sub_4E8F40(void)
+bool terrain_scan_types(void)
 {
     MesFileEntry msg;
     char path[TIG_MAX_PATH];
@@ -700,14 +781,14 @@ bool sub_4E8F40(void)
             strcpy(path, "terrain\\");
             strcat(path, msg.str);
             strcat(path, "\\");
-            SDL_lltoa(sub_4E8E60(k), path + strlen(path), 10);
+            SDL_lltoa(terrain_sec_file_num(k), path + strlen(path), 10);
             strcat(path, ".sec");
 
             if (!tig_file_exists(path, NULL)) {
                 break;
             }
 
-            dword_603748[index]++;
+            terrain_sector_count[index]++;
         }
 
         if (k == 0 && index == 0) {
@@ -719,7 +800,7 @@ bool sub_4E8F40(void)
         return false;
     }
 
-    dword_603A14 = index;
+    terrain_type_count = index;
 
     return true;
 }
@@ -740,7 +821,7 @@ bool terrain_init_transitions(void)
         return false;
     }
 
-    transition_count = dword_603A14 * dword_603A14;
+    transition_count = terrain_type_count * terrain_type_count;
     transitions = (bool*)MALLOC(sizeof(*transitions) * transition_count);
     for (index = 0; index < transition_count; index++) {
         transitions[index] = false;
@@ -752,20 +833,20 @@ bool terrain_init_transitions(void)
             return false;
         }
 
-        transitions[to + from * dword_603A14] = true;
-        transitions[from + to * dword_603A14] = true;
+        transitions[to + from * terrain_type_count] = true;
+        transitions[from + to * terrain_type_count] = true;
     } while (mes_find_next(terrain_mes_file, &mes_file_entry));
 
-    dword_6039E8 = (int*)MALLOC(sizeof(*dword_6039E8) * transition_count);
+    terrain_transitions = (int*)MALLOC(sizeof(*terrain_transitions) * transition_count);
 
-    for (from = 0; from < dword_603A14; from++) {
-        for (to = 0; to < dword_603A14; to++) {
-            if (!sub_4E92B0(from, to, transitions, &v1)) {
+    for (from = 0; from < terrain_type_count; from++) {
+        for (to = 0; to < terrain_type_count; to++) {
+            if (!terrain_transition_find_route(from, to, transitions, &v1)) {
                 FREE(transitions);
                 return false;
             }
 
-            dword_6039E8[to + from * dword_603A14] = v1;
+            terrain_transitions[to + from * terrain_type_count] = v1;
         }
     }
 
@@ -789,7 +870,7 @@ bool terrain_parse_transition(char* str, int* from_terrain_type, int* to_terrain
 
     from = terrain_match_base_name(str);
     if (from == -1) {
-        // FIXME: `str` not restored to previous state.
+        // NOTE: Verified against 0x4E925E/0x4E9270 - original returns false from the from==-1 path without restoring *pch; transcription faithful.
         return false;
     }
 
@@ -807,7 +888,7 @@ bool terrain_parse_transition(char* str, int* from_terrain_type, int* to_terrain
 }
 
 // 0x4E92B0
-bool sub_4E92B0(int from, int to, bool* transitions, int* a4)
+bool terrain_transition_find_route(int from, int to, bool* transitions, int* a4)
 {
     int* v1;
     bool result;
@@ -817,10 +898,10 @@ bool sub_4E92B0(int from, int to, bool* transitions, int* a4)
         return true;
     }
 
-    v1 = (int*)MALLOC(sizeof(*v1) * dword_603A14);
+    v1 = (int*)MALLOC(sizeof(*v1) * terrain_type_count);
     v1[0] = from;
 
-    result = sub_4E9310(v1, 0, to, transitions);
+    result = terrain_transition_route_dfs(v1, 0, to, transitions);
 
     *a4 = v1[1];
     FREE(v1);
@@ -829,14 +910,14 @@ bool sub_4E92B0(int from, int to, bool* transitions, int* a4)
 }
 
 // 0x4E9310
-bool sub_4E9310(int* a1, int a2, int a3, bool* transitions)
+bool terrain_transition_route_dfs(int* a1, int a2, int a3, bool* transitions)
 {
     int v4;
     int v6;
     int v7;
 
     v6 = 0;
-    for (v4 = 0; v4 < dword_603A14; v4++) {
+    for (v4 = 0; v4 < terrain_type_count; v4++) {
         if (transitions[v6 + a1[a2]]) {
             for (v7 = 0; v7 <= a2; v7++) {
                 if (v4 == a1[v7]) {
@@ -850,59 +931,59 @@ bool sub_4E9310(int* a1, int a2, int a3, bool* transitions)
                     return true;
                 }
 
-                if (sub_4E9310(a1, a2 + 1, a3, transitions)) {
+                if (terrain_transition_route_dfs(a1, a2 + 1, a3, transitions)) {
                     return true;
                 }
             }
         }
-        v6 += dword_603A14;
+        v6 += terrain_type_count;
     }
 
     return false;
 }
 
 // 0x4E93A0
-uint16_t sub_4E93A0(int from, int to)
+uint16_t terrain_transition_tid(int from, int to)
 {
     uint16_t value;
     int v1;
 
-    v1 = dword_6039E8[to + from * dword_603A14];
-    sub_4E8CE0(v1, v1, 15, 0, &value);
+    v1 = terrain_transitions[to + from * terrain_type_count];
+    terrain_tid_pack(v1, v1, 15, 0, &value);
 
     return value;
 }
 
 // 0x4E93E0
-bool sub_4E93E0(int from, int to)
+bool terrain_transition_is_valid(int from, int to)
 {
     int terrain_type;
 
-    terrain_type = sub_4E8DC0(sub_4E93A0(from, to));
+    terrain_type = terrain_tid_base(terrain_transition_tid(from, to));
     return terrain_type == from || terrain_type == to;
 }
 
 // 0x4E9410
-int sub_4E9410(int64_t a1)
+int terrain_row_cache_load(int64_t a1)
 {
     int slot;
 
-    slot = dword_6038CC;
-    sub_4E9470(dword_6038D0[slot], sub_4E9540(a1));
-    qword_603AA0[slot] = a1;
-    dword_6038CC = (slot + 1) % 4;
+    slot = terrain_row_cache_next;
+    terrain_row_decompress(terrain_row_cache[slot], terrain_row_find(a1));
+    terrain_row_cache_key[slot] = a1;
+    terrain_row_cache_next = (slot + 1) % 4;
 
     return slot;
 }
 
 // 0x4E9470
-void sub_4E9470(void* dst, uint16_t* src)
+void terrain_row_decompress(void* dst, uint16_t* src)
 {
-    sub_4E9490(dst, (uint32_t*)src + 1, *(uint32_t*)src);
+    terrain_row_inflate(dst, (uint32_t*)src + 1, *(uint32_t*)src);
 }
 
 // 0x4E9490
-void sub_4E9490(void* dst, void* src, int size)
+void terrain_row_inflate(void* dst, void* src, int size)
 {
     z_stream strm;
     int rc;
@@ -913,10 +994,15 @@ void sub_4E9490(void* dst, void* src, int size)
     strm.next_in = src;
     strm.avail_in = 0;
 
+    // FIX: a row that will not inflate is zero-filled and logged. The
+    // original (and CE until 2026-10-22) called `exit()` here, so one corrupt
+    // row in a mod's terrain file ended the process mid-game (review
+    // 2026-10-22, finding 4).
     rc = inflateInit(&strm);
     if (rc != Z_OK) {
         tig_debug_printf("Error decompressing terrain data\n");
-        exit(EXIT_FAILURE);
+        memset(dst, 0, 2 * (size_t)terrain_header.width);
+        return;
     }
 
     strm.next_out = dst;
@@ -927,17 +1013,17 @@ void sub_4E9490(void* dst, void* src, int size)
     rc = inflate(&strm, Z_FINISH);
     if (rc != Z_OK && rc != Z_STREAM_END) {
         tig_debug_printf("Error decompressing terrain data\n");
-        exit(EXIT_FAILURE);
+        memset(dst, 0, 2 * (size_t)terrain_header.width);
     }
 
     inflateEnd(&strm);
 }
 
 // 0x4E9540
-uint16_t* sub_4E9540(int64_t a1)
+uint16_t* terrain_row_find(int64_t a1)
 {
     int64_t v1;
-    uint16_t* v2 = dword_6039EC;
+    uint16_t* v2 = terrain_tiles;
 
     for (v1 = 0; v1 < a1; v1++) {
         v2 = (uint16_t*)((uint8_t*)v2 + *(uint32_t*)v2 + 4);
@@ -946,13 +1032,13 @@ uint16_t* sub_4E9540(int64_t a1)
 }
 
 // 0x4E9580
-bool sub_4E9580(TigFile* stream)
+bool terrain_load(TigFile* stream)
 {
     int64_t y;
     int size;
     int tmp_size = 0;
     void* tmp_buf = NULL;
-    uint16_t* dst = dword_6039EC;
+    uint16_t* dst = terrain_tiles;
 
     for (y = 0; y < terrain_header.height; y++) {
         if (tig_file_fread(&size, sizeof(size), 1, stream) != 1) {
@@ -974,7 +1060,7 @@ bool sub_4E9580(TigFile* stream)
             return false;
         }
 
-        sub_4E9490(dst, tmp_buf, size);
+        terrain_row_inflate(dst, tmp_buf, size);
 
         dst += terrain_header.width;
     }
@@ -987,13 +1073,13 @@ bool sub_4E9580(TigFile* stream)
 }
 
 // 0x4E9680
-bool sub_4E9680(TigFile* stream)
+bool terrain_save(TigFile* stream)
 {
     int64_t y;
     int pos;
     int size;
     z_stream strm;
-    uint16_t* src = dword_6039EC;
+    uint16_t* src = terrain_tiles;
     int stride_size = sizeof(*src) * (int)terrain_header.width;
     uint8_t tmp_buf[4096];
     int rc;
@@ -1072,7 +1158,12 @@ bool sub_4E9680(TigFile* stream)
                     return false;
                 }
 
-                if (tig_file_fwrite(&size, sizeof(stream), 1, stream) != 1) {
+                // NOTE: The original writes the 4-byte size back here
+                // (0x4E9857: push 0x4); the port wrote sizeof(stream), which
+                // is 8 bytes on LP64 and would corrupt the header it just
+                // skipped back to patch. Editor-only path (terrain_flush is
+                // behind terrain_editor), fixed but deliberately not numbered.
+                if (tig_file_fwrite(&size, sizeof(size), 1, stream) != 1) {
                     return false;
                 }
 

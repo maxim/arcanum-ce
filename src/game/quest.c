@@ -165,7 +165,14 @@ bool quest_mod_load(void)
         if (mes_load("mes\\gamequestlogdumb.mes", &quest_log_dumb_mes_file)) {
             for (num = 1000; num < 2000; num++) {
                 mes_file_entry.num = num;
-                if (mes_search(quest_log_mes_file, &mes_file_entry)) {
+                // FIX (porting bug #39): this searched `quest_log_mes_file`,
+                // the *normal*-intelligence handle, so every low-intelligence
+                // description was silently the normal one and
+                // `gamequestlogdumb.mes` was loaded and never read. The
+                // original's two loops differ exactly here: the normal loop
+                // does `mov edx, ds:0x5B6E34` at 0x4C4713 and the dumb loop
+                // does `mov eax, ds:0x5B6E38` at 0x4C476C - the dumb handle.
+                if (mes_search(quest_log_dumb_mes_file, &mes_file_entry)) {
                     quests[quest_num_to_idx(num)].dumb_description = mes_file_entry.str;
                 }
             }
@@ -433,7 +440,7 @@ int quest_state_set_internal(int64_t pc_obj, int num, int state, int64_t npc_obj
         pc_quest_state.state = state;
     }
 
-    pc_quest_state.datetime = sub_45A7C0();
+    pc_quest_state.datetime = timeevent_current_datetime();
     obj_arrayfield_pc_quest_set(pc_obj, OBJ_F_PC_QUEST_IDX, num, &pc_quest_state);
 
     // Apply alignment adjustment.
@@ -498,7 +505,7 @@ int quest_unbotch(int64_t obj, int num)
     // returning quest to it's previous state.
     obj_arrayfield_pc_quest_get(obj, OBJ_F_PC_QUEST_IDX, num, &pc_quest_state);
     pc_quest_state.state &= ~QUEST_BOTCHED_MODIFIER;
-    pc_quest_state.datetime = sub_45A7C0();
+    pc_quest_state.datetime = timeevent_current_datetime();
     obj_arrayfield_pc_quest_set(obj, OBJ_F_PC_QUEST_IDX, num, &pc_quest_state);
 
     if (player_is_local_pc_obj(obj)) {
@@ -603,7 +610,7 @@ int quest_get_logbook_data(int64_t obj, QuestLogbookEntry* logbook_entries)
     }
 
     // Sort entries by timestamp.
-    qsort(logbook_entries, cnt, sizeof(*logbook_entries), quest_logbook_entry_compare);
+    tig_qsort(logbook_entries, cnt, sizeof(*logbook_entries), quest_logbook_entry_compare);
 
     return cnt;
 }

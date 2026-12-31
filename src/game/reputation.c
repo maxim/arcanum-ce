@@ -53,7 +53,7 @@ static bool reputation_parse(const char* path, int start, int end);
  *
  * 0x5B69C0
  */
-static const char* off_5B69C0[GAME_RP_COUNT] = {
+static const char* reputation_mes_file_names[GAME_RP_COUNT] = {
     /* GAME_RP_NPC_M2M */ "game_rp_npc_m2m",
     /* GAME_RP_NPC_M2F */ "game_rp_npc_m2f",
     /* GAME_RP_NPC_F2F */ "game_rp_npc_f2f",
@@ -82,7 +82,19 @@ static ReputationInfo* reputations;
 static mes_file_handle_t* reputation_mes_files;
 
 // 0x5FC8B8
-static int dword_5FC8B8[1000];
+static int reputation_pick_candidates[1000];
+
+// FIX: a reputation number outside the table (1000-1999) has no record and
+// adds nothing. The original indexes `rep - 1000` with no bound (0x4C1B66,
+// 0x4C203F, 0x4C222C), so `rp 2` (01395) made every reaction and faction test
+// read record -998, 75,848 bytes before the table. The PC's list still holds
+// the number as the original stores it; only the reads are bounded.
+static ReputationInfo* reputation_record(int reputation)
+{
+    int idx = rep_num_to_idx(reputation);
+
+    return idx >= 0 && idx < MAX_REPUTATIONS ? &(reputations[idx]) : NULL;
+}
 
 /**
  * Called when the game is initialized.
@@ -138,7 +150,7 @@ bool reputation_mod_load(void)
 
     // Load reputation-specific greetings.
     for (index = 0; index < GAME_RP_COUNT; index++) {
-        snprintf(path, sizeof(path), "mes\\%s.mes", off_5B69C0[index]);
+        snprintf(path, sizeof(path), "mes\\%s.mes", reputation_mes_file_names[index]);
         mes_load(path, &(reputation_mes_files[index]));
     }
 
@@ -205,6 +217,14 @@ bool reputation_parse(const char* path, int start, int end)
 
             tok = strtok(str, ",");
 
+            // FIX (porting bug #96): a number's sign is skipped with its
+            // digits. All four of the original's skip loops accept `-` and
+            // `+` (0x4C183F/0x4C1843, 0x4C18AD/0x4C18B1, 0x4C195C/0x4C1960,
+            // 0x4C19E6/0x4C19EA); CE skipped digits only. Every shipped
+            // effect in rules/gamerep.mes is signed (" +15 0 11"), so CE read
+            // the adjustment as the origin and the faction too, and
+            // reputations stopped changing how NPCs react.
+
             // Parse three faction numbers from the first token.
             err = true;
             do {
@@ -215,7 +235,7 @@ bool reputation_parse(const char* path, int start, int end)
                     tok++;
                 }
 
-                while (SDL_isdigit(*tok)) {
+                while (SDL_isdigit(*tok) || *tok == '-' || *tok == '+') {
                     tok++;
                 }
 
@@ -228,7 +248,7 @@ bool reputation_parse(const char* path, int start, int end)
                     tok++;
                 }
 
-                while (SDL_isdigit(*tok)) {
+                while (SDL_isdigit(*tok) || *tok == '-' || *tok == '+') {
                     tok++;
                 }
 
@@ -252,7 +272,6 @@ bool reputation_parse(const char* path, int start, int end)
 
             tok = strtok(NULL, ",");
 
-            // NOTE: Original code is different, but the same thing.
             for (effect = 0; effect < 5; effect++) {
                 if (tok == NULL) {
                     break;
@@ -265,7 +284,7 @@ bool reputation_parse(const char* path, int start, int end)
                         tok++;
                     }
 
-                    while (SDL_isdigit(*tok)) {
+                    while (SDL_isdigit(*tok) || *tok == '-' || *tok == '+') {
                         tok++;
                     }
 
@@ -278,7 +297,7 @@ bool reputation_parse(const char* path, int start, int end)
                         tok++;
                     }
 
-                    while (SDL_isdigit(*tok)) {
+                    while (SDL_isdigit(*tok) || *tok == '-' || *tok == '+') {
                         tok++;
                     }
 
@@ -320,7 +339,7 @@ int reputation_reaction_adj(int64_t pc_obj, int64_t npc_obj)
 {
     int adj = 0;
     int cnt;
-    int idx;
+    ReputationInfo* info;
     int i;
     int j;
     int origin;
@@ -344,11 +363,14 @@ int reputation_reaction_adj(int64_t pc_obj, int64_t npc_obj)
 
         // Iterate through each reputation the PC has.
         for (i = 0; i < cnt; i++) {
-            idx = rep_num_to_idx(obj_arrayfield_uint32_get(pc_obj, OBJ_F_PC_REPUTATION_IDX, i));
+            info = reputation_record(obj_arrayfield_uint32_get(pc_obj, OBJ_F_PC_REPUTATION_IDX, i));
+            if (info == NULL) {
+                continue;
+            }
 
             // Apply each effect that matches the NPC's origin or faction.
-            for (j = 0; j < reputations[idx].num_effects; j++) {
-                effect = &(reputations[idx].effects[j]);
+            for (j = 0; j < info->num_effects; j++) {
+                effect = &(info->effects[j]);
                 if ((effect->origin == 0 || effect->origin == origin)
                     && (effect->faction == 0 || effect->faction == faction)) {
                     adj += effect->adj;
@@ -455,7 +477,7 @@ void reputation_add(int64_t pc_obj, int reputation)
     // Append reputation and current time to the reputation field arrays.
     index = obj_arrayfield_length_get(pc_obj, OBJ_F_PC_REPUTATION_IDX);
     obj_arrayfield_uint32_set(pc_obj, OBJ_F_PC_REPUTATION_IDX, index, reputation);
-    obj_arrayfield_int64_set(pc_obj, OBJ_F_PC_REPUTATION_TS_IDX, index, sub_45A7C0().value);
+    obj_arrayfield_int64_set(pc_obj, OBJ_F_PC_REPUTATION_TS_IDX, index, timeevent_current_datetime().value);
 
     // Highlight logbook button if this is a local PC.
     if (player_is_local_pc_obj(pc_obj)) {
@@ -494,6 +516,11 @@ void reputation_remove(int64_t pc_obj, int reputation)
     }
 
     // Shift subsequent reputations up.
+    //
+    // FIX: the original reads entry 2i into slot i (0x4C1ED6 `lea
+    // edi,[esi+esi*1]`, 0x4C1F33 `add edi,2`), so removing the first of
+    // several drops the wrong one, and from four entries up it reads past
+    // the end. CE shifts i+1 into i, removing the one asked for.
     while (index < cnt - 1) {
         tmp_rep = obj_arrayfield_uint32_get(pc_obj, OBJ_F_PC_REPUTATION_IDX, index + 1);
         tmp_ts = obj_arrayfield_int64_get(pc_obj, OBJ_F_PC_REPUTATION_TS_IDX, index + 1);
@@ -529,6 +556,7 @@ int reputation_pick(int64_t pc_obj, int64_t npc_obj)
     int reaction_type;
     int i;
     int j;
+    ReputationInfo* info;
     ReputationEffectInfo* effect;
     int selected_cnt;
 
@@ -558,8 +586,12 @@ int reputation_pick(int64_t pc_obj, int64_t npc_obj)
     // Iterate through PC's reputations to find those affecting the NPC.
     for (idx = 0; idx < cnt; idx++) {
         i = rep_num_to_idx(obj_arrayfield_uint32_get(pc_obj, OBJ_F_PC_REPUTATION_IDX, idx));
-        for (j = 0; j < reputations[i].num_effects; j++) {
-            effect = &(reputations[i].effects[j]);
+        info = reputation_record(rep_idx_to_num(i));
+        if (info == NULL) {
+            continue;
+        }
+        for (j = 0; j < info->num_effects; j++) {
+            effect = &(info->effects[j]);
 
             // Check if the effect applies to the NPC's origin and faction.
             if ((effect->origin == 0 || effect->origin == origin)
@@ -569,7 +601,12 @@ int reputation_pick(int64_t pc_obj, int64_t npc_obj)
                 // hatred, positive adjustment - love, amiable, courteous).
                 if ((effect->adj < 0 && reaction_type > REACTION_NEUTRAL)
                     || (effect->adj > 0 && reaction_type < REACTION_NEUTRAL)) {
-                    dword_5FC8B8[selected_cnt++] = idx;
+                    // FIX (porting bug #97): the list holds the reputation,
+                    // `rep - 1000` (0x4C203F), turned back into a number on
+                    // the way out (0x4C20DC); CE stored the position in the
+                    // PC's reputation array, so an NPC greeted with
+                    // whichever reputation had that number.
+                    reputation_pick_candidates[selected_cnt++] = i;
                     break;
                 }
             }
@@ -578,7 +615,7 @@ int reputation_pick(int64_t pc_obj, int64_t npc_obj)
 
     // Randomly select one of the eligible reputations.
     return selected_cnt > 0
-        ? rep_idx_to_num(dword_5FC8B8[random_between(0, selected_cnt - 1)])
+        ? rep_idx_to_num(reputation_pick_candidates[random_between(0, selected_cnt - 1)])
         : 0;
 }
 
@@ -634,7 +671,7 @@ bool reputation_check_faction(int64_t pc_obj, int faction)
 {
     int cnt;
     int idx;
-    int i;
+    ReputationInfo* info;
     int j;
 
     if (faction == 0) {
@@ -649,9 +686,12 @@ bool reputation_check_faction(int64_t pc_obj, int faction)
     // Iterate through PC's reputations to find matching factions.
     cnt = obj_arrayfield_length_get(pc_obj, OBJ_F_PC_REPUTATION_IDX);
     for (idx = 0; idx < cnt; idx++) {
-        i = rep_num_to_idx(obj_arrayfield_uint32_get(pc_obj, OBJ_F_PC_REPUTATION_IDX, idx));
+        info = reputation_record(obj_arrayfield_uint32_get(pc_obj, OBJ_F_PC_REPUTATION_IDX, idx));
+        if (info == NULL) {
+            continue;
+        }
         for (j = 0; j < 3; j++) {
-            if (reputations[i].factions[j] == faction) {
+            if (info->factions[j] == faction) {
                 return true;
             }
         }

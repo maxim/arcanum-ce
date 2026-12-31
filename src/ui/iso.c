@@ -3,7 +3,7 @@
 #include "game/gamelib.h"
 #include "ui/intgame.h"
 
-static void sub_557F30(void);
+static void iso_load_screen_font_create(void);
 
 // 0x64C6F8
 static TigRect stru_64C6F8;
@@ -12,8 +12,10 @@ static TigRect stru_64C6F8;
 static bool iso_interface_created;
 
 // 0x64C70C
-static tig_font_handle_t dword_64C70C;
+static tig_font_handle_t iso_load_screen_font;
 
+// Write-only, in the original too: iso_init zeroes it and nothing reads it.
+//
 // 0x64C710
 static int dword_64C710;
 
@@ -39,13 +41,13 @@ bool iso_init(GameInitInfo* init_info)
     iso_content_rect.y = 0;
     iso_content_rect.width = window_data.rect.width;
     iso_content_rect.height = window_data.rect.height;
-    sub_558130(&iso_content_rect);
+    iso_content_rect_cache_set(&iso_content_rect);
 
     iso_interface_create(iso_window_handle);
     iso_interface_created = true;
 
     dword_64C710 = 0;
-    sub_557F30();
+    iso_load_screen_font_create();
 
     return true;
 }
@@ -56,14 +58,14 @@ void iso_exit(void)
     if (iso_interface_created) {
         iso_interface_destroy();
     }
-    tig_font_destroy(dword_64C70C);
+    tig_font_destroy(iso_load_screen_font);
 }
 
 // 0x557EC0
 void iso_reset(void)
 {
-    sub_54AA30();
-    sub_557FD0(NULL);
+    intgame_mode_stack_reset();
+    iso_load_screen_draw(NULL);
 }
 
 // 0x557ED0
@@ -75,7 +77,7 @@ void iso_resize(GameResizeInfo* resize_info)
 }
 
 // 0x557F30
-void sub_557F30(void)
+void iso_load_screen_font_create(void)
 {
     TigFont font;
 
@@ -83,11 +85,11 @@ void sub_557F30(void)
     tig_art_interface_id_create(327, 0, 0, 0, &(font.art_id));
     font.str = NULL;
     font.color = tig_color_make(255, 255, 255);
-    tig_font_create(&font, &dword_64C70C);
+    tig_font_create(&font, &iso_load_screen_font);
 }
 
 // 0x557FD0
-void sub_557FD0(const char* str)
+void iso_load_screen_draw(const char* str)
 {
     TigRect rect;
     TigWindowData window_data;
@@ -101,7 +103,7 @@ void sub_557FD0(const char* str)
     tig_window_fill(iso_window_handle, &rect, tig_color_make(0, 0, 0));
 
     if (str != NULL && *str != '\0') {
-        tig_font_push(dword_64C70C);
+        tig_font_push(iso_load_screen_font);
 
         font.width = 0;
         font.str = str;
@@ -126,7 +128,10 @@ bool iso_redraw(void)
 }
 
 // 0x558130
-void sub_558130(TigRect* rect)
+// NOTE: stru_64C6F8 is never read, here or in the original (the only two
+// instruction references to 0x64C6F8 in the exe are the stores in this
+// function) - a write-only cache, kept for layout fidelity.
+void iso_content_rect_cache_set(TigRect* rect)
 {
     if (rect != NULL) {
         stru_64C6F8 = *rect;

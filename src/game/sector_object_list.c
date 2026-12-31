@@ -7,6 +7,7 @@
 #include "game/location.h"
 #include "game/obj.h"
 #include "game/obj_find.h"
+#include "game/obj_pool.h"
 #include "game/object.h"
 #include "game/sector.h"
 #include "game/sector_script.h"
@@ -14,7 +15,7 @@
 #include "game/ui.h"
 #include "game/wallcheck.h"
 
-static void sub_4F20A0(SectorObjectList* list, ObjectNode* node);
+static void objlist_insert_draw_order(SectorObjectList* list, ObjectNode* new_node);
 static bool objlist_insert_internal(SectorObjectList* list, int64_t obj);
 static bool objlist_remove_internal(SectorObjectList* list, int64_t obj, ObjectNode** node_ptr);
 
@@ -36,12 +37,12 @@ bool sector_object_list_reset(SectorObjectList* list)
         node = list->heads[index];
         while (node != NULL) {
             list->heads[index] = node->next;
-            sub_4D9A90(node->obj);
+            light_destroy_for_obj(node->obj);
 
             if (object_is_static(node->obj)) {
                 object_delete(node->obj);
             } else {
-                sub_443770(node->obj);
+                object_render_clear(node->obj);
             }
 
             object_node_destroy(node);
@@ -102,7 +103,7 @@ bool objlist_move(SectorObjectList* list, int64_t obj, int64_t loc, int offset_x
     obj_field_int64_set(obj, OBJ_F_LOCATION, loc);
     obj_field_int32_set(obj, OBJ_F_OFFSET_X, offset_x);
     obj_field_int32_set(obj, OBJ_F_OFFSET_Y, offset_y);
-    sub_4F20A0(list, node);
+    objlist_insert_draw_order(list, node);
 
     if (object_is_static(obj)) {
         list->modified = 1;
@@ -159,7 +160,7 @@ bool objlist_load(SectorObjectList* list, TigFile* stream, int64_t sector_id)
             tile = tile_id_from_loc(obj_field_int64_get(obj, OBJ_F_LOCATION));
             loc = location_make(x + TILE_X(tile), y + TILE_Y(tile));
             obj_field_int64_set(obj, OBJ_F_LOCATION, loc);
-            sub_406B80(obj);
+            obj_difs_clear(obj);
         }
 
         obj_load_postprocess(obj);
@@ -225,8 +226,12 @@ bool objlist_load_with_difs(SectorObjectList* list, TigFile* sec_stream, TigFile
     }
 
     if (sector_id != -1) {
-        x = SECTOR_X(sector_id);
-        y = SECTOR_Y(sector_id);
+        // FIX (porting bug #305): the sector's corner in tiles, scaled by 64
+        // as objlist_load does (0x4f166a-0x4f1671 shl 6, 0x4f167e-0x4f1692
+        // shr 20 & ~0x3f); CE took the unscaled index, so objects of a
+        // terrain sector with an object dif were placed near the origin.
+        x = (int)SECTOR_X(sector_id) << 6;
+        y = (int)SECTOR_Y(sector_id) << 6;
     }
 
     dif = false;
@@ -257,7 +262,7 @@ bool objlist_load_with_difs(SectorObjectList* list, TigFile* sec_stream, TigFile
             loc = obj_field_int64_get(obj, OBJ_F_LOCATION);
             tile = tile_id_from_loc(loc);
             obj_field_int64_set(obj, OBJ_F_LOCATION, LOCATION_MAKE(x + (tile & 0x3F), y + ((tile >> 6) & 0x3F)));
-            sub_406B80(obj);
+            obj_difs_clear(obj);
         }
 
         if (dif) {
@@ -318,7 +323,7 @@ bool objlist_save(SectorObjectList* list, TigFile* stream)
                     return false;
                 }
                 obj_load_postprocess(node->obj);
-                sub_406B80(node->obj);
+                obj_difs_clear(node->obj);
                 cnt++;
             }
             node = node->next;
@@ -456,7 +461,7 @@ bool objlist_save_with_dif(SectorObjectList* list, TigFile* stream)
 }
 
 // 0x4F1CD0
-void objlist_fold(SectorObjectList* list, int64_t location, int a4)
+void objlist_fold(SectorObjectList* list, int64_t location, int first_heartbeat)
 {
     int64_t obj;
     FindNode* iter;
@@ -466,17 +471,53 @@ void objlist_fold(SectorObjectList* list, int64_t location, int a4)
             if ((obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_INVENTORY) == 0
                 && !object_is_static(obj)) {
                 objlist_insert_internal(list, obj);
-                sub_441FC0(obj, a4);
-                sub_438530(obj);
+                object_npc_ai_start(obj, first_heartbeat);
+                wallcheck_pc_moved(obj);
             }
         } while (obj_find_walk_next(&obj, &iter));
     }
 }
 
+// Debug consistency check over all 4096 buckets: every node's handle must be
+// valid, and its location's sector and tile must match the bucket it sits in.
+// Unreferenced in CE; the original calls it from the sector validation walk
+// (0x4CF2D0), which is not transcribed. The error strings come from the
+// original; one of them names this function.
 // 0x4F1D80
-void sub_4F1D80(void)
+bool objlist_validate(SectorObjectList* list, int64_t sector_id)
 {
-    // TODO: Incomplete.
+    ObjectNode* node;
+    int64_t loc;
+    int tile;
+
+    for (tile = 0; tile < 4096; tile++) {
+        node = list->heads[tile];
+        while (node != NULL) {
+            if (!obj_handle_is_valid(node->obj)) {
+                tig_debug_println("Error: Bad handle found in objlist_validate.");
+                return false;
+            }
+
+            loc = obj_field_int64_get(node->obj, OBJ_F_LOCATION);
+            if (sector_id_from_loc(loc) != sector_id) {
+                // The original strings use %I64x; CE prints %lld like the
+                // rest of the tree.
+                tig_debug_printf("Error! Sector %lld thinks it has an object that thinks it is in sector %lld.",
+                    (long long)sector_id, (long long)sector_id_from_loc(loc));
+                return false;
+            }
+
+            if (tile_id_from_loc(loc) != tile) {
+                tig_debug_printf("Error! Sector %lld thinks it has an object in tile %x,\nbut the object thinks it is in tile %x.",
+                    (long long)sector_id, tile, tile_id_from_loc(loc));
+                return false;
+            }
+
+            node = node->next;
+        }
+    }
+
+    return true;
 }
 
 // 0x4F1E70
@@ -497,6 +538,10 @@ bool objlist_tile_of_object(SectorObjectList* list, int64_t obj, int* tile_ptr)
                 times++;
                 found = index;
             }
+            // FIX (porting bug #304): step to the next node (0x4f1e95,
+            // 0x4f1ebc-0x4f1ec0); CE never advanced and looped forever on the
+            // first non-empty tile. Latent: nothing calls this.
+            node = node->next;
         }
     }
 
@@ -541,19 +586,19 @@ bool objlist_insert_internal(SectorObjectList* list, int64_t obj)
     node = object_node_create();
     node->obj = obj;
     node->next = NULL;
-    sub_4F20A0(list, node);
+    objlist_insert_draw_order(list, node);
 
-    if (sub_43D940(obj)) {
-        sub_43F710(obj);
+    if (object_is_static_type(obj)) {
+        object_scenery_animation_refresh(obj);
     } else {
-        sub_435CE0(obj);
+        anim_goal_auto_fidget(obj);
     }
 
     return true;
 }
 
 // 0x4F20A0
-void sub_4F20A0(SectorObjectList* list, ObjectNode* new_node)
+void objlist_insert_draw_order(SectorObjectList* list, ObjectNode* new_node)
 {
     int64_t new_obj_loc;
     int new_obj_type;
@@ -570,7 +615,7 @@ void sub_4F20A0(SectorObjectList* list, ObjectNode* new_node)
     new_obj_loc = obj_field_int64_get(new_node->obj, OBJ_F_LOCATION);
     new_obj_type = obj_field_int32_get(new_node->obj, OBJ_F_TYPE);
     new_obj_flags = obj_field_int32_get(new_node->obj, OBJ_F_FLAGS);
-    sub_4F2230(new_node->obj, &v1, &v2);
+    objlist_draw_position_get(new_node->obj, &v1, &v2);
     new_obj_tile = tile_id_from_loc(new_obj_loc);
 
     node_ptr = &(list->heads[new_obj_tile]);
@@ -603,7 +648,7 @@ void sub_4F20A0(SectorObjectList* list, ObjectNode* new_node)
         }
 
         if ((flags & OF_FLAT) == 0) {
-            sub_4F2230((*node_ptr)->obj, &v3, &v4);
+            objlist_draw_position_get((*node_ptr)->obj, &v3, &v4);
             if (v2 < v4) {
                 new_node->next = *node_ptr;
                 *node_ptr = new_node;
@@ -624,7 +669,7 @@ void sub_4F20A0(SectorObjectList* list, ObjectNode* new_node)
 }
 
 // 0x4F2230
-void sub_4F2230(int64_t obj, int* a2, int* a3)
+void objlist_draw_position_get(int64_t obj, int* x_ptr, int* y_ptr)
 {
     int obj_type;
     int offset_x;
@@ -645,7 +690,7 @@ void sub_4F2230(int64_t obj, int* a2, int* a3)
         offset_y = obj_field_int32_get(obj, OBJ_F_OFFSET_Y);
     }
 
-    sub_4B93F0(offset_x, offset_y, a2, a3);
+    location_offset_to_screen(offset_x, offset_y, x_ptr, y_ptr);
 }
 
 // 0x4F22B0
@@ -713,7 +758,12 @@ void objlist_notify_sector_changed(int64_t sec, int64_t pc_obj)
         invocation.line = 0;
         script_execute(&invocation);
 
-        if (prev_scr.hdr.flags != scr.hdr.flags
+        // FIX (porting bug #303): the script number is compared too
+        // (0x4f2437-0x4f245c compare three fields); CE missed it, so a
+        // self-removing sector script (which zeroes its number) was never
+        // removed and ran again on every entry to the sector.
+        if (prev_scr.num != scr.num
+            || prev_scr.hdr.flags != scr.hdr.flags
             || prev_scr.hdr.counters != scr.hdr.counters) {
             sector_script_set(sec, &scr);
         }

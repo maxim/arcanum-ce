@@ -4,6 +4,7 @@
 
 #include "game/background.h"
 #include "game/critter.h"
+#include "game/feature.h"
 #include "game/mes.h"
 #include "game/obj.h"
 #include "game/object.h"
@@ -21,6 +22,21 @@
  * and populate `xp_level.mes` accordingly.
  */
 #define LEVEL_MAX 51
+
+// CE (`uap level cap 100`; release 1, R1, 2026-10-13): UAP's optional
+// LevelCap100 add-on (`EnginePatcher/LevelCap100.tp2`) writes 101 over the 51
+// at four sites in this file - the table's size and read loop in `level_init`
+// (0x4A6642, 0x4A66A6) and the two cap tests (0x4A68C8, 0x4A691B) - and in the
+// level row of `stat_max_values` (0x5B5248). It leaves `level_set`'s clamp at
+// 51 (0x4A6F28), and so does CE. UAP's `rules/xp_level.mes` lists levels to
+// 127. The table is always read to 101 here, so the switch can change at run
+// time; with it off only the first 51 entries are ever used, as stock.
+#define LEVEL_MAX_UAP_CAP_100 101
+
+static int level_max(void)
+{
+    return feature_enabled(FEATURE_UAP_LEVEL_CAP_100) ? LEVEL_MAX_UAP_CAP_100 : LEVEL_MAX;
+}
 
 /**
  * The size of log during auto level up.
@@ -162,7 +178,9 @@ static const char* level_scheme_misc[LEVEL_SCHEME_MISC_MAX] = {
  * Array of function pointers to get effective levels for miscellaneous
  * attributes.
  *
- * 0x4A7ABE
+ * FIX: was 0x4A7ABE, a .text address; the array is at .data 0x5B4DB0.
+ *
+ * 0x5B4DB0
  */
 static MiscGetter level_misc_attr_level_getters[LEVEL_SCHEME_MISC_MAX] = {
     object_hp_max,
@@ -172,7 +190,9 @@ static MiscGetter level_misc_attr_level_getters[LEVEL_SCHEME_MISC_MAX] = {
 /**
  * Array of function pointers to get base levels for miscellaneous attributes.
  *
- * 0x4A7AF3
+ * FIX: was 0x4A7AF3, a .text address; the array is at .data 0x5B4DB8.
+ *
+ * 0x5B4DB8
  */
 static MiscGetter level_misc_attr_base_getters[LEVEL_SCHEME_MISC_MAX] = {
     object_hp_pts_get,
@@ -182,7 +202,9 @@ static MiscGetter level_misc_attr_base_getters[LEVEL_SCHEME_MISC_MAX] = {
 /**
  * Array of function pointers to set base levels for miscellaneous attributes.
  *
- * 0x4A7AFE
+ * FIX: was 0x4A7AFE, a .text address; the array is at .data 0x5B4DC0.
+ *
+ * 0x5B4DC0
  */
 static MiscSetter level_misc_attr_base_setters[LEVEL_SCHEME_MISC_MAX] = {
     object_hp_pts_set,
@@ -270,14 +292,14 @@ bool level_init(GameInitInfo* init_info)
         return false;
     }
 
-    level_xp_tbl = (int*)CALLOC(LEVEL_MAX, sizeof(*level_xp_tbl));
+    level_xp_tbl = (int*)CALLOC(LEVEL_MAX_UAP_CAP_100, sizeof(*level_xp_tbl));
 
     // NOTE: Unclear why log strs have static storage duration, but associated
     // values are dynamically allocated on heap.
     auto_level_log_values = (int*)CALLOC(AUTO_LEVEL_LOG_SIZE, sizeof(*auto_level_log_values));
 
     // Populate experience points table for each level.
-    for (index = 0; index < LEVEL_MAX; index++) {
+    for (index = 0; index < LEVEL_MAX_UAP_CAP_100; index++) {
         msg.num = index + 1;
         if (mes_search(xp_level_mes_file, &msg)) {
             level_xp_tbl[index] = atoi(msg.str);
@@ -370,7 +392,7 @@ int level_experience_points_to_next_level(int64_t obj)
     level = stat_level_get(obj, STAT_LEVEL);
 
     // Clamp at maximum.
-    if (level >= LEVEL_MAX) {
+    if (level >= level_max()) {
         return 999999;
     }
 
@@ -397,7 +419,7 @@ int level_progress_towards_next_level(int64_t obj)
     level = stat_level_get(obj, STAT_LEVEL);
 
     // Clamp at maximum.
-    if (level >= LEVEL_MAX) {
+    if (level >= level_max()) {
         return 0;
     }
 
@@ -493,8 +515,16 @@ void level_recalc(int64_t pc_obj)
         cur_level++;
 
         if (cur_level == max_level) {
-            // Max level reached - cap experience at the maximum level's requirement.
-            stat_base_set(pc_obj, STAT_EXPERIENCE_POINTS, level_xp_tbl[cur_level - 1]);
+            // FIX (porting bug #56): at the cap the original sets experience to
+            // the requirement of the level the character stays at, one below
+            // the cap - `level_xp_tbl[cur_level - 2]` (0x4A6A47 `lea edi,
+            // [esi*4-0x8]`, then `add edi,4` with each `inc esi`; read at
+            // 0x4A6A71). CE took `cur_level - 1`, the cap level's own
+            // requirement, so the level-up check this `stat_base_set`
+            // re-enters found nothing left to earn and capped again, forever:
+            // a stack overflow the moment a character's experience reached the
+            // cap's requirement (measured 2026-10-13, release 1, R1).
+            stat_base_set(pc_obj, STAT_EXPERIENCE_POINTS, level_xp_tbl[cur_level - 2]);
         } else {
             // Update level.
             stat_base_set(pc_obj, STAT_LEVEL, cur_level);
@@ -869,7 +899,7 @@ bool auto_level_process_rule(int64_t obj, const char* str)
 
         // Check if the token matches a stat.
         for (index = 0; index < LEVEL_SCHEME_STATS_MAX; index++) {
-            if (SDL_strcasecmp(tok, level_scheme_stats[index]) == 0) {
+            if (tig_strcasecmp(tok, level_scheme_stats[index]) == 0) {
                 if (auto_level_stat(obj, index, score) == AUTO_LEVEL_INSUFFIICIENT_POINTS) {
                     return false;
                 }
@@ -880,7 +910,7 @@ bool auto_level_process_rule(int64_t obj, const char* str)
 
         // Check if the token matches a basic skill.
         for (index = 0; index < LEVEL_SCHEME_BASIC_SKILLS_MAX; index++) {
-            if (SDL_strcasecmp(tok, level_scheme_basic_skills[index]) == 0) {
+            if (tig_strcasecmp(tok, level_scheme_basic_skills[index]) == 0) {
                 if (auto_level_basic_skill(obj, index, score) == AUTO_LEVEL_INSUFFIICIENT_POINTS) {
                     return false;
                 }
@@ -891,7 +921,7 @@ bool auto_level_process_rule(int64_t obj, const char* str)
 
         // Check if the token matches a tech skill.
         for (index = 0; index < LEVEL_SCHEME_TECH_SKILLS_MAX; index++) {
-            if (SDL_strcasecmp(tok, level_scheme_tech_skills[index]) == 0) {
+            if (tig_strcasecmp(tok, level_scheme_tech_skills[index]) == 0) {
                 if (auto_level_tech_skill(obj, index, score) == AUTO_LEVEL_INSUFFIICIENT_POINTS) {
                     return false;
                 }
@@ -902,7 +932,7 @@ bool auto_level_process_rule(int64_t obj, const char* str)
 
         // Check if the token matches a spell college.
         for (index = 0; index < LEVEL_SCHEME_SPELLS_MAX; index++) {
-            if (SDL_strcasecmp(tok, level_scheme_spells[index]) == 0) {
+            if (tig_strcasecmp(tok, level_scheme_spells[index]) == 0) {
                 if (auto_level_spell(obj, index, score) == AUTO_LEVEL_INSUFFIICIENT_POINTS) {
                     return false;
                 }
@@ -913,7 +943,7 @@ bool auto_level_process_rule(int64_t obj, const char* str)
 
         // Check if the token matches a tech discipline.
         for (index = 0; index < LEVEL_SCHEME_TECH_MAX; index++) {
-            if (SDL_strcasecmp(tok, level_scheme_tech[index]) == 0) {
+            if (tig_strcasecmp(tok, level_scheme_tech[index]) == 0) {
                 if (auto_level_tech(obj, index, score) == AUTO_LEVEL_INSUFFIICIENT_POINTS) {
                     return false;
                 }
@@ -924,7 +954,7 @@ bool auto_level_process_rule(int64_t obj, const char* str)
 
         // Check if the token matches a miscellaneous attribute.
         for (index = 0; index < LEVEL_SCHEME_MISC_MAX; index++) {
-            if (SDL_strcasecmp(tok, level_scheme_misc[index]) == 0) {
+            if (tig_strcasecmp(tok, level_scheme_misc[index]) == 0) {
                 if (auto_level_misc(obj, index, score) == AUTO_LEVEL_INSUFFIICIENT_POINTS) {
                     return false;
                 }
@@ -953,11 +983,18 @@ AutoLevelError auto_level_stat(int64_t obj, int stat, int value)
     int unspent_points;
     int new_value;
 
+    // FIX (porting bug #91): the loop runs on the stat's BASE value, and the
+    // points are read with `stat_base_get` too. The original advances on
+    // `stat_base_get` (0x4A763F) and reads unspent points from the base
+    // (0x4A7615 `push $0x15`, 0x4A761D); `stat_level_get` serves only the
+    // log line (0x4A7666). CE continued from the stat's level, so any
+    // modifier - race, background, an effect - stopped a scheme early or
+    // pushed it past its target.
     current_value = stat_base_get(obj, stat);
     while (current_value < value) {
         // Calculate cost to increment the stat.
         cost = stat_cost(current_value + 1);
-        unspent_points = stat_level_get(obj, STAT_UNSPENT_POINTS);
+        unspent_points = stat_base_get(obj, STAT_UNSPENT_POINTS);
         if (cost > unspent_points) {
             return AUTO_LEVEL_INSUFFIICIENT_POINTS;
         }
@@ -972,7 +1009,7 @@ AutoLevelError auto_level_stat(int64_t obj, int stat, int value)
         // Consume character points.
         stat_base_set(obj, STAT_UNSPENT_POINTS, unspent_points - cost);
 
-        current_value = stat_level_get(obj, stat);
+        current_value = new_value;
 
         // Log change.
         record_attribute_change(stat_name(stat), stat_level_get(obj, stat));
@@ -1100,6 +1137,12 @@ AutoLevelError auto_level_spell(int64_t obj, int college, int score)
         if (spell_add(obj, spl, false)) {
             // Consume character points.
             stat_base_set(obj, STAT_UNSPENT_POINTS, unspent_points - cost);
+
+            // FIX (porting bug #92): the learned spell goes into the
+            // level-up message, as the original records it (0x4A797C
+            // `spell_name`, 0x4A7985 `record_attribute_change(name, 0)`).
+            record_attribute_change(spell_name(spl), 0);
+
             current_value++;
         } else {
             // Check if level requirements are unmet.

@@ -158,6 +158,20 @@ typedef struct DialogFileEntry {
     /* 0010 */ char* conditions;
     /* 0014 */ int response_val;
     /* 0018 */ char* actions;
+
+    // FIX: CE-only, appended after the original's 0x1C bytes so every offset
+    // above still matches `Arcanum.exe`. This struct is a load-time cache and is
+    // never serialised - `"Dialog"` and `"Dialog-UI"` both carry NULL save and
+    // load functions (gamelib.c:157, gameuilib.c:99) - so widening it cannot
+    // affect a savegame.
+    //
+    // The line number this entry is a player option for, or -1 for none. It
+    // exists so a mod can add an option to a node whose numbering has no room:
+    // the original finds options by NUMERIC ADJACENCY (see
+    // `dialog_collect_pc_options`), and 48% of the 15,444 shipped nodes have no
+    // free number before the next node. Set from an `@N` marker at the start of
+    // the conditions field; see `dialog_parse_entry`.
+    int parent;
 } DialogFileEntry;
 
 typedef struct DialogFile {
@@ -170,17 +184,17 @@ typedef struct DialogFile {
 } DialogFile;
 
 static void dialog_state_init(int64_t npc_obj, int64_t pc_obj, DialogState* state);
-static void sub_414810(int a1, int a2, int a3, int a4, DialogState* a5);
-static void sub_414E60(DialogState* a1, bool randomize);
-static int sub_414F50(DialogState* a1, int* a2);
-static bool sub_4150D0(DialogState* a1, char* a2);
-static bool sub_415BA0(DialogState* a1, char* a2, int a3);
-static int sub_4167C0(const char* str);
-static bool sub_416840(DialogState* a1, bool a2);
+static void dialog_perform_response(int type, int num, int extra, int option_index, DialogState* state);
+static void dialog_build_exchange(DialogState* a1, bool randomize);
+static int dialog_collect_pc_options(DialogState* a1, int* a2);
+static bool dialog_check_conditions(DialogState* a1, char* a2);
+static bool dialog_perform_actions(DialogState* a1, char* a2, int a3);
+static int dialog_parse_second_number(const char* str);
+static bool dialog_build_npc_reply(DialogState* a1, bool a2);
 static bool dialog_search(int dlg, DialogFileEntry* entry);
-static void sub_416B00(char* dst, char* src, DialogState* a3);
-static bool sub_416C10(int a1, int a2, DialogState* a3);
-static void sub_417590(int a1, int* a2, int* a3);
+static void dialog_substitute_names(char* dst, char* src, DialogState* a3);
+static bool dialog_build_pc_option(int a1, int a2, DialogState* a3);
+static void dialog_response_val_decode(int response_val, int* type_ptr, int* num_ptr);
 static bool find_dialog(const char* path, int* index_ptr);
 static void dialog_load_internal(DialogFile* dialog);
 static bool dialog_parse_entry(TigFile* stream, DialogFileEntry* entry, int* line_ptr);
@@ -201,10 +215,10 @@ static void dialog_copy_npc_class_specific_msg(char* buffer, DialogState* state,
 static void dialog_copy_npc_race_specific_msg(char* buffer, DialogState* state, int num);
 static void dialog_copy_npc_generic_msg(char* buffer, DialogState* state, int start, int end);
 static bool dialog_copy_npc_override_msg(char* buffer, DialogState* state, int num);
-static int sub_4189C0(const char* a1, int a2);
-static void dialog_ask_money(int amt, int param1, int param2, int a4, int a5, DialogState* state);
-static void sub_418B30(int a1, DialogState* a2);
-static void sub_418C40(int a1, int a2, int a3, DialogState* a4);
+static int dialog_speech_id_pack(const char* a1, int a2);
+static void dialog_ask_money(int amt, int accept_type, int accept_num, int decline_type, int decline_num, DialogState* state);
+static void dialog_pay_money(int cost, DialogState* state);
+static void dialog_build_single_option_reply(int msg_num, int response_type, int response_num, DialogState* state);
 static void dialog_offer_training(int* skills, int cnt, int back_response_val, DialogState* state);
 static void dialog_ask_money_for_training(int skill, DialogState* state);
 static void dialog_perform_training(int skill, DialogState* state);
@@ -212,8 +226,8 @@ static void dialog_ask_money_for_rumor(int cost, int* rumors, int num_rumors, in
 static void dialog_tell_rumor(int rumor, int a2, int a3, DialogState* state);
 static void dialog_build_pc_insult_option(int a1, int a2, int a3, DialogState* a4);
 static void dialog_insult_reply(int a1, int a2, DialogState* state);
-static void sub_419260(DialogState* a1, const char* a2);
-static bool sub_4197D0(unsigned int flags, int a2, DialogState* a3);
+static void dialog_build_greeting(DialogState* a1, const char* a2);
+static bool dialog_apply_status_flags(unsigned int flags, int a2, DialogState* a3);
 static void dialog_offer_healing(DialogHealingOfferType type, int response_val, DialogState* state);
 static void dialog_build_use_skill_option(int index, int skill, int response_val, DialogState* state);
 static void dialog_build_use_spell_option(int index, int spell, int response_val, DialogState* state);
@@ -272,7 +286,7 @@ static const char* dialog_gd_mes_file_names[GD_COUNT] = {
 };
 
 // 0x5A06BC
-static const char* off_5A06BC[DIALOG_COND_COUNT] = {
+static const char* dialog_cond_codes[DIALOG_COND_COUNT] = {
     "ps",
     "ch",
     "pe",
@@ -313,7 +327,7 @@ static const char* off_5A06BC[DIALOG_COND_COUNT] = {
 };
 
 // 0x5A0750
-static const char* off_5A0750[DIALOG_ACTION_COUNT] = {
+static const char* dialog_action_codes[DIALOG_ACTION_COUNT] = {
     "$$",
     "re",
     "qu",
@@ -404,7 +418,7 @@ void dialog_exit(void)
 
     for (index = 0; index < dialog_files_capacity; index++) {
         if (dialog_files[index].path[0] != '\0') {
-            sub_412F60(index);
+            dialog_file_free(index);
         }
     }
 
@@ -423,11 +437,11 @@ bool dialog_load(const char* path, int* dlg_ptr)
 
     if (find_dialog(path, &index)) {
         dialog_files[index].refcount++;
-        dialog_files[index].timestamp = sub_45A7C0();
+        dialog_files[index].timestamp = timeevent_current_datetime();
     } else {
         strcpy(dialog.path, path);
         dialog.refcount = 1;
-        dialog.timestamp = sub_45A7C0();
+        dialog.timestamp = timeevent_current_datetime();
         dialog.entries_length = 0;
         dialog.entries_capacity = 0;
         dialog.entries = NULL;
@@ -446,14 +460,48 @@ bool dialog_load(const char* path, int* dlg_ptr)
     return true;
 }
 
+// FIX: refuse once the table is gone. `dialog_files` is freed and set to NULL
+// by `dialog_exit`, and the shutdown path reaches here afterwards: `gamelib_exit`
+// tears its module table down in reverse and "Dialog" (gamelib.c:157) sits after
+// "Map" (:150), so dialog is shut down first and then map teardown deletes every
+// object, announcing each through `ui_notify_object_destroyed`. If the destroyed
+// object is one you were talking to, `dialog_ui_end_dialog` arrives here and
+// decrements through a NULL - a segfault after the save is already written.
+//
+// **Both halves of that are faithful**, verified against the binary: the
+// original's `dialog_unload` is equally unguarded (0x412F40 loads the pointer at
+// 0x5D1A08, computes `+ dlg*288 + 0x104`, and `dec DWORD PTR [eax]`), and its
+// `dialog_exit` NULLs the same pointer (`mov DWORD PTR ds:0x5d1a08,0x0` at
+// 0x412E03). Whether the original's teardown *order* matches has not been
+// checked, so it is likely but not proven that it crashes identically.
+//
+// **Fixed rather than reproduced, on zsogg's call (2026-08-29)**, for the reason
+// the file_cache scan was kept: matching the original here buys no observable
+// fidelity - the crash is after `gamelib_save` completes, so a player loses
+// nothing and sees at most a shell message - while reproducing it costs every
+// automated run its `atexit` handlers. That is not hypothetical: it is how this
+// was found, as a coverage census that silently produced no file.
+//
+// The guard is deliberately NULL-only. A bounds check on `dlg` would be a
+// second, unrelated change, and there is no evidence of an out-of-range index.
+// Found by the driven tig census (`harness/tig-census-input.py`) on Slot0010;
+// quirk 30 in MODDING-NOTES.md carries the backtrace.
+//
 // 0x412F40
 void dialog_unload(int dlg)
 {
+    if (dialog_files == NULL) {
+        return;
+    }
+
     dialog_files[dlg].refcount--;
 }
 
+// Releases a loaded dialog file: frees every entry, then the entry array, and
+// blanks the path so the slot reads as unused.
+//
 // 0x412F60
-void sub_412F60(int dlg)
+void dialog_file_free(int dlg)
 {
     int index;
 
@@ -467,8 +515,16 @@ void sub_412F60(int dlg)
     dialog_files_length--;
 }
 
-// 0x412FD0
-bool sub_412FD0(DialogState* state)
+/**
+ * Starts a conversation whose identifying fields (dlg, pc_obj, npc_obj, num,
+ * script_num) the caller has filled in. Fails if the NPC cannot speak; if the
+ * NPC is dead (speak-with-dead) or hostile it floats a race-based brushoff
+ * (DIALOG_STATUS_FLOAT_AND_END), otherwise it builds the first exchange at
+ * line `num`.
+ *
+ * 0x412FD0
+ */
+bool dialog_begin(DialogState* state)
 {
     int64_t pc_loc;
     int64_t npc_loc;
@@ -480,7 +536,7 @@ bool sub_412FD0(DialogState* state)
         return false;
     }
 
-    sub_4C1020(state->npc_obj, state->pc_obj);
+    reaction_current_set(state->npc_obj, state->pc_obj);
 
     if (critter_is_dead(state->npc_obj) || ai_check_kos(state->npc_obj, state->pc_obj) == AI_KOS_NO) {
         if (player_is_local_pc_obj(state->pc_obj)) {
@@ -495,74 +551,89 @@ bool sub_412FD0(DialogState* state)
             }
         }
 
-        state->field_17EC = state->num;
-        state->field_17E8 = 0;
-        sub_414E60(state, 0);
+        state->status_num = state->num;
+        state->status = DIALOG_STATUS_CONTINUE;
+        dialog_build_exchange(state, 0);
     } else {
         dialog_copy_npc_race_specific_msg(state->reply, state, 1000);
-        state->field_17E8 = 4;
+        state->status = DIALOG_STATUS_FLOAT_AND_END;
     }
 
     return true;
 }
 
-// 0x413130
-void sub_413130(DialogState* state, int index)
+/**
+ * Advances the conversation after the PC picks option `index`: runs the
+ * option's {Result} actions, then dispatches its stored response triple.
+ * When status is DIALOG_STATUS_BARTER this is the return-from-barter path -
+ * the pending response_val parked in status_num is decoded and dispatched
+ * instead. No-ops when the dialog has already handed control elsewhere.
+ *
+ * 0x413130
+ */
+void dialog_select_option(DialogState* state, int index)
 {
     int v1;
     int v2;
     int v3;
 
-    if (state->field_17E8 == 4
-        || state->field_17E8 == 5
-        || state->field_17E8 == 7
-        || state->field_17E8 == 6
-        || state->field_17E8 == 8
-        || state->field_17E8 == 9) {
+    if (state->status == DIALOG_STATUS_FLOAT_AND_END
+        || state->status == DIALOG_STATUS_CHAREDIT
+        || state->status == DIALOG_STATUS_SCHEMATICS
+        || state->status == DIALOG_STATUS_WORLDMAP
+        || state->status == DIALOG_STATUS_IDENTIFY
+        || state->status == DIALOG_STATUS_REPAIR) {
         return;
     }
 
     if (ai_can_speak(state->npc_obj, state->pc_obj, false) != AI_SPEAK_OK) {
-        state->field_17E8 = 1;
+        state->status = DIALOG_STATUS_RETURN_TO_SCRIPT;
         return;
     }
 
-    if (state->field_17E8 == 3) {
-        sub_417590(state->field_17EC, &v1, &v2);
+    if (state->status == DIALOG_STATUS_BARTER) {
+        dialog_response_val_decode(state->status_num, &v1, &v2);
         v3 = 0;
-    } else if (sub_415BA0(state, state->actions[index], index)) {
-        v1 = state->field_17F0[index];
-        v2 = state->field_1804[index];
-        v3 = state->field_1818[index];
+    } else if (dialog_perform_actions(state, state->actions[index], index)) {
+        v1 = state->option_response_types[index];
+        v2 = state->option_response_nums[index];
+        v3 = state->option_response_extras[index];
     } else {
         return;
     }
 
     if (critter_is_dead(state->npc_obj) || ai_check_kos(state->npc_obj, state->pc_obj) == AI_KOS_NO) {
-        sub_414810(v1, v2, v3, index, state);
+        dialog_perform_response(v1, v2, v3, index, state);
     } else {
         dialog_copy_npc_race_specific_msg(state->reply, state, 1000);
-        state->field_17E8 = 4;
+        state->status = DIALOG_STATUS_FLOAT_AND_END;
     }
 }
 
 // 0x413280
-void sub_413280(DialogState* state)
+void dialog_end(DialogState* state)
 {
-    sub_4C10A0(state->npc_obj, state->pc_obj);
+    reaction_current_reset(state->npc_obj, state->pc_obj);
 }
 
+// Builds the line an NPC greets the PC with, or an empty string if it cannot
+// speak - one of the `dialog_copy_npc_*_msg` family.
+//
+// A party member is greeted differently: the "1 0, 2 0, ... 8 0" string is a
+// set of dialog tests that steers `dialog_build_greeting` towards the
+// follower-specific lines instead of the stranger ones.
+//
 // 0x4132A0
-void sub_4132A0(int64_t npc_obj, int64_t pc_obj, char* buffer)
+void dialog_copy_npc_greeting_msg(int64_t npc_obj, int64_t pc_obj, char* buffer)
 {
     DialogState state;
 
     if (ai_can_speak(npc_obj, pc_obj, false) == AI_SPEAK_OK) {
         dialog_state_init(npc_obj, pc_obj, &state);
         if (critter_pc_leader_get(npc_obj) == pc_obj) {
-            sub_419260(&state, "1 0, 2 0, 3 0, 4 0, 5 0, 6 0, 7 0, 8 0");
+            dialog_build_greeting(&state, "1 0, 2 0, 3 0, 4 0, 5 0, 6 0, 7 0, 8 0");
         } else {
-            sub_419260(&state, NULL);
+            dialog_build_greeting(&state, NULL);
         }
         strcpy(buffer, state.reply);
     } else {
@@ -575,8 +646,8 @@ void dialog_state_init(int64_t npc_obj, int64_t pc_obj, DialogState* state)
 {
     state->npc_obj = npc_obj;
     state->pc_obj = pc_obj;
-    sub_443EB0(state->npc_obj, &(state->field_40));
-    sub_443EB0(state->pc_obj, &(state->field_10));
+    object_locator_init(state->npc_obj, &(state->field_40));
+    object_locator_init(state->pc_obj, &(state->field_10));
     state->script_num = 0;
 }
 
@@ -734,16 +805,22 @@ void dialog_copy_npc_let_me_handle_msg(int64_t npc_obj, int64_t pc_obj, char* bu
     }
 }
 
+// Builds the NPC's line for `state->num` into `state->reply`.
+//
+// `force` skips the `ai_can_speak` check. Script actions pass true, because a
+// script that says to speak a line means it; the DIALOG_ACTION_FL float-line
+// path passes false, so a critter that has been silenced stays silent.
+//
 // 0x413A30
-void sub_413A30(DialogState* a1, bool a2)
+void dialog_build_line(DialogState* state, bool force)
 {
-    if (a2 || ai_can_speak(a1->npc_obj, a1->pc_obj, false) == AI_SPEAK_OK) {
-        a1->field_17EC = a1->num;
-        a1->field_17E8 = 0;
-        sub_416840(a1, 0);
+    if (force || ai_can_speak(state->npc_obj, state->pc_obj, false) == AI_SPEAK_OK) {
+        state->status_num = state->num;
+        state->status = DIALOG_STATUS_CONTINUE;
+        dialog_build_npc_reply(state, 0);
     } else {
-        a1->reply[0] = '\0';
-        a1->speech_id = -1;
+        state->reply[0] = '\0';
+        state->speech_id = -1;
     }
 }
 
@@ -1153,125 +1230,141 @@ void dialog_copy_npc_repair_msg(int64_t npc_obj, int64_t pc_obj, char* buffer)
     }
 }
 
-// 0x414810
-void sub_414810(int a1, int a2, int a3, int a4, DialogState* a5)
+/**
+ * Dispatches the follow-up for a chosen PC option: the stored
+ * (type, num, extra) triple from the option_response_* arrays. `extra` is
+ * typically the response_val to resume at once a generated-dialog flow
+ * completes; `option_index` lets handlers re-read the chosen option's packed
+ * parameter text.
+ *
+ * 0x414810
+ */
+void dialog_perform_response(int type, int num, int extra, int option_index, DialogState* state)
 {
     int v1[100];
     int cnt;
 
-    switch (a1) {
-    case 0:
-        a5->field_17EC = a2;
-        a5->field_17E8 = 0;
-        sub_414E60(a5, 0);
+    switch (type) {
+    case DIALOG_RESPONSE_GO_TO_LINE:
+        state->status_num = num;
+        state->status = DIALOG_STATUS_CONTINUE;
+        dialog_build_exchange(state, 0);
         break;
-    case 1:
-        a5->field_17E8 = 1;
+    case DIALOG_RESPONSE_RETURN_TO_SCRIPT:
+        state->status = DIALOG_STATUS_RETURN_TO_SCRIPT;
         break;
-    case 2:
-        a5->field_17EC = a2;
-        a5->field_17E8 = 2;
+    case DIALOG_RESPONSE_RUN_SCRIPT_LINE:
+        state->status_num = num;
+        state->status = DIALOG_STATUS_RUN_SCRIPT_LINE;
         break;
-    case 3:
-        a5->field_17EC = a2;
-        a5->field_17E8 = 3;
+    case DIALOG_RESPONSE_BARTER:
+        state->status_num = num;
+        state->status = DIALOG_STATUS_BARTER;
         break;
-    case 4:
-        sub_418B30(a2, a5);
+    case DIALOG_RESPONSE_PAY_MONEY:
+        dialog_pay_money(num, state);
         break;
-    case 5:
-        cnt = dialog_parse_params(v1, &(a5->options[a4][strlen(a5->options[a4]) + 1]));
-        dialog_offer_training(v1, cnt, a2, a5);
+    case DIALOG_RESPONSE_OFFER_TRAINING:
+        cnt = dialog_parse_params(v1, &(state->options[option_index][strlen(state->options[option_index]) + 1]));
+        dialog_offer_training(v1, cnt, num, state);
         break;
-    case 6:
-        dialog_ask_money_for_training(a2, a5);
+    case DIALOG_RESPONSE_ASK_MONEY_FOR_TRAINING:
+        dialog_ask_money_for_training(num, state);
         break;
-    case 7:
-        dialog_perform_training(a2, a5);
+    case DIALOG_RESPONSE_PERFORM_TRAINING:
+        dialog_perform_training(num, state);
         break;
-    case 8: {
+    case DIALOG_RESPONSE_ASK_MONEY_FOR_RUMOR: {
         char* pch;
         int cost;
 
-        pch = strchr(&(a5->options[a4][strlen(a5->options[a4]) + 1]), '$');
+        pch = strchr(&(state->options[option_index][strlen(state->options[option_index]) + 1]), '$');
         cost = atoi(pch + 1);
 
         pch = strchr(pch, ',');
         cnt = dialog_parse_params(v1, pch + 1);
-        dialog_ask_money_for_rumor(cost, v1, cnt, a2, a5);
+        dialog_ask_money_for_rumor(cost, v1, cnt, num, state);
         break;
     }
-    case 9:
-        dialog_tell_rumor(a2, a5->field_17F0[1], a5->field_1804[1], a5);
+    case DIALOG_RESPONSE_TELL_RUMOR:
+        dialog_tell_rumor(num, state->option_response_types[1], state->option_response_nums[1], state);
         break;
-    case 10:
-        dialog_insult_reply(a2, a3, a5);
+    case DIALOG_RESPONSE_INSULT_REPLY:
+        dialog_insult_reply(num, extra, state);
         break;
-    case 11:
-        dialog_offer_healing(DIALOG_HEALING_OFFER_OPTIONS, a2, a5);
+    case DIALOG_RESPONSE_OFFER_HEALING:
+        dialog_offer_healing(DIALOG_HEALING_OFFER_OPTIONS, num, state);
         break;
-    case 12:
-        dialog_offer_healing(DIALOG_HEALING_OFFER_MAGICKAL_HEALING, a2, a5);
+    case DIALOG_RESPONSE_OFFER_MAGICKAL_HEALING:
+        dialog_offer_healing(DIALOG_HEALING_OFFER_MAGICKAL_HEALING, num, state);
         break;
-    case 13:
-        dialog_offer_healing(DIALOG_HEALING_OFFER_MAGICKAL_POISON_HEALING, a2, a5);
+    case DIALOG_RESPONSE_OFFER_MAGICKAL_POISON_HEALING:
+        dialog_offer_healing(DIALOG_HEALING_OFFER_MAGICKAL_POISON_HEALING, num, state);
         break;
-    case 14:
-        dialog_ask_money_for_skill(a2, a3, a5);
+    case DIALOG_RESPONSE_ASK_MONEY_FOR_SKILL:
+        dialog_ask_money_for_skill(num, extra, state);
         break;
-    case 15:
-        dialog_ask_money_for_spell(a2, a3, a5);
+    case DIALOG_RESPONSE_ASK_MONEY_FOR_SPELL:
+        dialog_ask_money_for_spell(num, extra, state);
         break;
-    case 16:
-        dialog_use_skill(a2, a5->field_17F0[1], a5->field_1804[1], a5);
+    case DIALOG_RESPONSE_USE_SKILL:
+        dialog_use_skill(num, state->option_response_types[1], state->option_response_nums[1], state);
         break;
-    case 17:
-        dialog_use_spell(a2, a5->field_17F0[1], a5->field_1804[1], a5);
+    case DIALOG_RESPONSE_USE_SPELL:
+        dialog_use_spell(num, state->option_response_types[1], state->option_response_nums[1], state);
         break;
-    case 18:
-        dialog_offer_directions(&(a5->options[a4][strlen(a5->options[a4]) + 1]), a2, a3, false, a5);
+    case DIALOG_RESPONSE_OFFER_DIRECTIONS:
+        dialog_offer_directions(&(state->options[option_index][strlen(state->options[option_index]) + 1]), num, extra, false, state);
         break;
-    case 19:
-        dialog_ask_money_for_directions(a5->field_17EC, a2, a3, a5);
+    case DIALOG_RESPONSE_ASK_MONEY_FOR_DIRECTIONS:
+        dialog_ask_money_for_directions(state->status_num, num, extra, state);
         break;
-    case 20:
-        dialog_give_directions(a2, a5->field_17F0[1], a5->field_1804[1], a5);
+    case DIALOG_RESPONSE_GIVE_DIRECTIONS:
+        dialog_give_directions(num, state->option_response_types[1], state->option_response_nums[1], state);
         break;
-    case 21:
-        dialog_offer_directions(&(a5->options[a4][strlen(a5->options[a4]) + 1]), a2, a3, true, a5);
+    case DIALOG_RESPONSE_OFFER_MARK_AREA:
+        dialog_offer_directions(&(state->options[option_index][strlen(state->options[option_index]) + 1]), num, extra, true, state);
         break;
-    case 22:
-        dialog_ask_money_for_mark_area(a5->field_17EC, a2, a3, a5);
+    case DIALOG_RESPONSE_ASK_MONEY_FOR_MARK_AREA:
+        dialog_ask_money_for_mark_area(state->status_num, num, extra, state);
         break;
-    case 23:
-        dialog_mark_area(a2, a5->field_17F0[1], a5->field_1804[1], a5);
+    case DIALOG_RESPONSE_MARK_AREA:
+        dialog_mark_area(num, state->option_response_types[1], state->option_response_nums[1], state);
         break;
-    case 24:
-        dialog_check_story(a2, a5);
+    case DIALOG_RESPONSE_CHECK_STORY:
+        dialog_check_story(num, state);
         break;
-    case 25:
-        dialog_ask_about_buying_newspapers(a2, a5);
+    case DIALOG_RESPONSE_ASK_ABOUT_NEWSPAPERS:
+        dialog_ask_about_buying_newspapers(num, state);
         break;
-    case 26:
-        dialog_offer_today_newspaper(a2, a5);
+    case DIALOG_RESPONSE_OFFER_TODAY_NEWSPAPER:
+        dialog_offer_today_newspaper(num, state);
         break;
-    case 27:
-        dialog_offer_older_newspaper(a2, a5);
+    case DIALOG_RESPONSE_OFFER_OLDER_NEWSPAPER:
+        dialog_offer_older_newspaper(num, state);
         break;
-    case 28:
-        dialog_ask_money_for_newspaper(a2, a3, a5);
+    case DIALOG_RESPONSE_ASK_MONEY_FOR_NEWSPAPER:
+        dialog_ask_money_for_newspaper(num, extra, state);
         break;
-    case 29:
-        dialog_buy_newspaper(a2, a5->field_17F0[1], a5->field_1804[1], a5);
+    case DIALOG_RESPONSE_BUY_NEWSPAPER:
+        dialog_buy_newspaper(num, state->option_response_types[1], state->option_response_nums[1], state);
         break;
-    case 30:
-        a5->field_17E8 = 6;
+    case DIALOG_RESPONSE_WORLDMAP:
+        state->status = DIALOG_STATUS_WORLDMAP;
         break;
     }
 }
 
-// 0x414E60
-void sub_414E60(DialogState* a1, bool randomize)
+/**
+ * Builds the exchange the UI displays: the NPC reply for the line in
+ * status_num plus up to five eligible PC options. When every candidate
+ * option is filtered out, offers a single generic farewell that returns to
+ * the script. `randomize` replays the exchange with the stored seed instead
+ * of drawing a fresh one, so generated text comes out identical.
+ *
+ * 0x414E60
+ */
+void dialog_build_exchange(DialogState* a1, bool randomize)
 {
     int index;
     int v1[5];
@@ -1288,25 +1381,55 @@ void sub_414E60(DialogState* a1, bool randomize)
         a1->seed = random_seed_generate();
     }
 
-    if (sub_416840(a1, randomize)) {
-        a1->num_options = sub_414F50(a1, v1);
+    if (dialog_build_npc_reply(a1, randomize)) {
+        a1->num_options = dialog_collect_pc_options(a1, v1);
         v2 = 0;
         for (index = 0; index < a1->num_options; index++) {
-            if (!sub_416C10(v1[index], index - v2, a1)) {
+            if (!dialog_build_pc_option(v1[index], index - v2, a1)) {
                 v2++;
             }
         }
         a1->num_options -= v2;
         if (a1->num_options == 0) {
             dialog_copy_pc_generic_msg(a1->options[0], a1, 400, 499);
-            a1->field_17F0[0] = 1;
+            a1->option_response_types[0] = DIALOG_RESPONSE_RETURN_TO_SCRIPT;
             a1->num_options = 1;
         }
     }
 }
 
+// Does this entry qualify as a player option right now?
+//
+// Lifted verbatim out of `dialog_collect_pc_options`'s loop so the adjacency
+// pass and the parent-link pass cannot drift apart. That mattered enough to
+// factor: two copies of a gender/intelligence/condition test is exactly the
+// shape of thing that stays correct for a year and then does not.
+//
+// `iq == 0` marks an NPC line rather than an option, so it never qualifies. The
+// adjacency pass treats it as the end of the block; the parent pass simply
+// skips it, since an NPC line carrying a parent marker would be a mod's mistake
+// rather than something to honour.
+static bool dialog_option_qualifies(DialogState* a1, DialogFileEntry* entry,
+    int gender, int intelligence)
+{
+    if (entry->iq == 0) {
+        return false;
+    }
+
+    if (entry->data.gender != -1 && entry->data.gender != gender) {
+        return false;
+    }
+
+    if (!((entry->iq < 0 && intelligence <= -entry->iq)
+            || (entry->iq >= 0 && intelligence >= entry->iq))) {
+        return false;
+    }
+
+    return entry->conditions == NULL || dialog_check_conditions(a1, entry->conditions);
+}
+
 // 0x414F50
-int sub_414F50(DialogState* a1, int* a2)
+int dialog_collect_pc_options(DialogState* a1, int* a2)
 {
     DialogFileEntry key;
     int gender;
@@ -1316,7 +1439,7 @@ int sub_414F50(DialogState* a1, int* a2)
     int idx;
     int cnt;
 
-    key.num = a1->field_17EC;
+    key.num = a1->status_num;
     gender = stat_level_get(a1->pc_obj, STAT_GENDER);
     intelligence = stat_level_get(a1->pc_obj, STAT_INTELLIGENCE);
 
@@ -1338,18 +1461,53 @@ int sub_414F50(DialogState* a1, int* a2)
 
     cnt = 0;
 
+    // Pass one, the original's: options are the entries that follow this node
+    // numerically, up to the next NPC line. `entries` is sorted by `num`
+    // (`dialog_file_load` qsorts it), so "the next array slot" means "the next
+    // line number".
+    //
+    // NOTE: the original returns from inside this loop. It is a `break` now so
+    // that pass two can follow; the behaviour when there is no parent-linked
+    // option is identical, because pass two then adds nothing.
     for (idx = (int)(entry - dialog->entries) + 1; idx < dialog->entries_length && cnt < 5; idx++) {
         entry = &(dialog->entries[idx]);
         if (entry->iq == 0) {
-            return cnt;
+            break;
         }
 
-        if (entry->data.gender == -1 || entry->data.gender == gender) {
-            if ((entry->iq < 0 && intelligence <= -entry->iq)
-                || (entry->iq >= 0 && intelligence >= entry->iq)) {
-                if (entry->conditions == NULL || sub_4150D0(a1, entry->conditions)) {
-                    a2[cnt++] = entry->num;
-                }
+        if (dialog_option_qualifies(a1, entry, gender, intelligence)) {
+            a2[cnt++] = entry->num;
+        }
+    }
+
+    // FIX: CE-only. Pass two - options that name this node with an `@N` marker
+    // instead of being numbered next to it.
+    //
+    // Why this exists: adjacency is a real constraint, not a stylistic one, and
+    // 48% of the 15,444 shipped nodes have NO free number before the next node.
+    // Without this a mod simply cannot add a player option to half the game's
+    // dialogue, however it is authored.
+    //
+    // Ordering is deliberate. Adjacent options come first and keep the numbers
+    // Troika chose; parent-linked ones fill whatever is left of the five slots,
+    // in line-number order because `entries` is sorted. So installing a mod can
+    // ADD an option to a node that had spare slots, and cannot displace one that
+    // did not - the failure mode is a mod's option not appearing, never a
+    // Troika option disappearing.
+    //
+    // The scan is linear over the file's entries, once per option menu. Files
+    // run to a few hundred entries, so this is not measurable; it is written as
+    // a plain scan rather than an index because a second index would be state to
+    // keep correct across `dialog_file_free` for no gain anyone could observe.
+    if (cnt < 5) {
+        for (idx = 0; idx < dialog->entries_length && cnt < 5; idx++) {
+            entry = &(dialog->entries[idx]);
+            if (entry->parent != a1->status_num) {
+                continue;
+            }
+
+            if (dialog_option_qualifies(a1, entry, gender, intelligence)) {
+                a2[cnt++] = entry->num;
             }
         }
     }
@@ -1358,7 +1516,7 @@ int sub_414F50(DialogState* a1, int* a2)
 }
 
 // 0x4150D0
-bool sub_4150D0(DialogState* a1, char* a2)
+bool dialog_check_conditions(DialogState* a1, char* a2)
 {
     char* pch;
     int cond;
@@ -1371,6 +1529,7 @@ bool sub_4150D0(DialogState* a1, char* a2)
     int v39;
     int v40;
     bool inverse;
+    bool following;
     int64_t substitute_inventory_obj;
     char code[3];
 
@@ -1392,14 +1551,17 @@ bool sub_4150D0(DialogState* a1, char* a2)
 
         code[0] = *pch++;
         if (*pch == '\0') {
-            break;
+            // FIX (porting bug #381): a code letter with nothing after it
+            // fails the whole condition (0x415152-0x415156, `je 0x415aed`, the
+            // `return 0` exit); CE broke out of the loop and passed it.
+            return false;
         }
 
         code[1] = *pch++;
 
         value = atoi(pch);
         for (cond = 0; cond < DIALOG_COND_COUNT; cond++) {
-            if (SDL_strcasecmp(off_5A06BC[cond], code) == 0) {
+            if (tig_strcasecmp(dialog_cond_codes[cond], code) == 0) {
                 break;
             }
         }
@@ -1472,17 +1634,17 @@ bool sub_4150D0(DialogState* a1, char* a2)
             }
             break;
         case DIALOG_COND_GV:
-            if (script_global_var_get(value) != sub_4167C0(pch)) {
+            if (script_global_var_get(value) != dialog_parse_second_number(pch)) {
                 return false;
             }
             break;
         case DIALOG_COND_GF:
-            if (script_global_flag_get(value) != sub_4167C0(pch)) {
+            if (script_global_flag_get(value) != dialog_parse_second_number(pch)) {
                 return false;
             }
             break;
         case DIALOG_COND_QU:
-            if (quest_state_get(a1->pc_obj, value) != sub_4167C0(pch)) {
+            if (quest_state_get(a1->pc_obj, value) != dialog_parse_second_number(pch)) {
                 return false;
             }
             break;
@@ -1506,8 +1668,13 @@ bool sub_4150D0(DialogState* a1, char* a2)
                 node = node->next;
             }
             object_list_destroy(&followers);
+            // FIX (porting bug #66): `$$ -N` passes while the party holds at
+            // most N gold. The original fails it when `-value < gold` (case
+            // 10 of 0x4150D0); CE compared the gold with the still negative
+            // value, so the test always failed and every "can't afford it" option
+            // (1,097 shipped uses in 69 dialogs) stayed hidden.
             if (value < 0) {
-                if (gold > value) {
+                if (gold > -value) {
                     return false;
                 }
             } else {
@@ -1557,17 +1724,17 @@ bool sub_4150D0(DialogState* a1, char* a2)
             }
             break;
         case DIALOG_COND_LF:
-            if (script_local_flag_get(a1->npc_obj, SAP_DIALOG, value) != sub_4167C0(pch)) {
+            if (script_local_flag_get(a1->npc_obj, SAP_DIALOG, value) != dialog_parse_second_number(pch)) {
                 return false;
             }
             break;
         case DIALOG_COND_LC:
-            if (script_local_counter_get(a1->npc_obj, SAP_DIALOG, value) != sub_4167C0(pch)) {
+            if (script_local_counter_get(a1->npc_obj, SAP_DIALOG, value) != dialog_parse_second_number(pch)) {
                 return false;
             }
             break;
         case DIALOG_COND_TR:
-            training = sub_4167C0(pch);
+            training = dialog_parse_second_number(pch);
             if (IS_TECH_SKILL(value)) {
                 if (training < 0) {
                     if (tech_skill_training_get(a1->pc_obj, GET_TECH_SKILL(value)) > -training) {
@@ -1591,7 +1758,7 @@ bool sub_4150D0(DialogState* a1, char* a2)
             }
             break;
         case DIALOG_COND_SK:
-            level = sub_4167C0(pch);
+            level = dialog_parse_second_number(pch);
             if (IS_TECH_SKILL(value)) {
                 if (level < 0) {
                     if (tech_skill_level(a1->pc_obj, GET_TECH_SKILL(value)) > -level) {
@@ -1637,29 +1804,42 @@ bool sub_4150D0(DialogState* a1, char* a2)
             }
             break;
         case DIALOG_COND_FO:
+            // FIX (porting bug #380): `fo 1` passes for a follower of the PC
+            // and `fo 0` for anyone else. The original computes `leader == pc`
+            // (0x4156A0-0x4156BD) and fails `fo 0` when it holds (0x4156C3)
+            // and `fo 1` when it does not (0x41595D), as Troika's Eventscripts
+            // says; CE had them swapped, so a following Weldo hid "I need you
+            // to do something..." (01077 {294}, {301}). The leader is read
+            // whatever the value, as there.
+            following = critter_leader_get(a1->npc_obj) == a1->pc_obj;
             if (value == 0) {
-                if (critter_leader_get(a1->npc_obj) != a1->pc_obj) {
+                if (following) {
                     return false;
                 }
             } else if (value == 1) {
-                if (critter_leader_get(a1->npc_obj) == a1->pc_obj) {
+                if (!following) {
                     return false;
                 }
             }
             break;
         case DIALOG_COND_LE:
+            // FIX (porting bug #67): the PC's level, not its negation. The
+            // original's case 0x14 loads STAT_LEVEL (0x11) into the shared
+            // positive/negative compare at 0x4156E2; CE negated it, copying
+            // the `ta` (negative aptitude) case, so `le N` always failed and
+            // `le -N` always passed (01607, the Boil guard).
             if (value < 0) {
-                if (-stat_level_get(a1->pc_obj, STAT_LEVEL) > -value) {
+                if (stat_level_get(a1->pc_obj, STAT_LEVEL) > -value) {
                     return false;
                 }
             } else {
-                if (-stat_level_get(a1->pc_obj, STAT_LEVEL) < value) {
+                if (stat_level_get(a1->pc_obj, STAT_LEVEL) < value) {
                     return false;
                 }
             }
             break;
         case DIALOG_COND_QB:
-            if (quest_state_get(a1->pc_obj, value) > sub_4167C0(pch)) {
+            if (quest_state_get(a1->pc_obj, value) > dialog_parse_second_number(pch)) {
                 return false;
             }
             break;
@@ -1707,7 +1887,7 @@ bool sub_4150D0(DialogState* a1, char* a2)
             }
             break;
         case DIALOG_COND_QA:
-            if (quest_state_get(a1->pc_obj, value) < sub_4167C0(pch)) {
+            if (quest_state_get(a1->pc_obj, value) < dialog_parse_second_number(pch)) {
                 return false;
             }
             break;
@@ -1783,12 +1963,12 @@ bool sub_4150D0(DialogState* a1, char* a2)
             }
             break;
         case DIALOG_COND_PV:
-            if (script_pc_var_get(a1->pc_obj, value) != sub_4167C0(pch)) {
+            if (script_pc_var_get(a1->pc_obj, value) != dialog_parse_second_number(pch)) {
                 return false;
             }
             break;
         case DIALOG_COND_PF:
-            if (script_pc_flag_get(a1->pc_obj, value) != sub_4167C0(pch)) {
+            if (script_pc_flag_get(a1->pc_obj, value) != dialog_parse_second_number(pch)) {
                 return false;
             }
             break;
@@ -1837,7 +2017,7 @@ bool sub_4150D0(DialogState* a1, char* a2)
             }
             break;
         case DIALOG_COND_SC:
-            v39 = sub_4167C0(pch);
+            v39 = dialog_parse_second_number(pch);
             v40 = spell_college_level_get(a1->pc_obj, value);
             if (v39 > 0) {
                 if (v40 < v39) {
@@ -1859,7 +2039,7 @@ bool sub_4150D0(DialogState* a1, char* a2)
 }
 
 // 0x415BA0
-bool sub_415BA0(DialogState* a1, char* a2, int a3)
+bool dialog_perform_actions(DialogState* a1, char* a2, int a3)
 {
     char* pch;
     int act;
@@ -1888,14 +2068,18 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
 
         code[0] = *pch++;
         if (*pch == '\0') {
-            break;
+            // FIX (porting bug #381): a code letter with nothing after it
+            // returns at once (0x415C4C-0x415C50, `je 0x41671f`), past the
+            // attack a `co` earlier in the string asked for (0x4166FB-0x41671C);
+            // CE broke out of the loop and attacked.
+            return v57;
         }
 
         code[1] = *pch++;
 
         value = atoi(pch);
         for (act = 0; act < DIALOG_ACTION_COUNT; act++) {
-            if (SDL_strcasecmp(off_5A0750[act], code) == 0) {
+            if (tig_strcasecmp(dialog_action_codes[act], code) == 0) {
                 break;
             }
         }
@@ -1923,6 +2107,13 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
 
                         total_gold = item_gold_get(node->obj);
                         item_gold_transfer(node->obj, a1->npc_obj, value, OBJ_HANDLE_NULL);
+
+                        // FIX (porting bug #75): what this follower held comes
+                        // off the remainder before the next is asked, as the
+                        // original's loop does (`iVar7 -= iVar6` in its
+                        // increment); CE asked every follower for the full
+                        // remainder.
+                        value -= total_gold;
 
                         node = node->next;
                     }
@@ -1956,22 +2147,22 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
             break;
         }
         case DIALOG_ACTION_QU:
-            quest_state_set(a1->pc_obj, value, sub_4167C0(pch), a1->npc_obj);
+            quest_state_set(a1->pc_obj, value, dialog_parse_second_number(pch), a1->npc_obj);
             break;
         case DIALOG_ACTION_FL:
             a1->num = value;
-            sub_413A30(a1, false);
-            a1->field_17E8 = 4;
+            dialog_build_line(a1, false);
+            a1->status = DIALOG_STATUS_FLOAT_AND_END;
             v57 = false;
             break;
         case DIALOG_ACTION_CO:
             attack = true;
             break;
         case DIALOG_ACTION_GV:
-            script_global_var_set(value, sub_4167C0(pch));
+            script_global_var_set(value, dialog_parse_second_number(pch));
             break;
         case DIALOG_ACTION_GF:
-            script_global_flag_set(value, sub_4167C0(pch));
+            script_global_flag_set(value, dialog_parse_second_number(pch));
             break;
         case DIALOG_ACTION_MM:
             area_set_known(a1->pc_obj, value);
@@ -2022,7 +2213,7 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
                     item_parent(item_obj, &parent_obj);
                     if (parent_obj != a1->pc_obj) {
                         item_remove(item_obj);
-                        sub_466E50(item_obj, obj_field_int64_get(a1->pc_obj, OBJ_F_LOCATION));
+                        item_drop_at_loc(item_obj, obj_field_int64_get(a1->pc_obj, OBJ_F_LOCATION));
                     }
                 }
             } else {
@@ -2046,7 +2237,7 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
                     if (parent_obj != a1->npc_obj) {
                         if (critter_pc_leader_get(a1->npc_obj) != OBJ_HANDLE_NULL) {
                             item_remove(item_obj);
-                            sub_466E50(item_obj, obj_field_int64_get(a1->npc_obj, OBJ_F_LOCATION));
+                            item_drop_at_loc(item_obj, obj_field_int64_get(a1->npc_obj, OBJ_F_LOCATION));
                         } else {
                             object_destroy(item_obj);
                         }
@@ -2056,15 +2247,15 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
             break;
         }
         case DIALOG_ACTION_LF:
-            script_local_flag_set(a1->npc_obj, SAP_DIALOG, value, sub_4167C0(pch));
+            script_local_flag_set(a1->npc_obj, SAP_DIALOG, value, dialog_parse_second_number(pch));
             break;
         case DIALOG_ACTION_LC:
-            script_local_counter_set(a1->npc_obj, SAP_DIALOG, value, sub_4167C0(pch));
+            script_local_counter_set(a1->npc_obj, SAP_DIALOG, value, dialog_parse_second_number(pch));
             break;
         case DIALOG_ACTION_TR: {
             int training;
 
-            training = sub_4167C0(pch);
+            training = dialog_parse_second_number(pch);
             if (IS_TECH_SKILL(value)) {
                 tech_skill_training_set(a1->pc_obj, GET_TECH_SKILL(value), training);
             } else {
@@ -2082,20 +2273,20 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
             int v41;
             int rc;
 
-            v41 = sub_4167C0(pch);
+            v41 = dialog_parse_second_number(pch);
             rc = ai_check_follow(a1->npc_obj, a1->pc_obj, value);
             if (rc == AI_FOLLOW_OK) {
                 critter_follow(a1->npc_obj, a1->pc_obj, value);
-                a1->field_17EC = v41;
-                a1->field_17E8 = 0;
-                sub_414E60(a1, false);
+                a1->status_num = v41;
+                a1->status = DIALOG_STATUS_CONTINUE;
+                dialog_build_exchange(a1, false);
                 v57 = false;
             } else {
                 dialog_copy_npc_wont_follow_msg(a1->npc_obj, a1->pc_obj, rc, a1->reply, &(a1->speech_id));
                 a1->num_options = 1;
                 dialog_copy_pc_generic_msg(a1->options[0], a1, 600, 699);
-                a1->field_17F0[0] = a1->field_17F0[a3];
-                a1->field_1804[0] = a1->field_1804[a3];
+                a1->option_response_types[0] = a1->option_response_types[a3];
+                a1->option_response_nums[0] = a1->option_response_nums[a3];
                 a1->actions[0] = 0;
                 v57 = false;
             }
@@ -2120,30 +2311,30 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
             int v43;
             int rc;
 
-            v43 = sub_4167C0(pch);
+            v43 = dialog_parse_second_number(pch);
             rc = ai_check_follow(a1->npc_obj, a1->pc_obj, value);
             if (rc == AI_FOLLOW_OK) {
                 ai_npc_unwait(a1->npc_obj, value);
-                a1->field_17EC = v43;
-                a1->field_17E8 = 0;
-                sub_414E60(a1, false);
+                a1->status_num = v43;
+                a1->status = DIALOG_STATUS_CONTINUE;
+                dialog_build_exchange(a1, false);
                 v57 = false;
             } else {
                 dialog_copy_npc_wont_follow_msg(a1->npc_obj, a1->pc_obj, rc, a1->reply, &(a1->speech_id));
                 a1->num_options = 1;
                 dialog_copy_pc_generic_msg(a1->options[0], a1, 600, 699);
-                a1->field_17F0[0] = a1->field_17F0[a3];
-                a1->field_1804[0] = a1->field_1804[a3];
+                a1->option_response_types[0] = a1->option_response_types[a3];
+                a1->option_response_nums[0] = a1->option_response_nums[a3];
                 a1->actions[0] = NULL;
                 v57 = false;
             }
             break;
         }
         case DIALOG_ACTION_PV:
-            script_pc_var_set(a1->pc_obj, value, sub_4167C0(pch));
+            script_pc_var_set(a1->pc_obj, value, dialog_parse_second_number(pch));
             break;
         case DIALOG_ACTION_PF:
-            script_pc_flag_set(a1->pc_obj, value, sub_4167C0(pch));
+            script_pc_flag_set(a1->pc_obj, value, dialog_parse_second_number(pch));
             break;
         case DIALOG_ACTION_XP:
             critter_give_xp(a1->pc_obj, quest_get_xp(value));
@@ -2159,11 +2350,11 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
             }
             break;
         case DIALOG_ACTION_NP:
-            newspaper_enqueue(value, sub_4167C0(pch));
+            newspaper_enqueue(value, dialog_parse_second_number(pch));
             break;
         case DIALOG_ACTION_CE:
             dialog_copy_npc_order_ok_msg(a1->npc_obj, a1->pc_obj, a1->reply, &(a1->speech_id));
-            a1->field_17E8 = 5;
+            a1->status = DIALOG_STATUS_CHAREDIT;
             v57 = false;
             break;
         case DIALOG_ACTION_FP:
@@ -2173,7 +2364,7 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
             break;
         case DIALOG_ACTION_SU:
             dialog_copy_npc_order_ok_msg(a1->npc_obj, a1->pc_obj, a1->reply, &(a1->speech_id));
-            a1->field_17E8 = 7;
+            a1->status = DIALOG_STATUS_SCHEMATICS;
             v57 = false;
             break;
         case DIALOG_ACTION_OR:
@@ -2181,12 +2372,12 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
             break;
         case DIALOG_ACTION_II:
             dialog_copy_npc_order_ok_msg(a1->npc_obj, a1->pc_obj, a1->reply, &(a1->speech_id));
-            a1->field_17E8 = 8;
+            a1->status = DIALOG_STATUS_IDENTIFY;
             v57 = false;
             break;
         case DIALOG_ACTION_RI:
             dialog_copy_npc_order_ok_msg(a1->npc_obj, a1->pc_obj, a1->reply, &(a1->speech_id));
-            a1->field_17E8 = 9;
+            a1->status = DIALOG_STATUS_REPAIR;
             v57 = false;
             break;
         case DIALOG_ACTION_ET: {
@@ -2194,7 +2385,7 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
             int training;
             int level;
 
-            v50 = sub_4167C0(pch);
+            v50 = dialog_parse_second_number(pch);
             if (IS_TECH_SKILL(value)) {
                 level = tech_skill_level(a1->pc_obj, GET_TECH_SKILL(value));
                 training = tech_skill_training_get(a1->pc_obj, GET_TECH_SKILL(value));
@@ -2208,8 +2399,8 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
                 dialog_copy_npc_generic_msg(a1->reply, a1, 6200, 6299);
                 a1->num_options = 1;
                 dialog_copy_pc_generic_msg(a1->options[0], a1, 600, 699);
-                a1->field_17F0[0] = a1->field_17F0[a3];
-                a1->field_1804[0] = a1->field_1804[a3];
+                a1->option_response_types[0] = a1->option_response_types[a3];
+                a1->option_response_nums[0] = a1->option_response_nums[a3];
                 a1->actions[0] = NULL;
                 v57 = false;
             } else if (training < TRAINING_APPRENTICE) {
@@ -2217,14 +2408,14 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
                 dialog_copy_npc_generic_msg(a1->reply, a1, 6300, 6399);
                 a1->num_options = 1;
                 dialog_copy_pc_generic_msg(a1->options[0], a1, 600, 699);
-                a1->field_17F0[0] = a1->field_17F0[a3];
-                a1->field_1804[0] = a1->field_1804[a3];
+                a1->option_response_types[0] = a1->option_response_types[a3];
+                a1->option_response_nums[0] = a1->option_response_nums[a3];
                 a1->actions[0] = NULL;
                 v57 = false;
             } else {
-                a1->field_17EC = v50;
-                a1->field_17E8 = 0;
-                sub_414E60(a1, false);
+                a1->status_num = v50;
+                a1->status = DIALOG_STATUS_CONTINUE;
+                dialog_build_exchange(a1, false);
                 v57 = false;
             }
             break;
@@ -2243,7 +2434,7 @@ bool sub_415BA0(DialogState* a1, char* a2, int a3)
 }
 
 // 0x4167C0
-int sub_4167C0(const char* str)
+int dialog_parse_second_number(const char* str)
 {
     while (SDL_isspace(*str)) {
         str++;
@@ -2256,12 +2447,19 @@ int sub_4167C0(const char* str)
     return atoi(str);
 }
 
-// 0x416840
-bool sub_416840(DialogState* a1, bool a2)
+/**
+ * Fetches the NPC line in status_num and renders its reply text, running the
+ * line's {Result} actions (skipped on replay) and capturing its voice-over
+ * id. Generated-dialog NPC opcodes are handled here: {G:} greetings, {I:}
+ * insults, {M:} money begging, {R:} rumors (GeneratedDialog.doc).
+ *
+ * 0x416840
+ */
+bool dialog_build_npc_reply(DialogState* a1, bool a2)
 {
     DialogFileEntry entry;
 
-    entry.num = a1->field_17EC;
+    entry.num = a1->status_num;
     if (!dialog_search(a1->dlg, &entry)) {
         a1->speech_id = -1;
         a1->reply[0] = ' ';
@@ -2270,28 +2468,31 @@ bool sub_416840(DialogState* a1, bool a2)
     }
 
     a1->field_1840 = entry.response_val;
-    a1->speech_id = sub_4189C0(entry.conditions, a1->script_num);
+    a1->speech_id = dialog_speech_id_pack(entry.conditions, a1->script_num);
 
     if (!a2) {
-        sub_415BA0(a1, entry.actions, 0);
+        dialog_perform_actions(a1, entry.actions, 0);
     }
 
-    if (SDL_strncasecmp(entry.str, "g:", 2) == 0) {
-        sub_419260(a1, &(entry.str[2]));
+    if (tig_strncasecmp(entry.str, "g:", 2) == 0) {
+        dialog_build_greeting(a1, &(entry.str[2]));
 
-        if (a1->field_17E8) {
+        // FIX (porting bug #390): only a float-and-end ends the exchange
+        // here (0x4168F9 `cmp eax,0x4`, `jne 0x416a98`); CE ended it on any
+        // status, so a greeting whose action opened a screen drew no options.
+        if (a1->status == DIALOG_STATUS_FLOAT_AND_END) {
             a1->num_options = 0;
             return false;
         }
         return true;
     }
 
-    if (SDL_strcasecmp(entry.str, "i:") == 0) {
+    if (tig_strcasecmp(entry.str, "i:") == 0) {
         dialog_copy_npc_race_specific_msg(a1->reply, a1, 1000);
         return true;
     }
 
-    if (SDL_strncasecmp(entry.str, "m:", 2) == 0) {
+    if (tig_strncasecmp(entry.str, "m:", 2) == 0) {
         char* pch;
         int v2;
         int v3;
@@ -2306,14 +2507,14 @@ bool sub_416840(DialogState* a1, bool a2)
         pch = strchr(pch, ',') + 1;
         v3 = atoi(pch);
 
-        sub_417590(v3, &v4, &v5);
-        sub_417590(entry.response_val, &v6, &v7);
+        dialog_response_val_decode(v3, &v4, &v5);
+        dialog_response_val_decode(entry.response_val, &v6, &v7);
         dialog_ask_money(v2, v4, v5, v6, v7, a1);
 
         return false;
     }
 
-    if (SDL_strncasecmp(entry.str, "r:", 2) == 0) {
+    if (tig_strncasecmp(entry.str, "r:", 2) == 0) {
         char* pch;
         int cost;
         int cnt;
@@ -2331,9 +2532,9 @@ bool sub_416840(DialogState* a1, bool a2)
 
     if (obj_type_is_critter(obj_field_int32_get(a1->pc_obj, OBJ_F_TYPE))
         && stat_level_get(a1->pc_obj, STAT_GENDER) != GENDER_MALE) {
-        sub_416B00(a1->reply, entry.data.female_str, a1);
+        dialog_substitute_names(a1->reply, entry.data.female_str, a1);
     } else {
-        sub_416B00(a1->reply, entry.str, a1);
+        dialog_substitute_names(a1->reply, entry.str, a1);
     }
 
     return true;
@@ -2359,7 +2560,7 @@ bool dialog_search(int dlg, DialogFileEntry* entry)
 }
 
 // 0x416B00
-void sub_416B00(char* dst, char* src, DialogState* a3)
+void dialog_substitute_names(char* dst, char* src, DialogState* a3)
 {
     char* remainder;
     char* start;
@@ -2373,11 +2574,23 @@ void sub_416B00(char* dst, char* src, DialogState* a3)
         *start = '\0';
         strcat(dst, remainder);
         end = strchr(start + 1, '@');
+        // FIX: a line with an odd number of `@` has no closing one; the rest
+        // of the line is kept as written instead of dereferencing NULL
+        // (review 2026-10-22, finding 5).
+        if (end == NULL) {
+            *start = '@';
+            remainder = start;
+            break;
+        }
         *end = '\0';
-        if (SDL_strcasecmp(start + 1, "pcname") == 0) {
+        if (tig_strcasecmp(start + 1, "pcname") == 0) {
             object_examine(a3->pc_obj, OBJ_HANDLE_NULL, dst + strlen(dst));
-        } else if (SDL_strcasecmp(start + 1, "npcname") == 0) {
-            object_examine(a3->pc_obj, a3->npc_obj, dst + strlen(dst));
+        } else if (tig_strcasecmp(start + 1, "npcname") == 0) {
+            // FIX (porting bug #69): the NPC describes itself. The original
+            // pushes the NPC handle for both arguments (0x416BB8-0x416BBC);
+            // CE described the PC, so every `@npcname@` printed the player's
+            // own name (125 shipped uses, gd_npc_*.mes among them).
+            object_examine(a3->npc_obj, a3->npc_obj, dst + strlen(dst));
         }
 
         *start = '@';
@@ -2389,8 +2602,16 @@ void sub_416B00(char* dst, char* src, DialogState* a3)
     strcat(dst, remainder);
 }
 
-// 0x416C10
-bool sub_416C10(int a1, int a2, DialogState* a3)
+/**
+ * Fills PC option slot `a2` from dialog line `a1`: plain lines copy their
+ * text and decoded {R} response; generated-dialog opcodes ({A:} through
+ * {Z:}, GeneratedDialog.doc) get their text from the gd_pc mes files and the
+ * entry step of their flow as the response type. Returns false if the option
+ * cannot be offered (e.g. all directions already known).
+ *
+ * 0x416C10
+ */
+bool dialog_build_pc_option(int a1, int a2, DialogState* a3)
 {
     DialogFileEntry entry;
     char* pch;
@@ -2403,22 +2624,22 @@ bool sub_416C10(int a1, int a2, DialogState* a3)
     entry.num = a1;
     dialog_search(a3->dlg, &entry);
 
-    if (SDL_strcasecmp(entry.str, "a:") == 0) {
+    if (tig_strcasecmp(entry.str, "a:") == 0) {
         dialog_copy_pc_class_specific_msg(a3->options[a2], a3, 1000);
-        sub_417590(entry.response_val, &(a3->field_17F0[a2]), &(a3->field_1804[a2]));
-    } else if (SDL_strcasecmp(entry.str, "b:") == 0) {
+        dialog_response_val_decode(entry.response_val, &(a3->option_response_types[a2]), &(a3->option_response_nums[a2]));
+    } else if (tig_strcasecmp(entry.str, "b:") == 0) {
         if (critter_leader_get(a3->npc_obj) == a3->pc_obj) {
             dialog_copy_pc_generic_msg(a3->options[a2], a3, 1600, 1699);
         } else {
             dialog_copy_pc_generic_msg(a3->options[a2], a3, 300, 399);
         }
-        a3->field_17F0[a2] = 3;
-        a3->field_1804[a2] = entry.response_val;
-    } else if (SDL_strncasecmp(entry.str, "c:", 2) == 0) {
+        a3->option_response_types[a2] = DIALOG_RESPONSE_BARTER;
+        a3->option_response_nums[a2] = entry.response_val;
+    } else if (tig_strncasecmp(entry.str, "c:", 2) == 0) {
         dialog_copy_pc_story_msg(a3->options[a2], a3);
-        a3->field_17F0[a2] = 24;
-        a3->field_1804[a2] = entry.response_val;
-    } else if (SDL_strncasecmp(entry.str, "d:", 2) == 0) {
+        a3->option_response_types[a2] = DIALOG_RESPONSE_CHECK_STORY;
+        a3->option_response_nums[a2] = entry.response_val;
+    } else if (tig_strncasecmp(entry.str, "d:", 2) == 0) {
         pch = strchr(entry.str, ',');
         cnt = dialog_parse_params(values, pch + 1);
         if (filter_unknown_areas(a3->pc_obj, values, cnt) == 0) {
@@ -2428,70 +2649,70 @@ bool sub_416C10(int a1, int a2, DialogState* a3)
 
         pch = a3->options[a2];
         strcpy(&(pch[strlen(pch) + 1]), entry.str + 2);
-        a3->field_17F0[a2] = 18;
-        a3->field_1804[a2] = entry.response_val;
-        a3->field_1818[a2] = 0;
-    } else if (SDL_strcasecmp(entry.str, "e:") == 0) {
+        a3->option_response_types[a2] = DIALOG_RESPONSE_OFFER_DIRECTIONS;
+        a3->option_response_nums[a2] = entry.response_val;
+        a3->option_response_extras[a2] = 0;
+    } else if (tig_strcasecmp(entry.str, "e:") == 0) {
         dialog_copy_pc_generic_msg(a3->options[a2], a3, 400, 499);
-        sub_417590(entry.response_val, &(a3->field_17F0[a2]), &(a3->field_1804[a2]));
-    } else if (SDL_strcasecmp(entry.str, "f:") == 0) {
+        dialog_response_val_decode(entry.response_val, &(a3->option_response_types[a2]), &(a3->option_response_nums[a2]));
+    } else if (tig_strcasecmp(entry.str, "f:") == 0) {
         dialog_copy_pc_generic_msg(a3->options[a2], a3, 800, 899);
-        sub_417590(entry.response_val, &(a3->field_17F0[a2]), &(a3->field_1804[a2]));
-    } else if (SDL_strcasecmp(entry.str, "h:") == 0) {
+        dialog_response_val_decode(entry.response_val, &(a3->option_response_types[a2]), &(a3->option_response_nums[a2]));
+    } else if (tig_strcasecmp(entry.str, "h:") == 0) {
         dialog_copy_pc_generic_msg(a3->options[a2], a3, 700, 799);
-        a3->field_17F0[a2] = 11;
-        a3->field_1804[a2] = entry.response_val;
-    } else if (SDL_strcasecmp(entry.str, "i:") == 0) {
-        sub_417590(entry.response_val, &v2, &v3);
+        a3->option_response_types[a2] = DIALOG_RESPONSE_OFFER_HEALING;
+        a3->option_response_nums[a2] = entry.response_val;
+    } else if (tig_strcasecmp(entry.str, "i:") == 0) {
+        dialog_response_val_decode(entry.response_val, &v2, &v3);
         dialog_build_pc_insult_option(a2, v2, v3, a3);
-    } else if (SDL_strcasecmp(entry.str, "k:") == 0) {
+    } else if (tig_strcasecmp(entry.str, "k:") == 0) {
         dialog_copy_pc_generic_msg(a3->options[a2], a3, 1500, 1599);
-        sub_417590(entry.response_val, &(a3->field_17F0[a2]), &(a3->field_1804[a2]));
-    } else if (SDL_strcasecmp(entry.str, "l:") == 0) {
+        dialog_response_val_decode(entry.response_val, &(a3->option_response_types[a2]), &(a3->option_response_nums[a2]));
+    } else if (tig_strcasecmp(entry.str, "l:") == 0) {
         dialog_copy_pc_generic_msg(a3->options[a2], a3, 2300, 2399);
-        a3->field_17F0[a2] = 30;
-        a3->field_1804[a2] = entry.response_val;
-    } else if (SDL_strcasecmp(entry.str, "n:") == 0) {
+        a3->option_response_types[a2] = DIALOG_RESPONSE_WORLDMAP;
+        a3->option_response_nums[a2] = entry.response_val;
+    } else if (tig_strcasecmp(entry.str, "n:") == 0) {
         dialog_copy_pc_generic_msg(a3->options[a2], a3, 100, 199);
-        sub_417590(entry.response_val, &(a3->field_17F0[a2]), &(a3->field_1804[a2]));
-    } else if (SDL_strcasecmp(entry.str, "p:") == 0) {
+        dialog_response_val_decode(entry.response_val, &(a3->option_response_types[a2]), &(a3->option_response_nums[a2]));
+    } else if (tig_strcasecmp(entry.str, "p:") == 0) {
         dialog_copy_pc_generic_msg(a3->options[a2], a3, 1900, 1999);
-        a3->field_17F0[a2] = 25;
-        a3->field_1804[a2] = entry.response_val;
-    } else if (SDL_strncasecmp(entry.str, "q:", 2) == 0) {
+        a3->option_response_types[a2] = DIALOG_RESPONSE_ASK_ABOUT_NEWSPAPERS;
+        a3->option_response_nums[a2] = entry.response_val;
+    } else if (tig_strncasecmp(entry.str, "q:", 2) == 0) {
         v4 = quest_dialog_line(a3->pc_obj, a3->npc_obj, atoi(entry.str + 2));
         if (v4 != -1) {
-            return sub_416C10(v4, a2, a3);
+            return dialog_build_pc_option(v4, a2, a3);
         }
         return false;
-    } else if (SDL_strncasecmp(entry.str, "r:", 2) == 0) {
+    } else if (tig_strncasecmp(entry.str, "r:", 2) == 0) {
         dialog_copy_pc_class_specific_msg(a3->options[a2], a3, 2000);
 
         pch = a3->options[a2];
         strcpy(&(pch[strlen(pch) + 1]), entry.str + 2);
-        a3->field_17F0[a2] = 8;
-        a3->field_1804[a2] = entry.response_val;
-    } else if (SDL_strcasecmp(entry.str, "s:") == 0) {
+        a3->option_response_types[a2] = DIALOG_RESPONSE_ASK_MONEY_FOR_RUMOR;
+        a3->option_response_nums[a2] = entry.response_val;
+    } else if (tig_strcasecmp(entry.str, "s:") == 0) {
         dialog_copy_pc_generic_msg(a3->options[a2], a3, 200, 299);
-        sub_417590(entry.response_val, &(a3->field_17F0[a2]), &(a3->field_1804[a2]));
-    } else if (SDL_strncasecmp(entry.str, "t:", 2) == 0) {
+        dialog_response_val_decode(entry.response_val, &(a3->option_response_types[a2]), &(a3->option_response_nums[a2]));
+    } else if (tig_strncasecmp(entry.str, "t:", 2) == 0) {
         dialog_copy_pc_generic_msg(a3->options[a2], a3, 500, 599);
 
         pch = a3->options[a2];
         strcpy(&(pch[strlen(pch) + 1]), entry.str + 2);
-        a3->field_17F0[a2] = 5;
-        a3->field_1804[a2] = entry.response_val;
-    } else if (SDL_strncasecmp(entry.str, "u:", 2) == 0) {
+        a3->option_response_types[a2] = DIALOG_RESPONSE_OFFER_TRAINING;
+        a3->option_response_nums[a2] = entry.response_val;
+    } else if (tig_strncasecmp(entry.str, "u:", 2) == 0) {
         v4 = atoi(entry.str + 2);
         if (ai_check_use_skill(a3->npc_obj, a3->pc_obj, skill_supplementary_item(a3->npc_obj, v4), v4) != AI_USE_SKILL_OK) {
             return false;
         }
 
         dialog_build_use_skill_option(a2, v4, entry.response_val, a3);
-    } else if (SDL_strcasecmp(entry.str, "w:") == 0) {
+    } else if (tig_strcasecmp(entry.str, "w:") == 0) {
         dialog_copy_pc_generic_msg(a3->options[a2], a3, 1800, 1899);
-        sub_417590(entry.response_val, &(a3->field_17F0[a2]), &(a3->field_1804[a2]));
-    } else if (SDL_strncasecmp(entry.str, "x:", 2) == 0) {
+        dialog_response_val_decode(entry.response_val, &(a3->option_response_types[a2]), &(a3->option_response_nums[a2]));
+    } else if (tig_strncasecmp(entry.str, "x:", 2) == 0) {
         pch = strchr(entry.str, ',');
         cnt = dialog_parse_params(values, pch + 1);
         if (filter_unknown_areas(a3->pc_obj, values, cnt) == 0) {
@@ -2501,17 +2722,17 @@ bool sub_416C10(int a1, int a2, DialogState* a3)
         dialog_copy_pc_generic_msg(a3->options[a2], a3, 1400, 1499);
         pch = a3->options[a2];
         strcpy(&(pch[strlen(pch) + 1]), entry.str + 2);
-        a3->field_17F0[a2] = 21;
-        a3->field_1804[a2] = entry.response_val;
-        a3->field_1818[a2] = 0;
-    } else if (SDL_strcasecmp(entry.str, "y:") == 0) {
+        a3->option_response_types[a2] = DIALOG_RESPONSE_OFFER_MARK_AREA;
+        a3->option_response_nums[a2] = entry.response_val;
+        a3->option_response_extras[a2] = 0;
+    } else if (tig_strcasecmp(entry.str, "y:") == 0) {
         dialog_copy_pc_generic_msg(a3->options[a2], a3, 1, 99);
-        sub_417590(entry.response_val, &(a3->field_17F0[a2]), &(a3->field_1804[a2]));
-    } else if (SDL_strncasecmp(entry.str, "z:", 2) == 0) {
+        dialog_response_val_decode(entry.response_val, &(a3->option_response_types[a2]), &(a3->option_response_nums[a2]));
+    } else if (tig_strncasecmp(entry.str, "z:", 2) == 0) {
         dialog_build_use_spell_option(a2, atoi(entry.str + 2), entry.response_val, a3);
     } else {
-        sub_416B00(a3->options[a2], entry.str, a3);
-        sub_417590(entry.response_val, &(a3->field_17F0[a2]), &(a3->field_1804[a2]));
+        dialog_substitute_names(a3->options[a2], entry.str, a3);
+        dialog_response_val_decode(entry.response_val, &(a3->option_response_types[a2]), &(a3->option_response_nums[a2]));
     }
 
     a3->actions[a2] = entry.actions;
@@ -2534,17 +2755,25 @@ bool sub_416C10(int a1, int a2, DialogState* a3)
     return true;
 }
 
-// 0x417590
-void sub_417590(int a1, int* a2, int* a3)
+/**
+ * Decodes a dialog file's {R} response field. Per Troika's Eventscripts.doc:
+ * "{R} is the response line (or if negative, it's the script line to run if
+ * this response is chosen, or if zero, it means to return to the calling
+ * point in the associated script)". `num_ptr` receives the line number and is
+ * left untouched for the zero case.
+ *
+ * 0x417590
+ */
+void dialog_response_val_decode(int response_val, int* type_ptr, int* num_ptr)
 {
-    if (a1 > 0) {
-        *a2 = 0;
-        *a3 = a1;
-    } else if (a1 < 0) {
-        *a2 = 2;
-        *a3 = -a1;
+    if (response_val > 0) {
+        *type_ptr = DIALOG_RESPONSE_GO_TO_LINE;
+        *num_ptr = response_val;
+    } else if (response_val < 0) {
+        *type_ptr = DIALOG_RESPONSE_RUN_SCRIPT_LINE;
+        *num_ptr = -response_val;
     } else {
-        *a2 = 1;
+        *type_ptr = DIALOG_RESPONSE_RETURN_TO_SCRIPT;
     }
 }
 
@@ -2555,27 +2784,25 @@ bool find_dialog(const char* path, int* index_ptr)
     int index;
 
     for (index = 0; index < dialog_files_capacity; index++) {
-        if (SDL_strcasecmp(path, dialog_files[index].path) == 0) {
+        if (tig_strcasecmp(path, dialog_files[index].path) == 0) {
             *index_ptr = index;
             return true;
         }
 
-        if (dialog_files[index].refcount == 0) {
-            if (candidate == -1) {
-                candidate = index;
-            } else if (dialog_files[candidate].path[0] != '\0') {
-                if (dialog_files[index].path[0] == '\0'
-                    || datetime_compare(&(dialog_files[candidate].timestamp), &(dialog_files[index].timestamp)) > 0) {
-                    candidate = index;
-                }
-            }
+        // CE (card HW1): only an empty slot is taken; a parsed file stays
+        // parsed, and the table grows when it is full. The original took the
+        // oldest unused file (0x4175D0), so the eleventh NPC spoken to pushed
+        // out the first and its file was read and parsed again on the next
+        // conversation; the whole game's dialogue is about 7 MB of text.
+        if (dialog_files[index].refcount == 0 && dialog_files[index].path[0] == '\0' && candidate == -1) {
+            candidate = index;
         }
     }
 
     if (candidate != -1) {
         *index_ptr = candidate;
         if (dialog_files[candidate].path[0] != '\0') {
-            sub_412F60(candidate);
+            dialog_file_free(candidate);
         }
         return false;
     }
@@ -2630,7 +2857,7 @@ void dialog_load_internal(DialogFile* dialog)
     dialog_file_fclose(stream);
 
     if (dialog->entries_length != 0) {
-        qsort(dialog->entries,
+        tig_qsort(dialog->entries,
             dialog->entries_length,
             sizeof(*dialog->entries),
             dialog_entry_compare);
@@ -2674,6 +2901,50 @@ bool dialog_parse_entry(TigFile* stream, DialogFileEntry* entry, int* line_ptr)
         tig_debug_printf("Missing test field on line: %d (dialog line %d)\n", *line_ptr, entry->num);
         return false;
     }
+
+    // FIX: CE-only. A leading `@N` in the conditions field names the NPC line
+    // this option belongs to, freeing it from having to be numbered adjacent to
+    // that line. Stripped here, so everything downstream sees the conditions it
+    // always saw.
+    //
+    // The conditions field is the carrier ON PURPOSE, and the alternative is a
+    // trap worth naming: an eighth field would desync `dialog_parse_entry`,
+    // whose `false` return ends `dialog_load_internal`'s read loop - so an
+    // engine without this change would not ignore the extension, it would
+    // SILENTLY DROP EVERY RECORD AFTER IT. A marker here degrades far better:
+    // `dialog_check_conditions` skips every character that is not alphabetic or
+    // `$` (see its scan loop) and falls through to `return true` for a string it
+    // never matches, so an unpatched engine parses the record normally and
+    // treats the marker as a condition that passes. Keep the marker numeric for
+    // exactly that reason - a letter in it would be read as a condition code.
+    //
+    // No shipped file uses `@` in a conditions field; checked across all 713.
+    // The character is reserved for this, and that is recorded in
+    // MODDING-NOTES.md so it is not spent twice.
+    //
+    // FIX (porting bug #379): "no parent" is -1. It was 0, which is also a
+    // line number, so at a node numbered 0 the parent pass collected every
+    // unmarked option in the file a second time: the elf trader (03013) and
+    // the Tarant paperboy (01498) start their dialogue there. The original
+    // has no parent pass; its menu is the adjacency walk alone (0x414F50).
+    entry->parent = -1;
+    if (str[0] == '@') {
+        char* pch = str + 1;
+        entry->parent = 0;
+        while (*pch >= '0' && *pch <= '9') {
+            entry->parent = entry->parent * 10 + (*pch - '0');
+            pch++;
+        }
+        // Only a well-formed `@<digits>` counts. Anything else is left alone
+        // and reaches the condition evaluator unchanged, which is what an
+        // engine without this change would do with it anyway.
+        if (pch == str + 1) {
+            entry->parent = -1;
+        } else {
+            memmove(str, pch, strlen(pch) + 1);
+        }
+    }
+
     strcpy(entry->conditions, str);
 
     if (!dialog_parse_field(stream, str, line_ptr)) {
@@ -2934,6 +3205,13 @@ int dialog_parse_params(int* values, char* str)
             *dash = '\0';
             start = atoi(str);
             end = atoi(dash + 1);
+            // FIX (porting bug #68): put the dash back, as the comma is put
+            // back below. The original restores it (0x417FD9
+            // `movb $0x2d,(%esi)`); CE left the NUL in the cached dialog
+            // string, so after an `r:` range was read once it read as its
+            // first number for the rest of the session - an NPC offered only
+            // the first rumour of each range (366 shipped lines).
+            *dash = '-';
             while (start <= end && cnt < 100) {
                 values[cnt++] = start;
                 start++;
@@ -3033,7 +3311,7 @@ void dialog_load_generated(int gd)
         snprintf(path, sizeof(path), "mes\\%s.mes", dialog_gd_mes_file_names[gd]);
         if (!mes_load(path, &(dialog_mes_files[gd]))) {
             tig_debug_printf("Cannot open generated dialog file %s\n", path);
-            exit(EXIT_SUCCESS); // FIXME: Should be EXIT_FAILURE.
+            exit(EXIT_SUCCESS); // NOTE: Verified against the original - it exits with status 0 on this path.
         }
     }
 }
@@ -3067,7 +3345,7 @@ void dialog_copy_pc_generic_msg(char* buffer, DialogState* state, int start, int
     mes_file_entry.num = start + random_between(0, cnt - 1);
     mes_get_msg(dialog_mes_files[gd], &mes_file_entry);
 
-    sub_416B00(buffer, mes_file_entry.str, state);
+    dialog_substitute_names(buffer, mes_file_entry.str, state);
 }
 
 // 0x418390
@@ -3095,7 +3373,7 @@ void dialog_copy_pc_class_specific_msg(char* buffer, DialogState* state, int num
     mes_file_entry.num = num + random_between(0, cnt - 1);
     mes_get_msg(dialog_mes_files[gd], &mes_file_entry);
 
-    sub_416B00(buffer, mes_file_entry.str, state);
+    dialog_substitute_names(buffer, mes_file_entry.str, state);
 }
 
 // 0x418460
@@ -3146,7 +3424,7 @@ void dialog_copy_npc_class_specific_msg(char* buffer, DialogState* state, int nu
     mes_file_entry.num = num + random_between(0, cnt - 1);
     mes_get_msg(dialog_mes_files[gd], &mes_file_entry);
 
-    sub_416B00(buffer, mes_file_entry.str, state);
+    dialog_substitute_names(buffer, mes_file_entry.str, state);
     state->speech_id = -1;
 }
 
@@ -3195,7 +3473,7 @@ void dialog_copy_npc_race_specific_msg(char* buffer, DialogState* state, int num
     mes_file_entry.num = num + random_between(0, cnt - 1);
     mes_get_msg(dialog_mes_files[gd], &mes_file_entry);
 
-    sub_416B00(buffer, mes_file_entry.str, state);
+    dialog_substitute_names(buffer, mes_file_entry.str, state);
     state->speech_id = -1;
 }
 
@@ -3226,7 +3504,7 @@ void dialog_copy_npc_generic_msg(char* buffer, DialogState* state, int start, in
     mes_file_entry.num = start + random_between(0, cnt - 1);
     mes_get_msg(dialog_mes_files[gd], &mes_file_entry);
 
-    sub_416B00(buffer, mes_file_entry.str, state);
+    dialog_substitute_names(buffer, mes_file_entry.str, state);
     state->speech_id = -1;
 }
 
@@ -3269,13 +3547,20 @@ bool dialog_copy_npc_override_msg(char* buffer, DialogState* state, int num)
         strcpy(buffer, entry.data.female_str);
     }
 
-    state->speech_id = sub_4189C0(entry.conditions, scr.num);
+    state->speech_id = dialog_speech_id_pack(entry.conditions, scr.num);
 
     return true;
 }
 
-// 0x4189C0
-int sub_4189C0(const char* a1, int a2)
+/**
+ * Inverse of `dialog_speech_id_unpack`: on NPC lines the {Test} field is
+ * reused to hold the voice-over sample number, which is packed here with the
+ * script number that names the speech directory. Returns -1 when the line
+ * has no voice-over.
+ *
+ * 0x4189C0
+ */
+int dialog_speech_id_pack(const char* a1, int a2)
 {
     if (a1 != NULL && a2 != 0) {
         return ((a2 & 0x7FFF) << 16) | (atoi(a1) & 0xFFFF);
@@ -3284,24 +3569,38 @@ int sub_4189C0(const char* a1, int a2)
     }
 }
 
-// 0x418A00
-void sub_418A00(int a1, int* a2, int* a3)
+/**
+ * Splits a packed voice-over id into the 5-digit script number and dialog
+ * line that name the sample on disk: `sound\speech\<script>\v<line>_<g>.mp3`
+ * (see `dialog_ui_speech_start`). -1 means no voice-over and unpacks to 0/0.
+ *
+ * 0x418A00
+ */
+void dialog_speech_id_unpack(int speech_id, int* script_num_ptr, int* line_ptr)
 {
-    if (a1 != -1) {
-        *a2 = (a1 >> 16) & 0x7FFF;
-        *a3 = a1 & 0xFFFF;
+    if (speech_id != -1) {
+        *script_num_ptr = (speech_id >> 16) & 0x7FFF;
+        *line_ptr = speech_id & 0xFFFF;
     } else {
-        *a2 = 0;
-        *a3 = 0;
+        *script_num_ptr = 0;
+        *line_ptr = 0;
     }
 }
 
-// 0x418A40
-void dialog_ask_money(int amt, int param1, int param2, int a4, int a5, DialogState* state)
+/**
+ * Builds the generic "It will cost you %d coins. Are you interested?"
+ * exchange: a Yes option that runs DIALOG_RESPONSE_PAY_MONEY for `amt`, a No
+ * option that continues at (decline_type, decline_num), and the accept
+ * continuation stashed in option slot 2 for `dialog_pay_money` to dispatch
+ * once the gold changes hands.
+ *
+ * 0x418A40
+ */
+void dialog_ask_money(int amt, int accept_type, int accept_num, int decline_type, int decline_num, DialogState* state)
 {
     char buffer[1000];
 
-    amt = sub_4C1150(state->npc_obj, state->pc_obj, amt);
+    amt = reaction_price_scale(state->npc_obj, state->pc_obj, amt);
     if (amt == 1) {
         amt = 2;
     }
@@ -3312,42 +3611,56 @@ void dialog_ask_money(int amt, int param1, int param2, int a4, int a5, DialogSta
 
     // PC: "Yes."
     dialog_copy_pc_generic_msg(state->options[0], state, 1, 99);
-    state->field_17F0[0] = 4;
-    state->field_1804[0] = amt;
+    state->option_response_types[0] = DIALOG_RESPONSE_PAY_MONEY;
+    state->option_response_nums[0] = amt;
     state->actions[0] = NULL;
 
     // PC: "No."
     dialog_copy_pc_generic_msg(state->options[1], state, 100, 199);
-    state->field_17F0[1] = a4;
-    state->field_1804[1] = a5;
+    state->option_response_types[1] = decline_type;
+    state->option_response_nums[1] = decline_num;
     state->actions[1] = NULL;
 
     state->num_options = 2;
 
-    state->field_17F0[2] = param1;
-    state->field_1804[2] = param2;
+    state->option_response_types[2] = accept_type;
+    state->option_response_nums[2] = accept_num;
 }
 
-// 0x418B30
-void sub_418B30(int a1, DialogState* a2)
+/**
+ * The DIALOG_RESPONSE_PAY_MONEY handler: if the PC cannot afford `cost`, the
+ * NPC gives the class-specific not-enough-money reply and re-offers the
+ * decline continuation (option slot 1); otherwise the gold is transferred and
+ * the accept continuation stashed in option slot 2 by `dialog_ask_money` is
+ * dispatched.
+ *
+ * 0x418B30
+ */
+void dialog_pay_money(int cost, DialogState* state)
 {
-    if (item_gold_get(a2->pc_obj) < a1) {
-        sub_418C40(2000, a2->field_17F0[1], a2->field_1804[1], a2);
+    if (item_gold_get(state->pc_obj) < cost) {
+        dialog_build_single_option_reply(2000, state->option_response_types[1], state->option_response_nums[1], state);
     } else {
-        item_gold_transfer(a2->pc_obj, a2->npc_obj, a1, OBJ_HANDLE_NULL);
-        sub_414810(a2->field_17F0[2], a2->field_1804[2], a2->field_1818[2], 2, a2);
+        item_gold_transfer(state->pc_obj, state->npc_obj, cost, OBJ_HANDLE_NULL);
+        dialog_perform_response(state->option_response_types[2], state->option_response_nums[2], state->option_response_extras[2], 2, state);
     }
 }
 
-// 0x418C40
-void sub_418C40(int a1, int a2, int a3, DialogState* a4)
+/**
+ * Replaces the exchange with a class-specific NPC notice (`msg_num`, e.g.
+ * not-enough-money) and a single generic acknowledgement option that
+ * continues at (response_type, response_num).
+ *
+ * 0x418C40
+ */
+void dialog_build_single_option_reply(int msg_num, int response_type, int response_num, DialogState* state)
 {
-    dialog_copy_npc_class_specific_msg(a4->reply, a4, a1);
-    a4->num_options = 1;
-    dialog_copy_pc_generic_msg(a4->options[0], a4, 600, 699);
-    a4->field_17F0[0] = a2;
-    a4->field_1804[0] = a3;
-    a4->actions[0] = NULL;
+    dialog_copy_npc_class_specific_msg(state->reply, state, msg_num);
+    state->num_options = 1;
+    dialog_copy_pc_generic_msg(state->options[0], state, 600, 699);
+    state->option_response_types[0] = response_type;
+    state->option_response_nums[0] = response_num;
+    state->actions[0] = NULL;
 }
 
 // 0x418CA0
@@ -3370,15 +3683,15 @@ void dialog_offer_training(int* skills, int cnt, int back_response_val, DialogSt
             strcpy(state->options[index], basic_skill_name(GET_BASIC_SKILL(skills[index])));
         }
 
-        state->field_17F0[index] = 6;
-        state->field_1804[index] = skills[index];
+        state->option_response_types[index] = DIALOG_RESPONSE_ASK_MONEY_FOR_TRAINING;
+        state->option_response_nums[index] = skills[index];
         state->actions[index] = NULL;
     }
 
     // Last option - "Forget it".
     state->actions[cnt] = NULL;
     dialog_copy_pc_generic_msg(state->options[cnt], state, 800, 899);
-    sub_417590(back_response_val, &(state->field_17F0[cnt]), &(state->field_1804[cnt]));
+    dialog_response_val_decode(back_response_val, &(state->option_response_types[cnt]), &(state->option_response_nums[cnt]));
 }
 
 // 0x418DE0
@@ -3391,7 +3704,7 @@ void dialog_ask_money_for_training(int skill, DialogState* state)
         // Check if PC is already trained.
         if (tech_skill_training_get(state->pc_obj, GET_TECH_SKILL(skill)) != TRAINING_NONE) {
             // "You already have received apprentice training in that skill."
-            sub_418C40(4000, state->field_17F0[index], state->field_1804[index], state);
+            dialog_build_single_option_reply(4000, state->option_response_types[index], state->option_response_nums[index], state);
             return;
         }
 
@@ -3399,7 +3712,7 @@ void dialog_ask_money_for_training(int skill, DialogState* state)
         // training.
         if (tech_skill_training_set(state->pc_obj, GET_TECH_SKILL(skill), TRAINING_APPRENTICE) == TRAINING_NONE) {
             // "You are not skilled enough to be trained as an apprentice."
-            sub_418C40(5000, state->field_17F0[index], state->field_1804[index], state);
+            dialog_build_single_option_reply(5000, state->option_response_types[index], state->option_response_nums[index], state);
             return;
         }
 
@@ -3407,21 +3720,21 @@ void dialog_ask_money_for_training(int skill, DialogState* state)
         tech_skill_training_set(state->pc_obj, GET_TECH_SKILL(skill), TRAINING_NONE);
 
         // ...and ask for 100 coins.
-        dialog_ask_money(100, 7, skill, state->field_17F0[index], state->field_1804[index], state);
+        dialog_ask_money(100, DIALOG_RESPONSE_PERFORM_TRAINING, skill, state->option_response_types[index], state->option_response_nums[index], state);
     } else {
         // NOTE: The same flow as above (using basic skill function set).
         if (basic_skill_training_get(state->pc_obj, GET_BASIC_SKILL(skill)) != TRAINING_NONE) {
-            sub_418C40(4000, state->field_17F0[index], state->field_1804[index], state);
+            dialog_build_single_option_reply(4000, state->option_response_types[index], state->option_response_nums[index], state);
             return;
         }
 
         if (basic_skill_training_set(state->pc_obj, GET_BASIC_SKILL(skill), TRAINING_APPRENTICE) == TRAINING_NONE) {
-            sub_418C40(5000, state->field_17F0[index], state->field_1804[index], state);
+            dialog_build_single_option_reply(5000, state->option_response_types[index], state->option_response_nums[index], state);
             return;
         }
 
         basic_skill_training_set(state->pc_obj, GET_BASIC_SKILL(skill), TRAINING_NONE);
-        dialog_ask_money(100, 7, skill, state->field_17F0[index], state->field_1804[index], state);
+        dialog_ask_money(100, DIALOG_RESPONSE_PERFORM_TRAINING, skill, state->option_response_types[index], state->option_response_nums[index], state);
     }
 }
 
@@ -3440,8 +3753,8 @@ void dialog_perform_training(int skill, DialogState* state)
     // Appreciate NPC for training.
     state->num_options = 1;
     dialog_copy_pc_class_specific_msg(state->options[0], state, 1000); // "Thank you, sir."
-    state->field_17F0[0] = state->field_17F0[1];
-    state->field_1804[0] = state->field_1804[1];
+    state->option_response_types[0] = state->option_response_types[1];
+    state->option_response_nums[0] = state->option_response_nums[1];
     state->actions[0] = NULL;
 }
 
@@ -3460,12 +3773,12 @@ void dialog_ask_money_for_rumor(int cost, int* rumors, int num_rumors, int respo
         }
     }
 
-    sub_417590(response_val, &v1, &v2);
+    dialog_response_val_decode(response_val, &v1, &v2);
 
     if (num_known_rumors != 0) {
         index = random_between(0, num_known_rumors - 1);
         if (cost > 0) {
-            dialog_ask_money(cost, 9, rumors[index], v1, v2, state);
+            dialog_ask_money(cost, DIALOG_RESPONSE_TELL_RUMOR, rumors[index], v1, v2, state);
         } else {
             dialog_tell_rumor(rumors[index], v1, v2, state);
         }
@@ -3475,8 +3788,8 @@ void dialog_ask_money_for_rumor(int cost, int* rumors, int num_rumors, int respo
 
         // PC: "[continue]"
         dialog_copy_pc_generic_msg(state->options[0], state, 600, 699);
-        state->field_17F0[0] = v1;
-        state->field_1804[0] = v2;
+        state->option_response_types[0] = v1;
+        state->option_response_nums[0] = v2;
 
         state->num_options = 1;
 
@@ -3491,15 +3804,15 @@ void dialog_tell_rumor(int rumor, int a2, int a3, DialogState* state)
 
     // NPC: Rumor-specific.
     rumor_copy_interaction_str(state->pc_obj, state->npc_obj, rumor, buffer);
-    sub_416B00(state->reply, buffer, state);
+    dialog_substitute_names(state->reply, buffer, state);
     state->speech_id = -1;
 
     rumor_known_set(state->pc_obj, rumor);
 
     // PC: "Thank you."
     dialog_copy_pc_class_specific_msg(state->options[0], state, 1000);
-    state->field_17F0[0] = a2;
-    state->field_1804[0] = a3;
+    state->option_response_types[0] = a2;
+    state->option_response_nums[0] = a3;
 
     state->num_options = 1;
 
@@ -3510,9 +3823,9 @@ void dialog_tell_rumor(int rumor, int a2, int a3, DialogState* state)
 void dialog_build_pc_insult_option(int index, int a2, int a3, DialogState* state)
 {
     dialog_copy_pc_class_specific_msg(state->options[index], state, 3000);
-    state->field_17F0[index] = 10;
-    state->field_1804[index] = a2;
-    state->field_1818[index] = a3;
+    state->option_response_types[index] = DIALOG_RESPONSE_INSULT_REPLY;
+    state->option_response_nums[index] = a2;
+    state->option_response_extras[index] = a3;
 }
 
 // 0x4191E0
@@ -3520,17 +3833,25 @@ void dialog_insult_reply(int a1, int a2, DialogState* state)
 {
     reaction_adj(state->npc_obj, state->pc_obj, -10);
     if (reaction_get(state->npc_obj, state->pc_obj) > 20) {
-        sub_414810(a1, a2, 0, 0, state);
+        dialog_perform_response(a1, a2, 0, 0, state);
     } else {
         // NPC: "You insolent worm! How dare you?"
         dialog_copy_npc_race_specific_msg(state->reply, state, 1000);
         state->num_options = 0;
-        state->field_17E8 = 4;
+        state->status = DIALOG_STATUS_FLOAT_AND_END;
     }
 }
 
-// 0x419260
-void sub_419260(DialogState* a1, const char* str)
+/**
+ * The {G:} greeting generator: runs the ten greeting tests from
+ * GeneratedDialog.doc (dead, associates, spell effects, underwear,
+ * barbarian armor, reaction) to pick the NPC's reply, honoring per-test
+ * overrides parsed from the parameter string ("N M" jump, "N fl M" float,
+ * "N 0" skip).
+ *
+ * 0x419260
+ */
+void dialog_build_greeting(DialogState* a1, const char* str)
 {
     unsigned int flags[10];
     int values[10];
@@ -3545,7 +3866,9 @@ void sub_419260(DialogState* a1, const char* str)
         int value;
 
         while (*str != '\0') {
-            while (!SDL_isdigit(*str)) {
+            // FIX (porting bug #391): the scan stops at the end of the string
+            // (0x4192B9-0x4192C4); CE read past it after a trailing non-digit.
+            while (*str != '\0' && !SDL_isdigit(*str)) {
                 str++;
             }
 
@@ -3563,7 +3886,20 @@ void sub_419260(DialogState* a1, const char* str)
                 break;
             }
 
-            // TODO: Refactor.
+            // NOTE: Verified against 0x4192F1-0x419301: the original skips
+            // the spaces after the separator before the 'f' test.
+            //
+            // FIX (porting bug #22): an earlier transcription omitted this
+            // skip, so *str was always ' ' and the "N fl M" float override
+            // was never parsed (it fell into the numeric branch as a skip).
+            while (*str == ' ') {
+                str++;
+            }
+
+            if (*str == '\0') {
+                break;
+            }
+
             if (*str != 'f') {
                 value = atoi(str);
                 flags[index] = value != 0 ? 0x4 : 0x2;
@@ -3583,7 +3919,7 @@ void sub_419260(DialogState* a1, const char* str)
     }
 
     if ((flags[0] & 0x2) == 0 && critter_is_dead(a1->npc_obj)) {
-        if (!sub_4197D0(flags[0], values[0], a1)) {
+        if (!dialog_apply_status_flags(flags[0], values[0], a1)) {
             dialog_copy_npc_generic_msg(a1->reply, a1, 1500, 1599);
         }
         return;
@@ -3595,11 +3931,11 @@ void sub_419260(DialogState* a1, const char* str)
     }
 
     if ((flags[1] & 0x2) == 0 && critter_has_bad_associates(a1->pc_obj)) {
-        if (!sub_4197D0(flags[1], values[1], a1)) {
+        if (!dialog_apply_status_flags(flags[1], values[1], a1)) {
             dialog_copy_npc_class_specific_msg(a1->reply, a1, 18000);
 
             if (critter_social_class_get(a1->npc_obj) != SOCIAL_CLASS_WIZARD) {
-                a1->field_17E8 = 4;
+                a1->status = DIALOG_STATUS_FLOAT_AND_END;
             }
         }
         return;
@@ -3608,40 +3944,40 @@ void sub_419260(DialogState* a1, const char* str)
     spell_flags = obj_field_int32_get(a1->pc_obj, OBJ_F_SPELL_FLAGS);
 
     if ((flags[2] & 0x2) == 0 && (spell_flags & OSF_INVISIBLE) != 0) {
-        if (!sub_4197D0(flags[2], values[2], a1)) {
+        if (!dialog_apply_status_flags(flags[2], values[2], a1)) {
             dialog_copy_npc_class_specific_msg(a1->reply, a1, 22000);
 
             if (critter_social_class_get(a1->npc_obj) != SOCIAL_CLASS_WIZARD) {
-                a1->field_17E8 = 4;
+                a1->status = DIALOG_STATUS_FLOAT_AND_END;
             }
         }
         return;
     }
 
     if ((flags[3] & 0x2) == 0 && (spell_flags & (OSF_BODY_OF_AIR | OSF_BODY_OF_EARTH | OSF_BODY_OF_FIRE | OSF_BODY_OF_WATER)) != 0) {
-        if (!sub_4197D0(flags[3], values[3], a1)) {
+        if (!dialog_apply_status_flags(flags[3], values[3], a1)) {
             dialog_copy_npc_class_specific_msg(a1->reply, a1, 19000);
 
             if (critter_social_class_get(a1->npc_obj) != SOCIAL_CLASS_WIZARD) {
-                a1->field_17E8 = 4;
+                a1->status = DIALOG_STATUS_FLOAT_AND_END;
             }
         }
         return;
     }
 
     if ((flags[4] & 0x2) == 0 && (spell_flags & OSF_POLYMORPHED) != 0) {
-        if (!sub_4197D0(flags[4], values[4], a1)) {
+        if (!dialog_apply_status_flags(flags[4], values[4], a1)) {
             dialog_copy_npc_class_specific_msg(a1->reply, a1, 20000);
 
             if (critter_social_class_get(a1->npc_obj) != SOCIAL_CLASS_WIZARD) {
-                a1->field_17E8 = 4;
+                a1->status = DIALOG_STATUS_FLOAT_AND_END;
             }
         }
         return;
     }
 
     if ((flags[6] & 0x2) == 0 && (spell_flags & OSF_SHRUNK) != 0) {
-        if (!sub_4197D0(flags[6], values[6], a1)) {
+        if (!dialog_apply_status_flags(flags[6], values[6], a1)) {
             dialog_copy_npc_race_specific_msg(a1->reply, a1, 6000);
         }
         return;
@@ -3652,7 +3988,7 @@ void sub_419260(DialogState* a1, const char* str)
 
     if ((flags[7] & 0x2) == 0
         && armor_type == TIG_ART_ARMOR_TYPE_UNDERWEAR) {
-        if (!sub_4197D0(flags[7], values[7], a1)) {
+        if (!dialog_apply_status_flags(flags[7], values[7], a1)) {
             dialog_copy_npc_class_specific_msg(a1->reply, a1, 16000);
         }
         return;
@@ -3660,14 +3996,14 @@ void sub_419260(DialogState* a1, const char* str)
 
     if ((flags[8] & 0x2) == 0
         && armor_type == TIG_ART_ARMOR_TYPE_BARBARIAN) {
-        if (!sub_4197D0(flags[8], values[8], a1)) {
+        if (!dialog_apply_status_flags(flags[8], values[8], a1)) {
             dialog_copy_npc_class_specific_msg(a1->reply, a1, 17000);
         }
         return;
     }
 
     if ((flags[9] & 0x2) == 0) {
-        if (!sub_4197D0(flags[9], values[9], a1)) {
+        if (!dialog_apply_status_flags(flags[9], values[9], a1)) {
             int reaction_level;
             int reputation;
 
@@ -3730,19 +4066,19 @@ void sub_419260(DialogState* a1, const char* str)
 }
 
 // 0x4197D0
-bool sub_4197D0(unsigned int flags, int a2, DialogState* a3)
+bool dialog_apply_status_flags(unsigned int flags, int a2, DialogState* a3)
 {
     if ((flags & 0x1) != 0) {
         a3->num = a2;
-        sub_413A30(a3, 0);
-        a3->field_17E8 = 4;
+        dialog_build_line(a3, 0);
+        a3->status = DIALOG_STATUS_FLOAT_AND_END;
         return true;
     }
 
     if ((flags & 0x4) != 0) {
-        a3->field_17EC = a2;
-        a3->field_17E8 = 0;
-        sub_414E60(a3, 0);
+        a3->status_num = a2;
+        a3->status = DIALOG_STATUS_CONTINUE;
+        dialog_build_exchange(a3, 0);
         return true;
     }
 
@@ -3773,15 +4109,15 @@ void dialog_offer_healing(DialogHealingOfferType type, int response_val, DialogS
         if (lvl >= 1) {
             // PC: "[Magickal Healing]"
             dialog_copy_pc_generic_msg(state->options[cnt], state, 1100, 1199);
-            state->field_17F0[cnt] = 12;
-            state->field_1804[cnt] = response_val;
+            state->option_response_types[cnt] = DIALOG_RESPONSE_OFFER_MAGICKAL_HEALING;
+            state->option_response_nums[cnt] = response_val;
             cnt++;
         }
         if (lvl >= 2) {
             // PC: "[Magickal Poison Healing]"
             dialog_copy_pc_generic_msg(state->options[cnt], state, 1200, 1299);
-            state->field_17F0[cnt] = 13;
-            state->field_1804[cnt] = response_val;
+            state->option_response_types[cnt] = DIALOG_RESPONSE_OFFER_MAGICKAL_POISON_HEALING;
+            state->option_response_nums[cnt] = response_val;
             cnt++;
         }
         if (lvl == 5) {
@@ -3809,7 +4145,7 @@ void dialog_offer_healing(DialogHealingOfferType type, int response_val, DialogS
 
     // PC: "Forget it."
     dialog_copy_pc_generic_msg(state->options[cnt], state, 800, 899);
-    sub_417590(response_val, &(state->field_17F0[cnt]), &(state->field_1804[cnt]));
+    dialog_response_val_decode(response_val, &(state->option_response_types[cnt]), &(state->option_response_nums[cnt]));
 
     state->num_options = cnt + 1;
 
@@ -3834,9 +4170,9 @@ void dialog_build_use_skill_option(int index, int skill, int response_val, Dialo
     }
 
     snprintf(state->options[index], sizeof(state->options[index]), buffer, name);
-    state->field_17F0[index] = 14;
-    state->field_1804[index] = skill;
-    state->field_1818[index] = response_val;
+    state->option_response_types[index] = DIALOG_RESPONSE_ASK_MONEY_FOR_SKILL;
+    state->option_response_nums[index] = skill;
+    state->option_response_extras[index] = response_val;
 }
 
 // 0x419AC0
@@ -3848,9 +4184,9 @@ void dialog_build_use_spell_option(int index, int spell, int response_val, Dialo
     dialog_copy_pc_generic_msg(buffer, state, 1000, 1099);
 
     snprintf(state->options[index], sizeof(state->options[index]), buffer, spell_name(spell));
-    state->field_17F0[index] = 15;
-    state->field_1804[index] = spell;
-    state->field_1818[index] = response_val;
+    state->option_response_types[index] = DIALOG_RESPONSE_ASK_MONEY_FOR_SPELL;
+    state->option_response_nums[index] = spell;
+    state->option_response_extras[index] = response_val;
 }
 
 // 0x419B50
@@ -3862,7 +4198,7 @@ void dialog_ask_money_for_skill(int skill, int response_val, DialogState* state)
     int training;
     int amt;
 
-    sub_417590(response_val, &v1, &v2);
+    dialog_response_val_decode(response_val, &v1, &v2);
     if (critter_leader_get(state->npc_obj) == state->pc_obj) {
         dialog_use_skill(skill, v1, v2, state);
     } else {
@@ -3875,7 +4211,7 @@ void dialog_ask_money_for_skill(int skill, int response_val, DialogState* state)
             training = basic_skill_training_get(state->npc_obj, GET_BASIC_SKILL(skill));
             amt = basic_skill_money(GET_BASIC_SKILL(skill), skill_level, training);
         }
-        dialog_ask_money(amt, 16, skill, v1, v2, state);
+        dialog_ask_money(amt, DIALOG_RESPONSE_USE_SKILL, skill, v1, v2, state);
     }
 }
 
@@ -3886,12 +4222,12 @@ void dialog_ask_money_for_spell(int spell, int response_val, DialogState* state)
     int v2;
     int amt;
 
-    sub_417590(response_val, &v1, &v2);
+    dialog_response_val_decode(response_val, &v1, &v2);
     if (critter_leader_get(state->npc_obj) == state->pc_obj) {
         dialog_use_spell(spell, v1, v2, state);
     } else {
         amt = spell_money(spell);
-        dialog_ask_money(amt, 17, spell, v1, v2, state);
+        dialog_ask_money(amt, DIALOG_RESPONSE_USE_SPELL, spell, v1, v2, state);
     }
 }
 
@@ -3915,8 +4251,8 @@ void dialog_use_skill(int skill, int a2, int a3, DialogState* state)
 
     // PC: "Thank you."
     dialog_copy_pc_class_specific_msg(state->options[0], state, 1000);
-    state->field_17F0[0] = a2;
-    state->field_1804[0] = a3;
+    state->option_response_types[0] = a2;
+    state->option_response_nums[0] = a3;
     state->actions[0] = NULL;
 
     state->num_options = 1;
@@ -3928,7 +4264,7 @@ void dialog_use_spell(int spell, int a2, int a3, DialogState* state)
     MagicTechInvocation mt_invocation;
 
     magictech_invocation_init(&mt_invocation, state->npc_obj, spell);
-    sub_4440E0(state->pc_obj, &(mt_invocation.target_obj));
+    object_ref_init(state->pc_obj, &(mt_invocation.target_obj));
     if (critter_pc_leader_get(state->npc_obj) == OBJ_HANDLE_NULL) {
         mt_invocation.flags |= MAGICTECH_INVOCATION_FREE;
     }
@@ -3939,8 +4275,8 @@ void dialog_use_spell(int spell, int a2, int a3, DialogState* state)
 
     // PC: "Thank you."
     dialog_copy_pc_class_specific_msg(state->options[0], state, 1000);
-    state->field_17F0[0] = a2;
-    state->field_1804[0] = a3;
+    state->option_response_types[0] = a2;
+    state->option_response_nums[0] = a3;
     state->actions[0] = NULL;
 
     state->num_options = 1;
@@ -3990,9 +4326,9 @@ void dialog_offer_directions(const char* str, int response_val, int offset, bool
     }
 
     if (critter_leader_get(state->npc_obj) == state->pc_obj) {
-        state->field_17EC = 0;
+        state->status_num = 0;
     } else {
-        state->field_17EC = cost;
+        state->status_num = cost;
     }
 
     // PC: Up to 4 options, each is the name of the area.
@@ -4002,21 +4338,21 @@ void dialog_offer_directions(const char* str, int response_val, int offset, bool
         }
 
         strcpy(state->options[idx], area_get_name(areas[offset + idx]));
-        state->field_17F0[idx] = mark ? 22 : 19;
-        state->field_1804[idx] = areas[offset + idx];
-        state->field_1818[idx] = response_val;
+        state->option_response_types[idx] = mark ? 22 : 19;
+        state->option_response_nums[idx] = areas[offset + idx];
+        state->option_response_extras[idx] = response_val;
     }
 
     if (offset + idx < cnt) {
         // PC: "[continue]"
         dialog_copy_pc_generic_msg(state->options[idx], state, 600, 699);
-        state->field_17F0[idx] = mark ? 21 : 18;
-        state->field_1804[idx] = response_val;
-        state->field_1818[idx] = offset + idx;
+        state->option_response_types[idx] = mark ? 21 : 18;
+        state->option_response_nums[idx] = response_val;
+        state->option_response_extras[idx] = offset + idx;
     } else {
         // PC: "Forget it."
         dialog_copy_pc_generic_msg(state->options[idx], state, 800, 899);
-        sub_417590(response_val, &(state->field_17F0[idx]), &(state->field_1804[idx]));
+        dialog_response_val_decode(response_val, &(state->option_response_types[idx]), &(state->option_response_nums[idx]));
     }
 
     state->num_options = idx + 1;
@@ -4032,9 +4368,9 @@ void dialog_ask_money_for_directions(int cost, int area, int response_val, Dialo
     int v1;
     int v2;
 
-    sub_417590(response_val, &v1, &v2);
+    dialog_response_val_decode(response_val, &v1, &v2);
     if (cost > 0) {
-        dialog_ask_money(cost, 20, area, v1, v2, state);
+        dialog_ask_money(cost, DIALOG_RESPONSE_GIVE_DIRECTIONS, area, v1, v2, state);
     } else {
         dialog_give_directions(area, v1, v2, state);
     }
@@ -4070,8 +4406,8 @@ void dialog_give_directions(int area, int a2, int a3, DialogState* state)
 
     // PC: "Thank you."
     dialog_copy_pc_class_specific_msg(state->options[0], state, 1000);
-    state->field_17F0[0] = a2;
-    state->field_1804[0] = a3;
+    state->option_response_types[0] = a2;
+    state->option_response_nums[0] = a3;
     state->actions[0] = NULL;
 
     state->num_options = 1;
@@ -4083,9 +4419,9 @@ void dialog_ask_money_for_mark_area(int cost, int area, int response_val, Dialog
     int v1;
     int v2;
 
-    sub_417590(response_val, &v1, &v2);
+    dialog_response_val_decode(response_val, &v1, &v2);
     if (cost > 0) {
-        dialog_ask_money(cost, 23, area, v1, v2, state);
+        dialog_ask_money(cost, DIALOG_RESPONSE_MARK_AREA, area, v1, v2, state);
     } else {
         dialog_mark_area(area, v1, v2, state);
     }
@@ -4125,8 +4461,8 @@ void dialog_mark_area(int area, int a2, int a3, DialogState* state)
 
     // PC: "Thank you."
     dialog_copy_pc_class_specific_msg(state->options[0], state, 1000);
-    state->field_17F0[0] = a2;
-    state->field_1804[0] = a3;
+    state->option_response_types[0] = a2;
+    state->option_response_nums[0] = a3;
     state->actions[0] = NULL;
 
     state->num_options = 1;
@@ -4142,7 +4478,7 @@ void dialog_check_story(int response_val, DialogState* state)
 
     // PC: "Thank you."
     dialog_copy_pc_class_specific_msg(state->options[0], state, 1000);
-    sub_417590(response_val, &(state->field_17F0[0]), &(state->field_1804[0]));
+    dialog_response_val_decode(response_val, &(state->option_response_types[0]), &(state->option_response_nums[0]));
 
     state->actions[0] = NULL;
 
@@ -4161,10 +4497,14 @@ void dialog_copy_npc_story_msg(char* buffer, DialogState* state)
         return;
     }
 
+    // FIX (porting bug #74): a male NPC uses m2m to a male PC and m2f to a
+    // female one. The original computes `(pc_gender != male) + 28`
+    // (0x41A49A-0x41A4A1; 28 is GD_STO_M2M); CE had the pair swapped. The
+    // female branch was right.
     if (stat_level_get(state->npc_obj, STAT_GENDER) == GENDER_MALE) {
         gd = stat_level_get(state->pc_obj, STAT_GENDER) == GENDER_MALE
-            ? GD_STO_M2F
-            : GD_STO_M2M;
+            ? GD_STO_M2M
+            : GD_STO_M2F;
     } else {
         gd = stat_level_get(state->pc_obj, STAT_GENDER) == GENDER_MALE
             ? GD_STO_F2M
@@ -4175,7 +4515,7 @@ void dialog_copy_npc_story_msg(char* buffer, DialogState* state)
 
     mes_file_entry.num = stat_level_get(state->npc_obj, STAT_RACE) + 100 * story_state;
     mes_get_msg(dialog_mes_files[gd], &mes_file_entry);
-    sub_416B00(buffer, mes_file_entry.str, state);
+    dialog_substitute_names(buffer, mes_file_entry.str, state);
     state->speech_id = -1;
 }
 
@@ -4187,23 +4527,23 @@ void dialog_ask_about_buying_newspapers(int response_val, DialogState* state)
 
     // PC: "I want to buy today's newspaper."
     dialog_copy_pc_generic_msg(state->options[0], state, 2200, 2299);
-    state->field_17F0[0] = 28;
-    state->field_1804[0] = newspaper_get(NEWSPAPER_CURRENT);
-    state->field_1818[0] = response_val;
+    state->option_response_types[0] = DIALOG_RESPONSE_ASK_MONEY_FOR_NEWSPAPER;
+    state->option_response_nums[0] = newspaper_get(NEWSPAPER_CURRENT);
+    state->option_response_extras[0] = response_val;
 
     // PC: "What is the headline of today's paper?"
     dialog_copy_pc_generic_msg(state->options[1], state, 2000, 2099);
-    state->field_17F0[1] = 26;
-    state->field_1804[1] = response_val;
+    state->option_response_types[1] = DIALOG_RESPONSE_OFFER_TODAY_NEWSPAPER;
+    state->option_response_nums[1] = response_val;
 
     // PC: "I would like see some older newspapers."
     dialog_copy_pc_generic_msg(state->options[2], state, 2100, 2199);
-    state->field_17F0[2] = 27;
-    state->field_1804[2] = response_val;
+    state->option_response_types[2] = DIALOG_RESPONSE_OFFER_OLDER_NEWSPAPER;
+    state->option_response_nums[2] = response_val;
 
     // PC: "Forget it."
     dialog_copy_pc_generic_msg(state->options[3], state, 800, 899);
-    sub_417590(response_val, &(state->field_17F0[3]), &(state->field_1804[3]));
+    dialog_response_val_decode(response_val, &(state->option_response_types[3]), &(state->option_response_nums[3]));
 
     state->actions[0] = NULL;
     state->actions[1] = NULL;
@@ -4239,13 +4579,13 @@ void dialog_offer_today_newspaper(int response_val, DialogState* state)
 
     // PC: "Yes."
     dialog_copy_pc_generic_msg(state->options[0], state, 1, 99);
-    state->field_17F0[0] = 28;
-    state->field_1804[0] = newspaper;
-    state->field_1818[0] = response_val;
+    state->option_response_types[0] = DIALOG_RESPONSE_ASK_MONEY_FOR_NEWSPAPER;
+    state->option_response_nums[0] = newspaper;
+    state->option_response_extras[0] = response_val;
 
     // PC: "No."
     dialog_copy_pc_generic_msg(state->options[1], state, 100, 199);
-    sub_417590(response_val, &state->field_17F0[1], &state->field_1804[1]);
+    dialog_response_val_decode(response_val, &state->option_response_types[1], &state->option_response_nums[1]);
 
     state->actions[0] = NULL;
     state->actions[1] = NULL;
@@ -4275,13 +4615,13 @@ void dialog_offer_older_newspaper(int response_val, DialogState* state)
         // PC: Each option is a newspaper headline.
         for (index = 0; index < cnt; index++) {
             ui_written_newspaper_headline(newspapers[index], state->options[index]);
-            state->field_17F0[index] = 28;
-            state->field_1804[index] = newspapers[index];
+            state->option_response_types[index] = DIALOG_RESPONSE_ASK_MONEY_FOR_NEWSPAPER;
+            state->option_response_nums[index] = newspapers[index];
         }
 
         // PC: "Forget it."
         dialog_copy_pc_generic_msg(state->options[cnt], state, 800, 899);
-        sub_417590(response_val, &(state->field_17F0[cnt]), &(state->field_1804[cnt]));
+        dialog_response_val_decode(response_val, &(state->option_response_types[cnt]), &(state->option_response_nums[cnt]));
 
         state->num_options = cnt + 1;
     } else {
@@ -4290,7 +4630,7 @@ void dialog_offer_older_newspaper(int response_val, DialogState* state)
 
         // PC: "[continue]"
         dialog_copy_pc_generic_msg(state->options[0], state, 600, 699);
-        sub_417590(response_val, &(state->field_17F0[0]), &(state->field_1804[0]));
+        dialog_response_val_decode(response_val, &(state->option_response_types[0]), &(state->option_response_nums[0]));
 
         state->num_options = 1;
     }
@@ -4306,8 +4646,8 @@ void dialog_ask_money_for_newspaper(int newspaper, int response_val, DialogState
     int v1;
     int v2;
 
-    sub_417590(response_val, &v1, &v2);
-    dialog_ask_money(2, 29, newspaper, v1, v2, state);
+    dialog_response_val_decode(response_val, &v1, &v2);
+    dialog_ask_money(2, DIALOG_RESPONSE_BUY_NEWSPAPER, newspaper, v1, v2, state);
 }
 
 // 0x41A8C0
@@ -4325,8 +4665,13 @@ void dialog_buy_newspaper(int newspaper, int a2, int a3, DialogState* state)
 
     // PC: "Thank you."
     dialog_copy_pc_class_specific_msg(state->options[0], state, 1000);
-    state->field_17F0[0] = a2;
-    state->field_1804[0] = a3;
+    state->option_response_types[0] = a2;
+    state->option_response_nums[0] = a3;
+
+    // FIX (porting bug #76): one option. The original stores it (0x41A90B
+    // `movl $0x1,0x45c(%esi)`); CE left the price question's count, so its
+    // stale decline line stayed on screen after buying.
+    state->num_options = 1;
 
     state->actions[0] = NULL;
 }

@@ -5,6 +5,8 @@
 #include "game/ai.h"
 #include "game/anim.h"
 #include "game/combat.h"
+#include "game/crit_effects.h"
+#include "game/crit_guard.h"
 #include "game/critter.h"
 #include "game/gfade.h"
 #include "game/item.h"
@@ -17,6 +19,8 @@
 #include "game/newspaper.h"
 #include "game/obj_private.h"
 #include "game/object.h"
+#include "game/reload.h"
+#include "game/rt_budget.h"
 #include "game/stat.h"
 #include "game/teleport.h"
 #include "game/trap.h"
@@ -43,7 +47,7 @@ typedef unsigned int TimeEventParamTypeFlags;
 
 typedef struct TimeEventNode {
     TimeEvent te;
-    Ryan field_30[TIMEEVENT_PARAM_TYPE_COUNT];
+    ObjectLocator field_30[TIMEEVENT_PARAM_TYPE_COUNT];
     struct TimeEventNode* next;
     int field_D4;
 } TimeEventNode;
@@ -70,26 +74,26 @@ static TimeEventNode* timeevent_node_create(void);
 static void timeevent_node_destroy(TimeEventNode* node);
 static bool timeevent_recover_handles(TimeEventNode* timeevent);
 static bool timeevent_recover_handles_internal(TimeEventNode* node, bool force);
-static void sub_45B750(void);
-static bool sub_45B7A0(TimeEventNode* node);
-static bool sub_45BAF0(TimeEvent* timeevent);
-static bool sub_45BB40(TimeEventNode* node);
+static void timeevent_commit_new_events(void);
+static bool timeevent_node_handles_valid(TimeEventNode* node);
+static bool timeevent_add_loaded(TimeEvent* timeevent);
+static bool timeevent_node_insert(TimeEventNode* node);
 static void timeevent_save_nodes_to_map(const char* name);
-static int sub_45C500(TimeEventNode* node);
+static int timeevent_node_teleport_state(TimeEventNode* node);
 static void timeevent_load_nodes_from_map(const char* name);
 static void timeevent_break_nodes_to_map(const char* name);
 static bool debug_timeevent_process(TimeEvent* timeevent);
 static void timeevent_debug_node(TimeEventNode* timeevent, int node);
 
 // 0x5B2178
-static const char* off_5B2178[TIME_TYPE_COUNT] = {
+static const char* timeevent_time_type_names[TIME_TYPE_COUNT] = {
     /*  TIME_TYPE_REAL_TIME */ "Real-Time",
     /*  TIME_TYPE_GAME_TIME */ "Game-Time",
     /* TIME_TYPE_ANIMATIONS */ "Game-Time2 (Animations)",
 };
 
 // 0x5B2188
-static TimeEventTypeInfo stru_5B2188[TIMEEVENT_TYPE_COUNT] = {
+static TimeEventTypeInfo timeevent_type_info[TIMEEVENT_TYPE_COUNT] = {
     /*               TIMEEVENT_TYPE_DEBUG */ { "Debug", false, P1_INT | P0_INT, TIME_TYPE_REAL_TIME, debug_timeevent_process, NULL, NULL },
     /*                TIMEEVENT_TYPE_ANIM */ { "Anim", true, P0_INT, TIME_TYPE_ANIMATIONS, anim_timeevent_process, NULL, NULL },
     /*            TIMEEVENT_TYPE_BKG_ANIM */ { "Bkg Anim", false, P2_INT | P1_INT | P0_INT, TIME_TYPE_REAL_TIME, timeevent_do_nothing, NULL, NULL },
@@ -114,7 +118,7 @@ static TimeEventTypeInfo stru_5B2188[TIMEEVENT_TYPE_COUNT] = {
     /*                TIMEEVENT_TYPE_LOCK */ { "Lock", true, P0_OBJ, TIME_TYPE_GAME_TIME, object_lock_timeevent_process, NULL, NULL },
     /*         TIMEEVENT_TYPE_NPC_RESPAWN */ { "NPC Respawn", true, P0_OBJ, TIME_TYPE_GAME_TIME, npc_respawn_timevent_process, NULL, NULL },
     /* TIMEEVENT_TYPE_RECHARGE_MAGIC_ITEM */ { "Recharge Magic-Item", true, P2_INT | P1_INT | P0_OBJ, TIME_TYPE_GAME_TIME, magictech_recharge_timeevent_process, NULL, NULL },
-    /*    TIMEEVENT_TYPE_DECAY_DEAD_BODIE */ { "Decay Dead Bodie", true, P1_INT | P0_OBJ, TIME_TYPE_GAME_TIME, critter_decay_timeevent_process, NULL, NULL },
+    /*    TIMEEVENT_TYPE_DECAY_DEAD_BODIE */ { "Decay Dead Bodies", true, P1_INT | P0_OBJ, TIME_TYPE_GAME_TIME, critter_decay_timeevent_process, NULL, NULL },
     /*          TIMEEVENT_TYPE_ITEM_DECAY */ { "Item Decay", true, P1_INT | P0_OBJ, TIME_TYPE_GAME_TIME, item_decay_timeevent_process, NULL, NULL },
     /*   TIMEEVENT_TYPE_COMBAT_FOCUS_WIPE */ { "Combat-Focus Wipe", true, P1_INT | P0_OBJ, TIME_TYPE_GAME_TIME, critter_npc_combat_focus_wipe_timeevent_process, NULL, NULL },
     /*          TIMEEVENT_TYPE_NEWSPAPERS */ { "Newspapers", true, 0, TIME_TYPE_GAME_TIME, newspaper_timeevent_process, NULL, NULL },
@@ -124,7 +128,7 @@ static TimeEventTypeInfo stru_5B2188[TIMEEVENT_TYPE_COUNT] = {
     /*                  TIMEEVENT_TYPE_UI */ { "UI", false, P1_INT | P0_INT, TIME_TYPE_REAL_TIME, ui_timeevent_process, NULL, NULL },
     /*          TIMEEVENT_TYPE_TELEPORTED */ { "Teleported", false, P0_OBJ, TIME_TYPE_GAME_TIME, object_teleported_timeevent_process, NULL, NULL },
     /*     TIMEEVENT_TYPE_SCENERY_RESPAWN */ { "Scenery Respawn", true, P0_OBJ, TIME_TYPE_GAME_TIME, object_scenery_respawn_timeevent_process, NULL, NULL },
-    /*    TIMEEVENT_TYPE_RANDOM_ENCOUNTER */ { "Random Encounter", true, 0, TIME_TYPE_GAME_TIME, ui_wmap_rnd_timeevent_process, NULL, NULL },
+    /*    TIMEEVENT_TYPE_RANDOM_ENCOUNTER */ { "Random Encounters", true, 0, TIME_TYPE_GAME_TIME, ui_wmap_rnd_timeevent_process, NULL, NULL },
 };
 
 // 0x5B278C
@@ -134,7 +138,7 @@ static int datetime_start_year = 1885;
 static int datetime_start_time_in_milliseconds = 36000000;
 
 // 0x5B2794
-static TimeEventParamTypeFlags dword_5B2794[TIMEEVENT_PARAM_COUNT][TIMEEVENT_PARAM_TYPE_COUNT] = {
+static TimeEventParamTypeFlags timeevent_param_type_flags[TIMEEVENT_PARAM_COUNT][TIMEEVENT_PARAM_TYPE_COUNT] = {
     {
         P0_INT,
         P0_OBJ,
@@ -178,38 +182,42 @@ static DateTime timeevent_time[TIME_TYPE_COUNT];
 #define timeevent_anim_time (timeevent_time[TIME_TYPE_ANIMATIONS])
 
 // 0x5E8610
-static tig_timestamp_t dword_5E8610;
+static tig_timestamp_t timeevent_last_ping_timestamp;
 
 // 0x5E8614
 static bool timeevent_initialized;
 
 // 0x5E8618
-static int dword_5E8618;
+static int timeevent_pause_depth;
 
 // 0x5E861C
 static bool timeevent_in_ping;
 
 // 0x5E8620
-static bool dword_5E8620;
+static bool timeevent_adding_immediate;
 
 // 0x5E8624
-static tig_timestamp_t dword_5E8624;
+static tig_timestamp_t timeevent_last_time_broadcast_timestamp;
 
 // 0x5E8628
-static int dword_5E8628;
+static int timeevent_unsynced_game_time_ms;
 
-// 0x5DE6E0
-static bool dword_5DE6E0;
-
-// 0x45A7C0
-DateTime sub_45A7C0(void)
+/**
+ * Returns the current in-game date and time.
+ *
+ * 0x45A7C0
+ */
+DateTime timeevent_current_datetime(void)
 {
     return timeevent_game_time;
 }
 
-// TODO: Check generated assembly (return value is eax:edx without first param?)
+// Returns timeevent_game_time - *other. The original returns days in eax and
+// milliseconds in edx (0x45A7D0-0x45A7EA); CE returns the same two fields in
+// the same order through the small-struct return.
+//
 // 0x45A7D0
-DateTime sub_45A7D0(DateTime* other)
+DateTime timeevent_game_time_elapsed(DateTime* other)
 {
     DateTime new_time;
 
@@ -219,14 +227,17 @@ DateTime sub_45A7D0(DateTime* other)
 }
 
 // 0x45A7F0
-int sub_45A7F0(void)
+int timeevent_game_seconds_get(void)
 {
     // NOTE: Uninline.
     return datetime_seconds_since_reference_date(&timeevent_game_time);
 }
 
+// Game-time seconds between the current clock and a timestamp stored as
+// whole seconds (decay/recharge/resting event parameters).
+//
 // 0x45A820
-int sub_45A820(unsigned int milliseconds)
+int timeevent_elapsed_game_seconds(unsigned int milliseconds)
 {
     return datetime_seconds_since_reference_date(&timeevent_game_time) - milliseconds;
 }
@@ -279,8 +290,16 @@ int datetime_get_year(DateTime* datetime)
     return datetime_start_year + datetime->days / 360;
 }
 
-// 0x45A950
-void sub_45A950(DateTime* datetime, unsigned int milliseconds)
+/**
+ * Builds a `DateTime` representing a delay of `milliseconds`, for use with
+ * `timeevent_add_delay`.
+ *
+ * A zero delay is clamped to one millisecond, so a scheduled event never fires
+ * in the same tick it was scheduled.
+ *
+ * 0x45A950
+ */
+void datetime_from_milliseconds(DateTime* datetime, unsigned int milliseconds)
 {
     datetime->days = 0;
     if (milliseconds != 0) {
@@ -301,11 +320,11 @@ int datetime_compare(const DateTime* datetime1, const DateTime* datetime2)
 }
 
 // 0x45A9B0
-bool sub_45A9B0(DateTime* datetime, unsigned int milliseconds)
+bool datetime_is_at_least_milliseconds(DateTime* datetime, unsigned int milliseconds)
 {
     DateTime other;
 
-    sub_45A950(&other, milliseconds);
+    datetime_from_milliseconds(&other, milliseconds);
     return datetime_compare(datetime, &other) >= 0;
 }
 
@@ -314,7 +333,23 @@ void datetime_sub_milliseconds(DateTime* datetime, unsigned int milliseconds)
 {
     if (datetime->milliseconds < milliseconds) {
         datetime->milliseconds = milliseconds - datetime->milliseconds;
-        // TODO: Looks wrong, check.
+        // NOTE: Faithful. This borrow is wrong, but it is Troika's, transcribed
+        // exactly - the two lines are instruction-for-instruction the original's
+        // 0x45A9F7-0x45AA05:
+        //
+        //     mov eax, esi      ; milliseconds
+        //     sub eax, ecx      ; eax = milliseconds - old ms
+        //     mov ecx, [edx]    ; days
+        //     mov [edx+4], eax  ; ->milliseconds = milliseconds - old ms
+        //     sub eax, esi      ; eax = -old ms
+        //     add ecx, eax      ; days += -old ms
+        //     mov [edx], ecx
+        //
+        // So the branch subtracts the *old milliseconds* from `days` instead of
+        // borrowing one day, and never adds 86400000 back. A correct borrow
+        // would be `days -= 1; milliseconds = 86400000 - (milliseconds - old)`.
+        // Left alone deliberately: the single caller (`script.c:1993`) is the
+        // only way to reach it, and changing it would diverge from the original.
         datetime->days += datetime->milliseconds - milliseconds;
     } else {
         datetime->milliseconds -= milliseconds;
@@ -484,13 +519,21 @@ void datetime_set_start_hour(int hour)
 {
     if (hour >= 0) {
         datetime_start_time_in_milliseconds = 3600000 * hour;
-        sub_45A950(&timeevent_game_time, datetime_start_time_in_milliseconds);
-        sub_45A950(&timeevent_anim_time, datetime_start_time_in_milliseconds);
+        datetime_from_milliseconds(&timeevent_game_time, datetime_start_time_in_milliseconds);
+        datetime_from_milliseconds(&timeevent_anim_time, datetime_start_time_in_milliseconds);
     }
 }
 
-// 0x5B2790
-int sub_45AD70(void)
+/**
+ * FIX: This was annotated 0x5B2790, which is
+ * `datetime_start_time_in_milliseconds` itself - the address was copy-pasted
+ * from the global's own annotation. The real address is 0x45AD70, which the
+ * placeholder name already encodes, and 0x45AD70 is exactly
+ * `mov eax, ds:0x5B2790; ret`.
+ *
+ * 0x45AD70
+ */
+int datetime_start_time_in_milliseconds_get(void)
 {
     return datetime_start_time_in_milliseconds;
 }
@@ -517,13 +560,13 @@ bool timeevent_init(GameInitInfo* init_info)
         timeevent_new_lists[TIME_TYPE_GAME_TIME] = NULL;
         timeevent_new_lists[TIME_TYPE_ANIMATIONS] = NULL;
 
-        sub_45A950(&timeevent_real_time, 0);
-        sub_45A950(&timeevent_game_time, datetime_start_time_in_milliseconds);
-        sub_45A950(&timeevent_anim_time, datetime_start_time_in_milliseconds);
+        datetime_from_milliseconds(&timeevent_real_time, 0);
+        datetime_from_milliseconds(&timeevent_game_time, datetime_start_time_in_milliseconds);
+        datetime_from_milliseconds(&timeevent_anim_time, datetime_start_time_in_milliseconds);
 
-        tig_timer_now(&dword_5E8610);
+        tig_timer_now(&timeevent_last_ping_timestamp);
 
-        sub_45B340();
+        timeevent_unpause();
 
         timeevent_initialized = true;
     }
@@ -536,13 +579,13 @@ bool timeevent_set_funcs(TimeEventFuncs* funcs)
 {
     if (timeevent_initialized) {
         if (funcs != NULL) {
-            stru_5B2188[TIMEEVENT_TYPE_BKG_ANIM].process_func = funcs->bkg_anim_func;
-            stru_5B2188[TIMEEVENT_TYPE_WORLDMAP].process_func = funcs->worldmap_func;
-            stru_5B2188[TIMEEVENT_TYPE_AMBIENT_LIGHTING].process_func = funcs->ambient_lighting_func;
-            stru_5B2188[TIMEEVENT_TYPE_SLEEPING].process_func = funcs->sleeping_func;
-            stru_5B2188[TIMEEVENT_TYPE_CLOCK].process_func = funcs->clock_func;
-            stru_5B2188[TIMEEVENT_TYPE_MAINMENU].process_func = funcs->mainmenu_func;
-            stru_5B2188[TIMEEVENT_TYPE_MP_CTRL_UI].process_func = funcs->mp_ctrl_ui_func;
+            timeevent_type_info[TIMEEVENT_TYPE_BKG_ANIM].process_func = funcs->bkg_anim_func;
+            timeevent_type_info[TIMEEVENT_TYPE_WORLDMAP].process_func = funcs->worldmap_func;
+            timeevent_type_info[TIMEEVENT_TYPE_AMBIENT_LIGHTING].process_func = funcs->ambient_lighting_func;
+            timeevent_type_info[TIMEEVENT_TYPE_SLEEPING].process_func = funcs->sleeping_func;
+            timeevent_type_info[TIMEEVENT_TYPE_CLOCK].process_func = funcs->clock_func;
+            timeevent_type_info[TIMEEVENT_TYPE_MAINMENU].process_func = funcs->mainmenu_func;
+            timeevent_type_info[TIMEEVENT_TYPE_MP_CTRL_UI].process_func = funcs->mp_ctrl_ui_func;
         }
     }
 
@@ -553,10 +596,10 @@ bool timeevent_set_funcs(TimeEventFuncs* funcs)
 void timeevent_reset(void)
 {
     timeevent_clear();
-    sub_45A950(&timeevent_real_time, 0);
-    sub_45A950(&timeevent_game_time, datetime_start_time_in_milliseconds);
-    sub_45A950(&timeevent_anim_time, datetime_start_time_in_milliseconds);
-    tig_timer_now(&dword_5E8610);
+    datetime_from_milliseconds(&timeevent_real_time, 0);
+    datetime_from_milliseconds(&timeevent_game_time, datetime_start_time_in_milliseconds);
+    datetime_from_milliseconds(&timeevent_anim_time, datetime_start_time_in_milliseconds);
+    tig_timer_now(&timeevent_last_ping_timestamp);
 }
 
 // 0x45AEC0
@@ -575,6 +618,13 @@ bool timeevent_save(TigFile* stream)
     TimeEventNode* timeevent;
     int pos;
     TimeEventTypeInfo* info;
+
+    // FIX (porting bug #198): a null stream is refused before anything is
+    // written (0x45AED0 `param_1 != 0 &&` the first fwrite), as
+    // timeevent_load refuses it; CE wrote to it.
+    if (stream == NULL) {
+        return false;
+    }
 
     if (tig_file_fwrite(&timeevent_real_time, sizeof(timeevent_real_time), 1, stream) != 1) {
         return false;
@@ -600,7 +650,7 @@ bool timeevent_save(TigFile* stream)
 
         timeevent = timeevent_lists[index];
         while (timeevent != NULL) {
-            info = &(stru_5B2188[timeevent->te.type]);
+            info = &(timeevent_type_info[timeevent->te.type]);
             // NOTE: Original code is slightly different. It uses bitwise AND
             // with 0x1 implying `saveable` is a bitfield.
             if (info->saveable) {
@@ -653,19 +703,19 @@ bool timeevent_save_node(TimeEventTypeInfo* timeevent_type_info, TimeEventNode* 
     }
 
     for (index = 0; index < TIMEEVENT_PARAM_COUNT; index++) {
-        if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_INTEGER] & timeevent_type_info->flags) != 0) {
+        if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_INTEGER] & timeevent_type_info->flags) != 0) {
             if (tig_file_fwrite(&(node->te.params[index].integer_value), sizeof(node->te.params[index].integer_value), 1, stream) != 1) {
                 return false;
             }
-        } else if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_OBJECT] & timeevent_type_info->flags) != 0) {
+        } else if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_OBJECT] & timeevent_type_info->flags) != 0) {
             if (!object_save_obj_handle_safe(&(node->te.params[index].object_value), &(node->field_30[index]), stream)) {
                 return false;
             }
-        } else if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_LOCATION] & timeevent_type_info->flags) != 0) {
+        } else if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_LOCATION] & timeevent_type_info->flags) != 0) {
             if (tig_file_fwrite(&(node->te.params[index].location_value), sizeof(node->te.params[index].location_value), 1, stream) != 1) {
                 return false;
             }
-        } else if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_FLOAT] & timeevent_type_info->flags) != 0) {
+        } else if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_FLOAT] & timeevent_type_info->flags) != 0) {
             if (tig_file_fwrite(&(node->te.params[index].float_value), sizeof(node->te.params[index].float_value), 1, stream) != 1) {
                 return false;
             }
@@ -709,7 +759,7 @@ bool timeevent_load(GameLoadInfo* load_info)
                 return false;
             }
 
-            if (!sub_45BAF0(&timeevent)) {
+            if (!timeevent_add_loaded(&timeevent)) {
                 return false;
             }
         }
@@ -736,21 +786,30 @@ bool timeevent_load_node(TimeEvent* timeevent, TigFile* stream)
         return false;
     }
 
+    // FIX: the type indexes `timeevent_type_info` on the next line and the
+    // list heads after it; the stream's value was not checked before either,
+    // and the later `>= COUNT` checks were signed, so a negative type passed
+    // them (review 2026-10-22, finding 2).
+    if (timeevent->type < 0 || timeevent->type >= TIMEEVENT_TYPE_COUNT) {
+        tig_debug_printf("TimeEvent: timeevent_load_node: refusing type %d\n", timeevent->type);
+        return false;
+    }
+
     for (index = 0; index < TIMEEVENT_PARAM_COUNT; index++) {
-        if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_INTEGER] & stru_5B2188[timeevent->type].flags) != 0) {
+        if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_INTEGER] & timeevent_type_info[timeevent->type].flags) != 0) {
             if (tig_file_fread(&(timeevent->params[index].integer_value), sizeof(timeevent->params[index].integer_value), 1, stream) != 1) {
                 return false;
             }
-        } else if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_OBJECT] & stru_5B2188[timeevent->type].flags) != 0) {
+        } else if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_OBJECT] & timeevent_type_info[timeevent->type].flags) != 0) {
             if (!object_load_obj_handle_safe(&obj, 0, stream)) {
                 return false;
             }
             timeevent->params[index].object_value = obj;
-        } else if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_LOCATION] & stru_5B2188[timeevent->type].flags) != 0) {
+        } else if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_LOCATION] & timeevent_type_info[timeevent->type].flags) != 0) {
             if (tig_file_fread(&(timeevent->params[index].location_value), sizeof(timeevent->params[index].location_value), 1, stream) != 1) {
                 return false;
             }
-        } else if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_FLOAT] & stru_5B2188[timeevent->type].flags) != 0) {
+        } else if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_FLOAT] & timeevent_type_info[timeevent->type].flags) != 0) {
             if (tig_file_fread(&(timeevent->params[index].float_value), sizeof(timeevent->params[index].float_value), 1, stream) != 1) {
                 return false;
             }
@@ -761,40 +820,50 @@ bool timeevent_load_node(TimeEvent* timeevent, TigFile* stream)
 }
 
 // 0x45B300
-bool sub_45B300(void)
+bool timeevent_is_paused(void)
 {
-    if (dword_5E8618 == 0) {
+    if (timeevent_pause_depth == 0) {
         return sub_52A900();
     } else {
         return true;
     }
 }
 
+// CE (porting bug #7): the pause flag at 0x5DE6E0 is one global in the
+// original, written here
+// (via the setters at 0x4300B0/0x4300C0) and read by
+// `anim_fidget_timeevent_process`. It was ported as a separate file-static
+// `bool` in both timeevent.c and anim.c, so anim.c's copy was never written and
+// fidget animations kept playing while the clock was paused. Now it lives in
+// anim.c alone, where the original's setters put it.
+//
 // 0x45B320
-void sub_45B320(void)
+void timeevent_pause(void)
 {
-    if (dword_5E8618 < 30) {
-        dword_5E8618++;
-        dword_5DE6E0 = true;
+    if (timeevent_pause_depth < 30) {
+        timeevent_pause_depth++;
+        anim_pause();
     }
 }
 
 // 0x45B340
-void sub_45B340(void)
+void timeevent_unpause(void)
 {
-    if (dword_5E8618 > 0) {
-        dword_5E8618--;
-        if (dword_5E8618 == 0) {
-            dword_5DE6E0 = false;
+    if (timeevent_pause_depth > 0) {
+        timeevent_pause_depth--;
+        if (timeevent_pause_depth == 0) {
+            anim_unpause();
         }
     }
 }
 
 // 0x45B360
-void sub_45B360(void)
+void timeevent_pause_reset(void)
 {
-    dword_5E8618 = 0;
-    dword_5DE6E0 = false;
+    timeevent_pause_depth = 0;
+
+    // The original calls the setter here too (0x45B36A `jmp 0x4300C0`).
+    anim_unpause();
 }
 
 // 0x45B370
@@ -808,12 +877,12 @@ void timeevent_ping(tig_timestamp_t timestamp)
     int iter = 0;
     TimeEventNode offending_node_candidate;
 
-    delta = tig_timer_between(dword_5E8610, timestamp);
+    delta = tig_timer_between(timeevent_last_ping_timestamp, timestamp);
     if (delta < 5) {
         return;
     }
 
-    dword_5E8610 = timestamp;
+    timeevent_last_ping_timestamp = timestamp;
 
     if (delta > 250) {
         delta = 250;
@@ -824,19 +893,34 @@ void timeevent_ping(tig_timestamp_t timestamp)
 
     if (tig_net_is_active()
         && !tig_net_is_host()) {
-        if (!sub_45B300()) {
-            if (dword_5E8628 < 1000 * (sub_4A38A0() + 16)) {
+        if (!timeevent_is_paused()) {
+            if (timeevent_unsynced_game_time_ms < 1000 * (multiplayer_xfer_extra_seconds_get() + 16)) {
                 datetime_add_milliseconds(&timeevent_game_time, 8 * delta);
                 datetime_add_milliseconds(&timeevent_anim_time, 8 * delta);
-                dword_5E8628 += 8 * delta;
+                timeevent_unsynced_game_time_ms += 8 * delta;
             }
         }
     } else {
-        if (!sub_45B300()) {
+        if (!timeevent_is_paused()) {
             if (!combat_turn_based_is_active()) {
                 datetime_add_milliseconds(&timeevent_game_time, 8 * delta);
             }
             datetime_add_milliseconds(&timeevent_anim_time, 8 * delta);
+
+            // CE (real-time session B): the action budget's clock, in real
+            // milliseconds and only while the game is not paused (rules 2, 8).
+            rt_budget_tick((int)delta);
+            // CE (criticals, milestone CR-1): protection's clock, on the same
+            // terms.
+            crit_guard_tick((int)delta);
+            // CE (criticals, milestone CR-2): temporary effects, likewise.
+            crit_effects_tick((int)delta);
+            // CE (magic, milestone MG-3): summoning sickness, likewise.
+            magictech_summons_tick((int)delta);
+            // CE (poison per turn): poison's real-time combat clock.
+            stat_poison_tick((int)delta);
+            // CE (reload prototype session 4): loading outside combat.
+            reload_prep_tick((int)delta);
         }
     }
 
@@ -862,7 +946,7 @@ void timeevent_ping(tig_timestamp_t timestamp)
             && datetime_compare(datetime, &(node->te.datetime)) >= 0) {
             timeevent_lists[time_type] = node->next;
 
-            info = &(stru_5B2188[node->te.type]);
+            info = &(timeevent_type_info[node->te.type]);
 
             if (timeevent_recover_handles(node)) {
                 // Save current node for debug purposes. In case infinite loop
@@ -898,14 +982,14 @@ void timeevent_ping(tig_timestamp_t timestamp)
 
     timeevent_in_ping = false;
 
-    sub_45B750();
+    timeevent_commit_new_events();
 
     if (tig_net_is_active()
         && tig_net_is_host()
-        && tig_timer_between(dword_5E8624, timestamp) > 950) {
+        && tig_timer_between(timeevent_last_time_broadcast_timestamp, timestamp) > 950) {
         PacketGameTime pkt;
 
-        dword_5E8624 = timestamp;
+        timeevent_last_time_broadcast_timestamp = timestamp;
 
         pkt.type = 3;
         pkt.game_time = timeevent_game_time.value;
@@ -933,7 +1017,7 @@ bool timeevent_recover_handles_internal(TimeEventNode* node, bool force)
     TimeEventTypeInfo* info;
     int64_t obj;
 
-    info = &(stru_5B2188[node->te.type]);
+    info = &(timeevent_type_info[node->te.type]);
 
     for (index = 0; index < TIMEEVENT_PARAM_COUNT; index++) {
         if (node->field_30[index].objid.type != OID_TYPE_NULL) {
@@ -945,7 +1029,7 @@ bool timeevent_recover_handles_internal(TimeEventNode* node, bool force)
 
                 if (obj == OBJ_HANDLE_NULL
                     || !obj_handle_is_valid(obj)) {
-                    if (!sub_443F80(&obj, &(node->field_30[index]))) {
+                    if (!object_locator_resolve(&obj, &(node->field_30[index]))) {
                         node->te.params[index].object_value = OBJ_HANDLE_NULL;
                         tig_debug_printf("TimeEvent: ERROR: Object validate recovery FAILED: TE-Type: %s!\n", info->name);
                         return false;
@@ -959,7 +1043,7 @@ bool timeevent_recover_handles_internal(TimeEventNode* node, bool force)
                 }
             }
         } else {
-            if ((info->flags & dword_5B2794[index][TIMEEVENT_PARAM_TYPE_OBJECT]) != 0) {
+            if ((info->flags & timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_OBJECT]) != 0) {
                 node->te.params[index].object_value = OBJ_HANDLE_NULL;
             }
         }
@@ -968,8 +1052,12 @@ bool timeevent_recover_handles_internal(TimeEventNode* node, bool force)
     return true;
 }
 
+// Moves every node queued on the new-event lists onto the active lists after
+// a ping. Nodes whose object handles no longer resolve are destroyed; valid
+// ones are inserted in datetime order by timeevent_node_insert.
+//
 // 0x45B750
-void sub_45B750(void)
+void timeevent_commit_new_events(void)
 {
     int index;
     TimeEventNode** node_ptr;
@@ -980,8 +1068,8 @@ void sub_45B750(void)
         while (*node_ptr != NULL) {
             node = *node_ptr;
             *node_ptr = node->next;
-            if (sub_45B7A0(node)) {
-                sub_45BB40(node);
+            if (timeevent_node_handles_valid(node)) {
+                timeevent_node_insert(node);
             } else {
                 timeevent_node_destroy(node);
             }
@@ -989,15 +1077,18 @@ void sub_45B750(void)
     }
 }
 
+// True when every object-valued parameter declared by this event type still
+// resolves to a live handle.
+//
 // 0x45B7A0
-bool sub_45B7A0(TimeEventNode* node)
+bool timeevent_node_handles_valid(TimeEventNode* node)
 {
-    TimeEventTypeInfo* timeevent_type_info;
+    TimeEventTypeInfo* info;
     int index;
 
-    timeevent_type_info = &(stru_5B2188[node->te.type]);
+    info = &(timeevent_type_info[node->te.type]);
     for (index = 0; index < TIMEEVENT_PARAM_COUNT; index++) {
-        if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_OBJECT] & timeevent_type_info->flags) != 0) {
+        if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_OBJECT] & info->flags) != 0) {
             if (!obj_handle_is_valid(node->te.params[index].object_value)) {
                 return false;
             }
@@ -1019,12 +1110,12 @@ bool timeevent_add_immediate(TimeEvent* timeevent)
     DateTime datetime;
     bool rc;
 
-    dword_5E8620 = true;
+    timeevent_adding_immediate = true;
 
-    sub_45A950(&datetime, 0);
+    datetime_from_milliseconds(&datetime, 0);
     rc = timeevent_add_delay(timeevent, &datetime);
 
-    dword_5E8620 = false;
+    timeevent_adding_immediate = false;
 
     return rc;
 }
@@ -1059,7 +1150,7 @@ bool timeevent_add_base_at_func(TimeEvent* timeevent, DateTime* base, DateTime* 
         return false;
     }
 
-    if (timeevent->type >= TIMEEVENT_TYPE_COUNT) {
+    if (timeevent->type < 0 || timeevent->type >= TIMEEVENT_TYPE_COUNT) {
         return false;
     }
 
@@ -1075,8 +1166,8 @@ bool timeevent_add_base_at_func(TimeEvent* timeevent, DateTime* base, DateTime* 
 
     timeevent->datetime = *base;
 
-    time_type = stru_5B2188[timeevent->type].time_type;
-    if (!timeevent_in_ping || dword_5E8620) {
+    time_type = timeevent_type_info[timeevent->type].time_type;
+    if (!timeevent_in_ping || timeevent_adding_immediate) {
         node_ptr = &(timeevent_lists[time_type]);
     } else {
         node_ptr = &(timeevent_new_lists[time_type]);
@@ -1094,8 +1185,8 @@ bool timeevent_add_base_at_func(TimeEvent* timeevent, DateTime* base, DateTime* 
     node->te = *timeevent;
 
     for (index = 0; index < TIMEEVENT_PARAM_COUNT; index++) {
-        if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_OBJECT] & stru_5B2188[timeevent->type].flags) != 0) {
-            sub_443EB0(timeevent->params[index].object_value, &(node->field_30[index]));
+        if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_OBJECT] & timeevent_type_info[timeevent->type].flags) != 0) {
+            object_locator_init(timeevent->params[index].object_value, &(node->field_30[index]));
         } else {
             node->field_30[index].objid.type = OID_TYPE_NULL;
         }
@@ -1125,14 +1216,14 @@ bool timeevent_add_delay_base_at(TimeEvent* timeevent, DateTime* delay, DateTime
         return false;
     }
 
-    if (timeevent->type >= TIMEEVENT_TYPE_COUNT) {
+    if (timeevent->type < 0 || timeevent->type >= TIMEEVENT_TYPE_COUNT) {
         return false;
     }
 
     if (base != NULL && (base->days != 0 || base->milliseconds != 0)) {
         time = *base;
     } else {
-        switch (stru_5B2188[timeevent->type].time_type) {
+        switch (timeevent_type_info[timeevent->type].time_type) {
         case TIME_TYPE_REAL_TIME:
             time = timeevent_real_time;
             break;
@@ -1140,7 +1231,8 @@ bool timeevent_add_delay_base_at(TimeEvent* timeevent, DateTime* delay, DateTime
             time = timeevent_game_time;
             break;
         default:
-            // FIXME: Use `TIME_TYPE_ANIMATIONS` explicitly.
+            // NOTE: The original's else-branch (time type 2) is the
+            // animations clock; verified against 0x45BA30.
             time = timeevent_anim_time;
             break;
         }
@@ -1150,8 +1242,13 @@ bool timeevent_add_delay_base_at(TimeEvent* timeevent, DateTime* delay, DateTime
     return timeevent_add_base_at_func(timeevent, &time, at);
 }
 
+// Builds a node from a deserialized TimeEvent and inserts it. This is the
+// load-path sibling of timeevent_add_base_at_func: the datetime is already
+// final, so there is no delay/base calculation and no editor guard beyond the
+// one here.
+//
 // 0x45BAF0
-bool sub_45BAF0(TimeEvent* timeevent)
+bool timeevent_add_loaded(TimeEvent* timeevent)
 {
     TimeEventNode* node;
 
@@ -1159,7 +1256,7 @@ bool sub_45BAF0(TimeEvent* timeevent)
         return false;
     }
 
-    if (timeevent->type >= TIMEEVENT_TYPE_COUNT) {
+    if (timeevent->type < 0 || timeevent->type >= TIMEEVENT_TYPE_COUNT) {
         return false;
     }
 
@@ -1171,11 +1268,14 @@ bool sub_45BAF0(TimeEvent* timeevent)
     node->te = *timeevent;
     node->next = NULL;
     // NOTE: Unsafe, leaking memory if underlying function fails.
-    return sub_45BB40(node);
+    return timeevent_node_insert(node);
 }
 
+// Inserts an already-built node into the correct time-type list in datetime
+// order and fills its object locators.
+//
 // 0x45BB40
-bool sub_45BB40(TimeEventNode* node)
+bool timeevent_node_insert(TimeEventNode* node)
 {
     TimeEventNode** node_ptr;
     int time_type;
@@ -1185,7 +1285,7 @@ bool sub_45BB40(TimeEventNode* node)
         return false;
     }
 
-    time_type = stru_5B2188[node->te.type].time_type;
+    time_type = timeevent_type_info[node->te.type].time_type;
     if (timeevent_in_ping) {
         node_ptr = &(timeevent_new_lists[time_type]);
     } else {
@@ -1202,8 +1302,8 @@ bool sub_45BB40(TimeEventNode* node)
     node->next = *node_ptr;
 
     for (index = 0; index < TIMEEVENT_PARAM_COUNT; index++) {
-        if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_OBJECT] & stru_5B2188[node->te.type].flags) != 0) {
-            sub_443EB0(node->te.params[index].object_value, &(node->field_30[index]));
+        if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_OBJECT] & timeevent_type_info[node->te.type].flags) != 0) {
+            object_locator_init(node->te.params[index].object_value, &(node->field_30[index]));
         } else {
             node->field_30[index].objid.type = OID_TYPE_NULL;
         }
@@ -1225,8 +1325,8 @@ void timeevent_clear(void)
             node = timeevent_lists[index];
             timeevent_lists[index] = node->next;
 
-            if (stru_5B2188[node->te.type].exit_func != NULL) {
-                stru_5B2188[node->te.type].exit_func(&(node->te));
+            if (timeevent_type_info[node->te.type].exit_func != NULL) {
+                timeevent_type_info[node->te.type].exit_func(&(node->te));
             }
 
             timeevent_node_destroy(node);
@@ -1236,8 +1336,8 @@ void timeevent_clear(void)
             node = timeevent_new_lists[index];
             timeevent_new_lists[index] = node->next;
 
-            if (stru_5B2188[node->te.type].exit_func != NULL) {
-                stru_5B2188[node->te.type].exit_func(&(node->te));
+            if (timeevent_type_info[node->te.type].exit_func != NULL) {
+                timeevent_type_info[node->te.type].exit_func(&(node->te));
             }
 
             timeevent_node_destroy(node);
@@ -1281,14 +1381,14 @@ bool timeevent_clear_all_typed(int list)
         return false;
     }
 
-    node_ptr = &(timeevent_lists[stru_5B2188[list].time_type]);
+    node_ptr = &(timeevent_lists[timeevent_type_info[list].time_type]);
     while (*node_ptr != NULL) {
         node = *node_ptr;
         if (node->te.type == list) {
             *node_ptr = node->next;
 
-            if (stru_5B2188[list].exit_func != NULL) {
-                stru_5B2188[list].exit_func(&(node->te));
+            if (timeevent_type_info[list].exit_func != NULL) {
+                timeevent_type_info[list].exit_func(&(node->te));
             }
 
             timeevent_node_destroy(node);
@@ -1297,14 +1397,14 @@ bool timeevent_clear_all_typed(int list)
         }
     }
 
-    node_ptr = &(timeevent_new_lists[stru_5B2188[list].time_type]);
+    node_ptr = &(timeevent_new_lists[timeevent_type_info[list].time_type]);
     while (*node_ptr != NULL) {
         node = *node_ptr;
         if (node->te.type == list) {
             *node_ptr = node->next;
 
-            if (stru_5B2188[list].exit_func != NULL) {
-                stru_5B2188[list].exit_func(&(node->te));
+            if (timeevent_type_info[list].exit_func != NULL) {
+                timeevent_type_info[list].exit_func(&(node->te));
             }
 
             timeevent_node_destroy(node);
@@ -1326,14 +1426,14 @@ bool timeevent_clear_one_typed(int list)
         return false;
     }
 
-    node_ptr = &(timeevent_lists[stru_5B2188[list].time_type]);
+    node_ptr = &(timeevent_lists[timeevent_type_info[list].time_type]);
     while (*node_ptr != NULL) {
         node = *node_ptr;
         if (node->te.type == list) {
             *node_ptr = node->next;
 
-            if (stru_5B2188[list].exit_func != NULL) {
-                stru_5B2188[list].exit_func(&(node->te));
+            if (timeevent_type_info[list].exit_func != NULL) {
+                timeevent_type_info[list].exit_func(&(node->te));
             }
 
             timeevent_node_destroy(node);
@@ -1344,14 +1444,14 @@ bool timeevent_clear_one_typed(int list)
         node_ptr = &(node->next);
     }
 
-    node_ptr = &(timeevent_new_lists[stru_5B2188[list].time_type]);
+    node_ptr = &(timeevent_new_lists[timeevent_type_info[list].time_type]);
     while (*node_ptr != NULL) {
         node = *node_ptr;
         if (node->te.type == list) {
             *node_ptr = node->next;
 
-            if (stru_5B2188[list].exit_func != NULL) {
-                stru_5B2188[list].exit_func(&(node->te));
+            if (timeevent_type_info[list].exit_func != NULL) {
+                timeevent_type_info[list].exit_func(&(node->te));
             }
 
             timeevent_node_destroy(node);
@@ -1375,14 +1475,14 @@ bool timeevent_clear_all_ex(int list, TimeEventEnumerateFunc callback)
         return false;
     }
 
-    node_ptr = &(timeevent_lists[stru_5B2188[list].time_type]);
+    node_ptr = &(timeevent_lists[timeevent_type_info[list].time_type]);
     while (*node_ptr != NULL) {
         node = *node_ptr;
         if (node->te.type == list && callback(&(node->te))) {
             *node_ptr = node->next;
 
-            if (stru_5B2188[list].exit_func != NULL) {
-                stru_5B2188[list].exit_func(&(node->te));
+            if (timeevent_type_info[list].exit_func != NULL) {
+                timeevent_type_info[list].exit_func(&(node->te));
             }
 
             timeevent_node_destroy(node);
@@ -1391,14 +1491,14 @@ bool timeevent_clear_all_ex(int list, TimeEventEnumerateFunc callback)
         }
     }
 
-    node_ptr = &(timeevent_new_lists[stru_5B2188[list].time_type]);
+    node_ptr = &(timeevent_new_lists[timeevent_type_info[list].time_type]);
     while (*node_ptr != NULL) {
         node = *node_ptr;
         if (node->te.type == list && callback(&(node->te))) {
             *node_ptr = node->next;
 
-            if (stru_5B2188[list].exit_func != NULL) {
-                stru_5B2188[list].exit_func(&(node->te));
+            if (timeevent_type_info[list].exit_func != NULL) {
+                timeevent_type_info[list].exit_func(&(node->te));
             }
 
             timeevent_node_destroy(node);
@@ -1420,14 +1520,14 @@ bool timeevent_clear_one_ex(int list, TimeEventEnumerateFunc callback)
         return false;
     }
 
-    node_ptr = &(timeevent_lists[stru_5B2188[list].time_type]);
+    node_ptr = &(timeevent_lists[timeevent_type_info[list].time_type]);
     while (*node_ptr != NULL) {
         node = *node_ptr;
         if (node->te.type == list && callback(&(node->te))) {
             *node_ptr = node->next;
 
-            if (stru_5B2188[list].exit_func != NULL) {
-                stru_5B2188[list].exit_func(&(node->te));
+            if (timeevent_type_info[list].exit_func != NULL) {
+                timeevent_type_info[list].exit_func(&(node->te));
             }
 
             timeevent_node_destroy(node);
@@ -1438,14 +1538,14 @@ bool timeevent_clear_one_ex(int list, TimeEventEnumerateFunc callback)
         node_ptr = &(node->next);
     }
 
-    node_ptr = &(timeevent_new_lists[stru_5B2188[list].time_type]);
+    node_ptr = &(timeevent_new_lists[timeevent_type_info[list].time_type]);
     while (*node_ptr != NULL) {
         node = *node_ptr;
         if (node->te.type == list && callback(&(node->te))) {
             *node_ptr = node->next;
 
-            if (stru_5B2188[list].exit_func != NULL) {
-                stru_5B2188[list].exit_func(&(node->te));
+            if (timeevent_type_info[list].exit_func != NULL) {
+                timeevent_type_info[list].exit_func(&(node->te));
             }
 
             timeevent_node_destroy(node);
@@ -1459,8 +1559,10 @@ bool timeevent_clear_one_ex(int list, TimeEventEnumerateFunc callback)
     return true;
 }
 
+// True when at least one queued or active event has type `list`.
+//
 // 0x45C0E0
-bool sub_45C0E0(int list)
+bool timeevent_type_exists(int list)
 {
     TimeEventNode* node;
 
@@ -1468,7 +1570,7 @@ bool sub_45C0E0(int list)
         return false;
     }
 
-    node = timeevent_new_lists[stru_5B2188[list].time_type];
+    node = timeevent_new_lists[timeevent_type_info[list].time_type];
     while (node != NULL) {
         if (node->te.type == list) {
             return true;
@@ -1477,7 +1579,7 @@ bool sub_45C0E0(int list)
         node = node->next;
     }
 
-    node = timeevent_lists[stru_5B2188[list].time_type];
+    node = timeevent_lists[timeevent_type_info[list].time_type];
     while (node != NULL) {
         if (node->te.type == list) {
             return true;
@@ -1498,7 +1600,7 @@ bool timeevent_any(int list, TimeEventEnumerateFunc callback)
         return false;
     }
 
-    node = timeevent_new_lists[stru_5B2188[list].time_type];
+    node = timeevent_new_lists[timeevent_type_info[list].time_type];
     while (node != NULL) {
         if (node->te.type == list && callback(&(node->te))) {
             return true;
@@ -1507,7 +1609,7 @@ bool timeevent_any(int list, TimeEventEnumerateFunc callback)
         node = node->next;
     }
 
-    node = timeevent_lists[stru_5B2188[list].time_type];
+    node = timeevent_lists[timeevent_type_info[list].time_type];
     while (node != NULL) {
         if (node->te.type == list && callback(&(node->te))) {
             return true;
@@ -1524,7 +1626,7 @@ bool timeevent_inc_milliseconds(unsigned int milliseconds)
 {
     DateTime datetime;
 
-    sub_45A950(&datetime, milliseconds);
+    datetime_from_milliseconds(&datetime, milliseconds);
     // NOTE: Uninline.
     return timeevent_inc_datetime(&datetime);
 }
@@ -1541,7 +1643,7 @@ bool timeevent_inc_datetime(DateTime* datetime)
 // 0x45C230
 void timeevent_sync(DateTime* game_time, DateTime* anim_time)
 {
-    dword_5E8628 = 0;
+    timeevent_unsynced_game_time_ms = 0;
 
     if (datetime_compare(game_time, &timeevent_game_time) > 0) {
         timeevent_game_time = *game_time;
@@ -1608,15 +1710,16 @@ void timeevent_save_nodes_to_map(const char* name)
         node_ptr = &(timeevent_lists[time_type]);
         while (*node_ptr != NULL) {
             node = *node_ptr;
-            if (sub_45C500(node) < 0) {
+            if (timeevent_node_teleport_state(node) < 0) {
                 *node_ptr = node->next;
 
-                if (!timeevent_save_node(&(stru_5B2188[node->te.type]), node, stream)) {
+                if (!timeevent_save_node(&(timeevent_type_info[node->te.type]), node, stream)) {
                     tig_debug_printf("TimeEvent: timeevent_save_nodes_to_map: ERROR: Failed to save out nodes!\n");
                     tig_file_fclose(stream);
 
-                    // FIXME: Other error-handling code does not remove this
-                    // file.
+                    // NOTE: The original does remove the file on this
+                    // path (and not on others) - verified against
+                    // 0x45C2F0/0x45C7B0. Faithful.
                     tig_file_remove(path);
 
                     return;
@@ -1624,8 +1727,8 @@ void timeevent_save_nodes_to_map(const char* name)
 
                 count++;
 
-                if (stru_5B2188[node->te.type].exit_func != NULL) {
-                    stru_5B2188[node->te.type].exit_func(&(node->te));
+                if (timeevent_type_info[node->te.type].exit_func != NULL) {
+                    timeevent_type_info[node->te.type].exit_func(&(node->te));
                 }
 
                 timeevent_node_destroy(node);
@@ -1650,15 +1753,19 @@ void timeevent_save_nodes_to_map(const char* name)
     tig_file_fclose(stream);
 }
 
+// Classifies a node by the teleport state of its object-valued params:
+// -1 = has a non-teleporting object, 1 = only teleporting objects, 0 = none.
+// save_nodes_to_map keeps -1 nodes, break_nodes_to_map keeps 1 nodes.
+//
 // 0x45C500
-int sub_45C500(TimeEventNode* node)
+int timeevent_node_teleport_state(TimeEventNode* node)
 {
     int count1 = 0;
     int count2 = 0;
     int index;
 
     for (index = 0; index < TIMEEVENT_PARAM_COUNT; index++) {
-        if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_OBJECT] & stru_5B2188[node->te.type].flags) != 0) {
+        if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_OBJECT] & timeevent_type_info[node->te.type].flags) != 0) {
             if (teleport_is_teleporting_obj(node->te.params[index].object_value)) {
                 count1++;
             } else {
@@ -1676,8 +1783,11 @@ int sub_45C500(TimeEventNode* node)
     }
 }
 
+// Post-map-open recovery hook: force-recover every event object handle, then
+// load this map's persisted TimeEvent/Anim/MagicTech nodes.
+//
 // 0x45C580
-void sub_45C580(void)
+void timeevent_map_open(void)
 {
     int time_type;
     TimeEventNode* node;
@@ -1738,7 +1848,7 @@ void timeevent_load_nodes_from_map(const char* name)
             break;
         }
 
-        if (!sub_45BAF0(&timeevent)) {
+        if (!timeevent_add_loaded(&timeevent)) {
             break;
         }
     }
@@ -1830,15 +1940,16 @@ void timeevent_break_nodes_to_map(const char* name)
         node_ptr = &(timeevent_lists[time_type]);
         while (*node_ptr != NULL) {
             node = *node_ptr;
-            if (sub_45C500(node) > 0) {
+            if (timeevent_node_teleport_state(node) > 0) {
                 *node_ptr = node->next;
 
-                if (!timeevent_save_node(&(stru_5B2188[node->te.type]), node, stream)) {
+                if (!timeevent_save_node(&(timeevent_type_info[node->te.type]), node, stream)) {
                     tig_debug_printf("TimeEvent: timeevent_break_nodes_to_map: ERROR: Failed to save out nodes!\n");
                     tig_file_fclose(stream);
 
-                    // FIXME: Other error-handling code does not remove this
-                    // file.
+                    // NOTE: The original does remove the file on this
+                    // path (and not on others) - verified against
+                    // 0x45C2F0/0x45C7B0. Faithful.
                     tig_file_remove(path);
 
                     return;
@@ -1846,8 +1957,8 @@ void timeevent_break_nodes_to_map(const char* name)
 
                 count++;
 
-                if (stru_5B2188[node->te.type].exit_func != NULL) {
-                    stru_5B2188[node->te.type].exit_func(&(node->te));
+                if (timeevent_type_info[node->te.type].exit_func != NULL) {
+                    timeevent_type_info[node->te.type].exit_func(&(node->te));
                 }
 
                 timeevent_node_destroy(node);
@@ -1924,7 +2035,7 @@ void timeevent_debug_lists(void)
         }
 
         datetime_format_datetime(&time, time_str, sizeof(time_str));
-        tig_debug_printf("\t[%s] Game Time: [%s]\n", off_5B2178[index], time_str);
+        tig_debug_printf("\t[%s] Game Time: [%s]\n", timeevent_time_type_names[index], time_str);
 
         node = timeevent_new_lists[index];
         while (node != NULL) {
@@ -1947,7 +2058,7 @@ void timeevent_debug_lists(void)
 
     for (index = 0; index < TIME_TYPE_COUNT; index++) {
         tig_debug_printf("   List [%s]: %d\n",
-            off_5B2178[index],
+            timeevent_time_type_names[index],
             time_type_counts[index]);
     }
 
@@ -1955,7 +2066,7 @@ void timeevent_debug_lists(void)
 
     for (index = 0; index < TIMEEVENT_TYPE_COUNT; index++) {
         tig_debug_printf("   Type [%s]: %d\n",
-            stru_5B2188[index].name,
+            timeevent_type_info[index].name,
             timeevent_type_counts[index]);
     }
 }
@@ -1970,14 +2081,14 @@ void timeevent_debug_node(TimeEventNode* node, int node_index)
     int index;
 
     datetime_format_datetime(&(node->te.datetime), time_str, sizeof(time_str));
-    tig_debug_printf("TimeEvent: DBG: Node(%d): Type: [%s], Time: [%s]", node_index, stru_5B2188[node->te.type].name, time_str);
+    tig_debug_printf("TimeEvent: DBG: Node(%d): Type: [%s], Time: [%s]", node_index, timeevent_type_info[node->te.type].name, time_str);
 
     for (index = 0; index < TIMEEVENT_PARAM_COUNT; index++) {
-        if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_INTEGER] & stru_5B2188[node->te.type].flags) != 0) {
+        if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_INTEGER] & timeevent_type_info[node->te.type].flags) != 0) {
             tig_debug_printf(", D%d[%d]val",
                 index,
                 node->te.params[index].integer_value);
-        } else if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_OBJECT] & stru_5B2188[node->te.type].flags) != 0) {
+        } else if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_OBJECT] & timeevent_type_info[node->te.type].flags) != 0) {
             if (obj_handle_is_valid(node->te.params[index].object_value)) {
                 if (node->te.params[index].object_value != OBJ_HANDLE_NULL) {
                     object_examine(node->te.params[index].object_value,
@@ -1989,16 +2100,16 @@ void timeevent_debug_node(TimeEventNode* node, int node_index)
             } else {
                 strcpy(object_name, "<INVALIDATED OBJ>");
             }
-            tig_debug_printf(", D%d[%s(%I64d)]obj",
+            tig_debug_printf(", D%d[%s(%lld)]obj",
                 index,
                 object_name,
-                node->te.params[index].object_value);
-        } else if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_LOCATION] & stru_5B2188[node->te.type].flags) != 0) {
+                (long long)node->te.params[index].object_value);
+        } else if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_LOCATION] & timeevent_type_info[node->te.type].flags) != 0) {
             tig_debug_printf(", D%d[%d x %d]loc",
                 index,
-                LOCATION_GET_X(node->te.params[index].location_value),
-                LOCATION_GET_Y(node->te.params[index].location_value));
-        } else if ((dword_5B2794[index][TIMEEVENT_PARAM_TYPE_FLOAT] & stru_5B2188[node->te.type].flags) != 0) {
+                (int)LOCATION_GET_X(node->te.params[index].location_value),
+                (int)LOCATION_GET_Y(node->te.params[index].location_value));
+        } else if ((timeevent_param_type_flags[index][TIMEEVENT_PARAM_TYPE_FLOAT] & timeevent_type_info[node->te.type].flags) != 0) {
             tig_debug_printf(", D%d[%f]loc",
                 index,
                 node->te.params[index].float_value);

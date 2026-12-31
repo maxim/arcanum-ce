@@ -98,9 +98,9 @@ static ViewOptions text_floater_view_options;
  */
 static TigRect tf_iso_content_rect;
 
-/**
- * 0x6028C0
- */
+// Write-only, in the original too: tf_init sets it to black and nothing reads it.
+//
+// 0x6028C0
 static tig_color_t dword_6028C0;
 
 /**
@@ -260,7 +260,15 @@ void tf_reset(void)
 /**
  * Called when the game shuts down.
  *
- * 0x4D5DC0
+ * FIX: This was annotated 0x4D5DC0, which is `tb_exit` - the address was
+ * copy-pasted from tb.c, where it is still correct. The real address is
+ * 0x4D50A0: that function tail-calls `tf_clear` and then loops
+ * tig_font_destroy over 0x602908..0x60291C, which is `tf_fonts` and its five
+ * TF_TYPE entries, while 0x4D5DC0 works on 0x602AD0, tb.c's own array.
+ * `map_modules[14].exit_func` in the original points at 0x4D50A0, which is how
+ * this surfaced - see arcanum-work/scripts/verify_tables_ptr.py.
+ *
+ * 0x4D50A0
  */
 void tf_exit(void)
 {
@@ -422,7 +430,7 @@ void tf_ping(tig_timestamp_t timestamp)
         } else {
             // The list is empty, remove it and update links.
             if (prev_list != NULL) {
-                // TODO: Check if `OF_TEXT_FLOATER` should be cleared here as well.
+                // NOTE: Verified against 0x4D52AB-0x4D52E4 - original clears OF_TEXT_FLOATER only in the head-list branch; transcription faithful.
                 prev_list->next = list->next;
                 tf_list_destroy(list);
                 list = prev_list->next;
@@ -908,7 +916,10 @@ TextFloaterEntry* tf_entry_create(void)
     entry->next = NULL;
 
     // Create a video buffer.
-    vb_create_info.flags = TIG_VIDEO_BUFFER_CREATE_COLOR_KEY | TIG_VIDEO_BUFFER_CREATE_VIDEO_MEMORY;
+    // FIX (porting bug #294): the floater's buffer is in system memory
+    // (0x4d599a stores 5); CE asked for video memory. No effect today: CE's
+    // tig keeps every buffer in system memory.
+    vb_create_info.flags = TIG_VIDEO_BUFFER_CREATE_COLOR_KEY | TIG_VIDEO_BUFFER_CREATE_SYSTEM_MEMORY;
     vb_create_info.width = TEXT_FLOATER_WIDTH;
     vb_create_info.height = tf_line_height;
     vb_create_info.background_color = tf_background_color;

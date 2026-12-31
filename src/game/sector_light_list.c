@@ -29,8 +29,8 @@ bool sector_light_list_reset(SectorLightList* list)
     while (node != NULL) {
         next = node->next;
 
-        if (sub_4DD110(node->data)) {
-            sub_4D9570(node->data);
+        if (light_is_unattached(node->data)) {
+            light_deallocate(node->data);
         } else {
             light_stop_animating(node->data);
         }
@@ -60,7 +60,7 @@ bool sector_light_list_add(SectorLightList* list, Light* light)
     node->data = light;
     sector_light_list_node_attach(list, node);
 
-    if (sub_4DD110(light)) {
+    if (light_is_unattached(light)) {
         list->modified = true;
     }
 
@@ -80,7 +80,7 @@ bool sector_light_list_remove(SectorLightList* list, Light* light)
 
     sector_block_list_node_destroy(node);
 
-    if (sub_4DD110(light)) {
+    if (light_is_unattached(light)) {
         list->modified = true;
     }
 
@@ -100,7 +100,7 @@ bool sector_light_list_update(SectorLightList* list, Light* light, int64_t loc, 
     light_set_offset(light, offset_x, offset_y);
     sector_light_list_node_attach(list, node);
 
-    if (sub_4DD110(light)) {
+    if (light_is_unattached(light)) {
         list->modified = true;
     }
 
@@ -112,8 +112,8 @@ bool sector_light_list_load(SectorLightList* list, TigFile* stream, int64_t sect
 {
     int cnt;
     int idx;
-    int x;
-    int y;
+    int64_t x;
+    int64_t y;
     Light* light;
     int64_t sec;
     int64_t loc;
@@ -123,9 +123,13 @@ bool sector_light_list_load(SectorLightList* list, TigFile* stream, int64_t sect
     }
 
     if (sector_id != -1) {
-        // TODO: Check.
-        x = (int)SECTOR_X(sector_id);
-        y = (int)SECTOR_Y(sector_id);
+        // NOTE: Verified against 0x4F72FD-0x4F7328.
+        //
+        // FIX (porting bug #23): an earlier transcription dropped the <<6
+        // tile-to-world scale, so lights were placed at sector-index
+        // coordinates instead of world coordinates.
+        x = SECTOR_X(sector_id) << 6;
+        y = SECTOR_Y(sector_id) << 6;
     }
 
     for (idx = 0; idx < cnt; idx++) {
@@ -135,9 +139,16 @@ bool sector_light_list_load(SectorLightList* list, TigFile* stream, int64_t sect
 
         if (sector_id != -1) {
             sec = tile_id_from_loc(light_get_location(light));
-            // TODO: Check.
-            loc = LOCATION_MAKE(SECTOR_X(sec) + x, SECTOR_Y(sec) + y);
+            // NOTE: Verified against 0x4F738A/0x4F73A9 - the original adds
+            // TILE_X/TILE_Y to the world base, not SECTOR_X/SECTOR_Y of the
+            // tile id.
+            loc = LOCATION_MAKE(TILE_X(sec) + x, TILE_Y(sec) + y);
             light_set_location(light, loc);
+            // FIX (porting bug #289): the rebased light is not a change
+            // (0x4f73cc call 0x4d94c0 after the move at 0x4f73c2); CE kept
+            // light_set_location's modified flag, so every light of a
+            // terrain sector was saved again as a dif record.
+            light_clear_modified(light);
         }
 
         if (!sector_light_list_add(list, light)) {
@@ -171,8 +182,11 @@ bool sector_light_list_load_with_dif(SectorLightList* list, TigFile* sec_stream,
     }
 
     if (sector_id != -1) {
-        x = SECTOR_X(sector_id);
-        y = SECTOR_Y(sector_id);
+        // NOTE: Verified against 0x4F7479-0x4F74A8 - same <<6 scale as
+        // sector_light_list_load; an earlier transcription omitted it here
+        // too.
+        x = SECTOR_X(sector_id) << 6;
+        y = SECTOR_Y(sector_id) << 6;
     }
 
     dif = false;
@@ -195,7 +209,7 @@ bool sector_light_list_load_with_dif(SectorLightList* list, TigFile* sec_stream,
         if (sector_id != -1) {
             loc = light_get_location(light);
             tile = tile_id_from_loc(loc);
-            light_set_location(light, LOCATION_MAKE(x + (tile & 0x3F), y + ((tile >> 6) & 0x3F)));
+            light_set_location(light, LOCATION_MAKE(x + TILE_X(tile), y + TILE_Y(tile)));
             light_clear_modified(light);
         }
 
@@ -241,7 +255,7 @@ bool sector_light_list_save(SectorLightList* list, TigFile* stream)
 
     node = list->head;
     while (node != NULL) {
-        if (sub_4DD110(node->data)) {
+        if (light_is_unattached(node->data)) {
             light_clear_modified(node->data);
             if (!light_write(stream, node->data)) {
                 return false;
@@ -284,7 +298,7 @@ bool sector_light_list_is_modified(SectorLightList* list)
 
     node = list->head;
     while (node != NULL) {
-        if (sub_4DD110(node->data)
+        if (light_is_unattached(node->data)
             && light_is_modified(node->data)) {
             return true;
         }
@@ -307,7 +321,7 @@ bool sector_light_list_save_with_dif(SectorLightList* list, TigFile* stream)
     node = list->head;
     while (node != NULL) {
         light = (Light*)node->data;
-        if (sub_4DD110(light)) {
+        if (light_is_unattached(light)) {
             if (light_is_modified(light)) {
                 if (!dif) {
                     if (extent != 0) {
@@ -437,7 +451,7 @@ void sector_light_list_fold(SectorLightList* list, int64_t sector_id, SectorTile
                 }
 
                 if (add) {
-                    sub_4D9590(obj, false);
+                    light_create_for_obj(obj, false);
                     light = (Light*)obj_field_ptr_get(obj, OBJ_F_LIGHT_HANDLE);
                     if (light != NULL) {
                         sector_light_list_add(list, light);

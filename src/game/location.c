@@ -21,7 +21,7 @@ static IsoInvalidateRectFunc* location_iso_invalidate_rect;
 static int64_t location_screen_center_x;
 
 // 0x5FC2A8
-static int8_t byte_5FC2A8[30];
+static int8_t location_empty_tile_path_rotations[30];
 
 // 0x5FC2C8
 static bool location_editor;
@@ -32,6 +32,9 @@ static int location_iso_window_handle;
 // 0x5FC2D0
 static ViewOptions location_view_options;
 
+// `20 * location_limit_y`, read only by location_origin_scroll's bounds test,
+// as in the original; what the product measures is not established.
+//
 // 0x5FC2D8
 static int64_t qword_5FC2D8;
 
@@ -291,7 +294,18 @@ void location_origin_significant_change_callback_set(LocationOriginSignificantCh
     location_origin_significant_change_callback = func;
 }
 
-// NOTE: Original code is likely different.
+// NOTE: Original code is different, and the difference has been measured.
+//
+// As in `location_dist`, the original subtracts the packed halves as
+// zero-extended 64-bit values where this works in 32-bit ints. The boundary
+// sits one bit lower here than there, because `ddx`/`ddy` double the delta
+// and `2 * abs(dx)` overflows int32 first.
+//
+// The emulation differential (`arcanum-work/harness/emudiff`) runs 0x4B8D50
+// itself against this function: they agree on every coordinate below 2^30 and
+// disagree above it. Map extents come from `map_properties`, in tiles, and
+// nothing approaches 2^30 tiles - so this is equivalent everywhere the game
+// can reach, and the case is kept to hold that boundary still.
 //
 // 0x4B8D50
 int location_rot(int64_t a, int64_t b)
@@ -488,15 +502,15 @@ bool location_screen_rect_to_loc_rect(TigRect* rect, LocRect* loc_rect)
 }
 
 // 0x4B93F0
-void sub_4B93F0(int a1, int a2, int* a3, int* a4)
+void location_offset_to_screen(int offset_x, int offset_y, int* x_ptr, int* y_ptr)
 {
     int v1;
     int v2;
 
-    v1 = (a1 - 40) / 2;
-    v2 = 2 * (a2 / 2);
-    *a3 = v2 - v1;
-    *a4 = v1 + v2;
+    v1 = (offset_x - 40) / 2;
+    v2 = 2 * (offset_y / 2);
+    *x_ptr = v2 - v1;
+    *y_ptr = v1 + v2;
 }
 
 // 0x4B9420
@@ -529,7 +543,16 @@ bool location_normalize(int64_t* loc, int* offset_x, int* offset_y)
     return true;
 }
 
-// NOTE: Original code is likely different.
+// NOTE: Original code is different, and the difference has been measured.
+//
+// The original zero-extends each packed half to 64 bits and subtracts with
+// `sub`/`sbb`, then compares the two magnitudes as signed 64-bit; this
+// subtracts them as 32-bit signed ints, which wraps where the original widens.
+//
+// The emulation differential (`arcanum-work/harness/emudiff`) runs 0x4B96F0
+// itself against this function: they agree on every coordinate below 2^31 and
+// disagree at or above it. No map declares extents anywhere near that, so the
+// two are equivalent everywhere the game can reach.
 //
 // 0x4B96F0
 int64_t location_dist(int64_t a, int64_t b)
@@ -556,6 +579,14 @@ int64_t location_dist(int64_t a, int64_t b)
 }
 
 // 0x4B9760
+// NOTE: A structural simplification, recorded 2026-08-16 by emudiff. The
+// original's 0x4B9760 also zeroes a *limits rect* (0x5FC2E0..0x5FC2EC) that
+// the original's `location_at` gates tiles on; the scalars here are what the
+// original stores at 0x5FC2F0/0x5FC288. The rect has no CE equivalent - CE
+// gates on the scalars directly - and the original only fills the rect in a
+// separate pass, so the two models agree in the game but a bare
+// location_limits_set leaves the original rejecting every tile. That is why
+// location_at/location_normalize have no emudiff cases.
 bool location_limits_set(int64_t x, int64_t y)
 {
     if (x > 0x100000000 || y > 0x100000000) {
@@ -591,7 +622,11 @@ void convert_screen_to_world_coords(int64_t sx, int64_t sy, int64_t* wx, int64_t
     int dy;
 
     if (location_view_options.type == VIEW_TYPE_ISOMETRIC) {
-        dx = (int)((sx - location_origin_x) / 2);
+        // FIX (porting bug #186): the halving is an arithmetic shift (0x4B98D7
+        // `mov ecx,1; call __allshr`), rounding toward minus infinity as
+        // location_at's `>> 1` does; CE's division truncated toward zero, one
+        // short for every odd negative offset.
+        dx = (int)((sx - location_origin_x) >> 1);
         dy = (int)(sy - location_origin_y);
         *wx = (dy - dx) / 40;
         *wy = (dy + dx) / 40;
@@ -602,7 +637,9 @@ void convert_screen_to_world_coords(int64_t sx, int64_t sy, int64_t* wx, int64_t
 }
 
 // 0x4B99C0
-bool sub_4B99C0(int64_t from, int64_t* to)
+// Finds a nearby empty tile (radius 3, pathable) from `from`; returns it
+// through `to`, or `from` itself when nothing qualifies.
+bool location_empty_tile_find(int64_t from, int64_t* to)
 {
     TargetParams target_params;
     PathCreateInfo path_create_info;
@@ -638,8 +675,8 @@ bool sub_4B99C0(int64_t from, int64_t* to)
                 path_create_info.obj = OBJ_HANDLE_NULL;
                 path_create_info.from = from;
                 path_create_info.to = targets.entries[idx].loc;
-                path_create_info.max_rotations = sizeof(byte_5FC2A8);
-                path_create_info.rotations = byte_5FC2A8;
+                path_create_info.max_rotations = sizeof(location_empty_tile_path_rotations);
+                path_create_info.rotations = location_empty_tile_path_rotations;
                 path_create_info.flags = PATH_FLAG_0x0010 | PATH_FLAG_0x0004 | PATH_FLAG_0x0002;
                 if (path_make(&path_create_info)) {
                     if (to != NULL) {

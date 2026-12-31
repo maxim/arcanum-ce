@@ -47,6 +47,7 @@ bool tig_file_repository_add(const char* path);
 bool tig_file_repository_remove(const char* path);
 bool tig_file_repository_remove_all(void);
 bool tig_file_repository_guid(const char* path, TigGuid* guid);
+unsigned int tig_file_repository_changes(void);
 int tig_file_mkdir_ex(const char* path);
 int tig_file_rmdir_ex(const char* path);
 bool tig_file_extract(const char* filename, char* path);
@@ -84,6 +85,27 @@ bool tig_file_lock(const char* filename, const void* owner, size_t size);
 bool tig_file_unlock(const char* filename, const void* owner, size_t size);
 bool tig_file_locked_by(const char* filename, const void* owner, size_t size);
 bool tig_file_copy(const char* src, const char* dst);
+
+// CE (release 1, R2): the folder a game path's leading `save` component
+// stands for. NULL or "" (the default) leaves `save` as it is; "SaveCE" sends
+// every relative path whose first component is `save`, in any case, to
+// `SaveCE` instead - every path the public file functions take, so the game's
+// own strings, and the fixed offsets some of them are built with, stay as the
+// original wrote them. Explicit paths (starting `.`, `\`, `/` or a drive) are
+// never changed.
+void tig_file_set_save_dir(const char* name);
+const char* tig_file_save_dir(void);
+// Pure, for the tests: rewrites `path` (a buffer of `size`) under `save_dir`
+// as above; false, unchanged, when the result would not fit.
+bool tig_file_apply_save_dir(char* path, size_t size, const char* save_dir);
+
+// CE (`save scratch in memory`, card HW1): when enabled, the save folder's
+// `Current` (the scratch folder a load unpacks a slot into and a save packs)
+// is held in memory: every path under it, through every function here,
+// answers as the disk would, and nothing under it reaches the disk. Set once,
+// before the first path under it is touched; setting it empties the folder.
+void tig_file_set_scratch_in_memory(bool enabled);
+bool tig_file_scratch_in_memory(void);
 
 SDL_IOStream* tig_file_io_open(const char* path, const char* mode);
 

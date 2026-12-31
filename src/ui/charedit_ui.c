@@ -19,6 +19,7 @@
 #include "game/spell.h"
 #include "game/stat.h"
 #include "game/tech.h"
+#include "game/uap.h"
 #include "game/ui.h"
 #include "ui/intgame.h"
 #include "ui/schematic_ui.h"
@@ -133,30 +134,30 @@ static void charedit_refresh_stat(int stat);
 static int charedit_stat_map_to_critter_stat(int stat);
 static int charedit_stat_value_get(int64_t obj, int stat);
 static void charedit_stat_value_set(int64_t obj, int stat, int value);
-static void sub_55B880(tig_window_handle_t window_handle, tig_font_handle_t font, S5C8150* a3, const char** list, int a5, int a6);
+static void charedit_draw_text_rows(tig_window_handle_t window_handle, tig_font_handle_t font, S5C8150* a3, const char** list, int a5, int a6);
 static bool charedit_create_skills_win(void);
-static void sub_55BD10(int group);
+static void charedit_skill_group_set(int group);
 static void charedit_refresh_skills_win(void);
 static bool charedit_create_tech_win(void);
 static void charedit_draw_tech_degree_icon(int index);
 static void charedit_refresh_tech_win(void);
 static bool charedit_create_spells_win(void);
-static void sub_55CA70(int a1, int a2);
+static void charedit_spell_icon_draw(int index, int college_level);
 static void charedit_refresh_spells_win(void);
 static bool charedit_scheme_win_create(void);
 static void charedit_scheme_win_refresh(void);
 static bool charedit_skills_win_message_filter(TigMessage* msg);
-static bool sub_55D6F0(TigMessage* msg);
+static bool charedit_skills_win_tech_filter(TigMessage* msg);
 static bool charedit_tech_win_message_filter(TigMessage* msg);
 static bool charedit_spells_win_message_filter(TigMessage* msg);
 static bool charedit_scheme_win_message_filter(TigMessage* msg);
 static bool charedit_labels_init(void);
 static void charedit_labels_exit(void);
 static void charedit_refresh_alignment_aptitude_bars(void);
-static void sub_55EFB0(void);
-static void sub_55EFE0(void);
-static void sub_55EFF0(void);
-static void sub_55F0D0(void);
+static void charedit_scheme_scrollbar_destroy(void);
+static void charedit_scheme_scrollbar_ensure(void);
+static void charedit_scheme_scrollbar_create(void);
+static void charedit_scheme_scrollbar_release(void);
 static void charedit_scheme_scrollbar_value_changed(int value);
 static void charedit_scheme_scrollbar_refresh_rect(TigRect* rect);
 
@@ -165,7 +166,7 @@ static struct {
     int x;
     int y;
     int field_8;
-} stru_5C7E70[CHAREDIT_STAT_COUNT] = {
+} charedit_stat_value_positions[CHAREDIT_STAT_COUNT] = {
     { 337, 94, 3 },
     { 337, 75, 2 },
     { 337, 113, 6 },
@@ -192,7 +193,7 @@ static struct {
 };
 
 // 0x5C7F88
-static S5C87D0 stru_5C7F88[10] = {
+static S5C87D0 charedit_stats_plus_buttons[10] = {
     { 465, 144, TIG_BUTTON_HANDLE_INVALID, CHAREDIT_STAT_HP_PTS_MAXIMUM },
     { 465, 214, TIG_BUTTON_HANDLE_INVALID, CHAREDIT_STAT_FATIGUE_PTS_MAXIMUM },
     { 224, 117, TIG_BUTTON_HANDLE_INVALID, CHAREDIT_STAT_STRENGTH_BASE },
@@ -206,7 +207,7 @@ static S5C87D0 stru_5C7F88[10] = {
 };
 
 // 0x5C8028
-static S5C87D0 stru_5C8028[10] = {
+static S5C87D0 charedit_stats_minus_buttons[10] = {
     { 409, 144, TIG_BUTTON_HANDLE_INVALID, CHAREDIT_STAT_HP_PTS_MAXIMUM },
     { 409, 214, TIG_BUTTON_HANDLE_INVALID, CHAREDIT_STAT_FATIGUE_PTS_MAXIMUM },
     { 170, 117, TIG_BUTTON_HANDLE_INVALID, CHAREDIT_STAT_STRENGTH_BASE },
@@ -220,7 +221,7 @@ static S5C87D0 stru_5C8028[10] = {
 };
 
 // 0x5C80C8
-static int dword_5C80C8[] = {
+static int charedit_stat_hints[] = {
     106,
     107,
     109,
@@ -234,7 +235,7 @@ static int dword_5C80C8[] = {
 };
 
 // 0x5C8124
-static int dword_5C8124[] = {
+static int charedit_stat_row_to_stat[] = {
     -1,
     -1,
     STAT_STRENGTH,
@@ -248,7 +249,7 @@ static int dword_5C8124[] = {
 };
 
 // 0x5C8150
-static S5C8150 stru_5C8150[] = {
+static S5C8150 charedit_basic_info_labels[] = {
     { NULL, 212, 94, 0 },
     { NULL, 212, 75, 0 },
     { NULL, 212, 113, 0 },
@@ -261,7 +262,7 @@ static S5C8150 stru_5C8150[] = {
 };
 
 // 0x5C81E0
-static S5C8150 stru_5C81E0[] = {
+static S5C8150 charedit_secondary_stat_labels[] = {
     { NULL, 49, 349, STAT_CARRY_WEIGHT },
     { NULL, 49, 367, STAT_DAMAGE_BONUS },
     { NULL, 49, 385, STAT_AC_ADJUSTMENT },
@@ -286,7 +287,7 @@ static S5C87D0 charedit_skill_group_buttons[CHAREDIT_SKILL_GROUP_COUNT] = {
 };
 
 // 0x5C82F0
-static S5C8150 stru_5C82F0[SKILL_COUNT] = {
+static S5C8150 charedit_skill_labels[SKILL_COUNT] = {
     { NULL, 520, 167, BASIC_SKILL_BOW },
     { NULL, 520, 233, BASIC_SKILL_DODGE },
     { NULL, 520, 299, BASIC_SKILL_MELEE },
@@ -305,6 +306,14 @@ static S5C8150 stru_5C82F0[SKILL_COUNT] = {
     { NULL, 520, 365, TECH_SKILL_DISARM_TRAPS },
 };
 
+// NOTE: Write-only in the shipped game, so it keeps its placeholder name. The
+// four slots are given charedit_basic_info_labels[0]'s string and are never
+// drawn - nothing reads them back. Checked against the original rather than
+// assumed: 0x5C83F0 has three references, all from one function (0x55E12D), and
+// none of them is a read. Their x/y put them in a column at x=517, one per
+// 55px row, which is the follower portrait strip, but with no draw call there
+// is nothing to say what they were meant to hold and a name would be invented.
+//
 // 0x5C83F0
 static S5C8150 stru_5C83F0[4] = {
     { NULL, 517, 206, -1 },
@@ -404,7 +413,7 @@ static S5C87D0 charedit_tech_buttons[TECH_COUNT] = {
 };
 
 // 0x5C8850
-static S5C8150 stru_5C8850[7] = {
+static S5C8150 charedit_schematic_product_labels[7] = {
     { NULL, 549, 198, -1 },
     { NULL, 549, 231, -1 },
     { NULL, 549, 264, -1 },
@@ -415,7 +424,7 @@ static S5C8150 stru_5C8850[7] = {
 };
 
 // 0x5C88C0
-static S5C8150 stru_5C88C0[7] = {
+static S5C8150 charedit_schematic_component_labels[7] = {
     { NULL, 549, 213, -1 },
     { NULL, 549, 246, -1 },
     { NULL, 549, 279, -1 },
@@ -425,27 +434,50 @@ static S5C8150 stru_5C88C0[7] = {
     { NULL, 549, 411, -1 },
 };
 
+/**
+ * Aligns the tech tab's two schematic label columns to the active background.
+ *
+ * UAP (0x5C8858, 0x5C88C8) nudges the product-name column down 3 pixels and
+ * the component-list column down 5, to sit correctly on the tech-tab art its
+ * archives ship. Both columns are seven rows 33 pixels apart, so the whole
+ * change is a constant added to each `y`.
+ *
+ * Applied on every tech-tab redraw rather than once at init, so it stays
+ * correct if the switch is flipped between openings and cannot compound.
+ */
+static void charedit_apply_schematic_label_offsets(void)
+{
+    int index;
+    int product_dy = uap_fixes_enabled() ? 3 : 0;
+    int components_dy = uap_fixes_enabled() ? 5 : 0;
+
+    for (index = 0; index < 7; index++) {
+        charedit_schematic_product_labels[index].y = 198 + 33 * index + product_dy;
+        charedit_schematic_component_labels[index].y = 213 + 33 * index + components_dy;
+    }
+}
+
 // 0x5C8930
-static TigRect stru_5C8930 = { 12, 10, 89, 89 };
+static TigRect charedit_portrait_lens_rect = { 12, 10, 89, 89 };
 
 // 0x5C8940
-static S5C8150 stru_5C8940[3] = {
+static S5C8150 charedit_alignment_aptitude_labels[3] = {
     { NULL, -57, 239, 0 },
     { NULL, -767, 107, 0 },
     { NULL, -767, 406, 0 },
 };
 
 // 0x5C8970
-static TigRect stru_5C8970 = { 756, 68, 30, 16 };
+static TigRect charedit_aptitude_top_bg_rect = { 756, 68, 30, 16 };
 
 // 0x5C8980
-static TigRect stru_5C8980 = { 756, 367, 30, 16 };
+static TigRect charedit_aptitude_bottom_bg_rect = { 756, 367, 30, 16 };
 
 // 0x5C8E40
-static S5C8150 stru_5C8E40 = { 0, -620, 125, 0 };
+static S5C8150 charedit_scheme_name_label = { 0, -620, 125, 0 };
 
 // 0x5C8E50
-static S5C8150 stru_5C8E50[15] = {
+static S5C8150 charedit_scheme_list_labels[15] = {
     { NULL, 526, 170, 0 },
     { NULL, 526, 186, 0 },
     { NULL, 526, 202, 0 },
@@ -466,7 +498,7 @@ static S5C8150 stru_5C8E50[15] = {
 // 0x5C8990
 static UiMessage charedit_error_msg = { UI_MSG_TYPE_EXCLAMATION, 0, 0, 0, 0 };
 
-static S5C8CA8 stru_5C89A8[32] = {
+static S5C8CA8 charedit_hint_areas[32] = {
     { 141, 21, 66, 66, 0x64, TIG_BUTTON_HANDLE_INVALID },
     { 212, 15, 243, 75, 0x65, TIG_BUTTON_HANDLE_INVALID },
     { 15, 138, 85, 85, 0x66, TIG_BUTTON_HANDLE_INVALID },
@@ -522,7 +554,7 @@ static S5C8CA8 charedit_tech_degree_buttons[DEGREE_COUNT] = {
 };
 
 // 0x5C8DC8
-static S5C8CA8 stru_5C8DC8[5] = {
+static S5C8CA8 charedit_spell_hover_areas[5] = {
     { 521, 142, 196, 35, 0, TIG_BUTTON_HANDLE_INVALID },
     { 521, 190, 196, 35, 0, TIG_BUTTON_HANDLE_INVALID },
     { 521, 237, 196, 35, 0, TIG_BUTTON_HANDLE_INVALID },
@@ -531,10 +563,10 @@ static S5C8CA8 stru_5C8DC8[5] = {
 };
 
 // 0x5C8F40
-static TigRect stru_5C8F40 = { 209, 60, 17, 255 };
+static TigRect charedit_scheme_scrollbar_rect = { 209, 60, 17, 255 };
 
 // 0x5C8F50
-static S5C8150 stru_5C8F50 = { NULL, 0, 0, -1 };
+static S5C8150 charedit_stat_value_label = { NULL, 0, 0, -1 };
 
 // 0x5C8F70
 static int charedit_tech_degree_icons_x[DEGREE_COUNT - 1] = {
@@ -571,14 +603,14 @@ static int charedit_tech_degree_icons[DEGREE_COUNT] = {
 };
 
 // 0x5C8FC8
-static S5C8150 stru_5C8FC8[3] = {
+static S5C8150 charedit_tech_header_labels[3] = {
     { 0, 520, 174, -1 },
     { 0, -621, 173, -1 },
     { 0, 707, 176, -1 },
 };
 
 // 0x5C8FF8
-static int dword_5C8FF8[5] = {
+static int charedit_spell_row_x[5] = {
     521,
     521,
     521,
@@ -586,8 +618,15 @@ static int dword_5C8FF8[5] = {
     521,
 };
 
+// NOTE: Only [0..4] are ever indexed - the five spell rows, paired with
+// charedit_spell_row_x. The six values after them read as a second group (an x
+// of 621, then five more ys on a slightly different pitch), but nothing
+// references them: 0x5C900C has exactly one reference in the original, from
+// 0x55CA70, and 0x5C9020 onwards has none. Dead data in the shipped game, kept
+// here so the declaration still spans what the original allocated.
+//
 // 0x5C900C
-static int dword_5C900C[11] = {
+static int charedit_spell_row_y[11] = {
     186,
     234,
     281,
@@ -611,25 +650,25 @@ static ScrollbarId charedit_scheme_scrollbar;
 static tig_window_handle_t charedit_spells_win;
 
 // 0x64C7B4
-static tig_button_handle_t dword_64C7B4;
+static tig_button_handle_t charedit_skills_tab_btn;
 
 // 0x64C7B8
-static int dword_64C7B8[BASIC_SKILL_COUNT];
+static int charedit_initial_basic_skill_points[BASIC_SKILL_COUNT];
 
 // 0x64C7E8
-static tig_button_handle_t dword_64C7E8[15];
+static tig_button_handle_t charedit_scheme_row_buttons[15];
 
 // 0x64C824
-static tig_button_handle_t dword_64C824;
+static tig_button_handle_t charedit_prev_follower_btn;
 
 // 0x64C828
 static tig_font_handle_t charedit_morph15_gray_font;
 
 // 0x64C82C
-static int dword_64C82C[TECH_SKILL_COUNT];
+static int charedit_initial_tech_skill_points[TECH_SKILL_COUNT];
 
 // 0x64C83C
-static tig_button_handle_t dword_64C83C;
+static tig_button_handle_t charedit_tech_tab_btn;
 
 // 0x64C840
 static tig_font_handle_t charedit_garmond9_white_font;
@@ -653,13 +692,13 @@ static tig_font_handle_t charedit_flare12_white_font;
 static int charedit_player_tech_skills_tbl[8][TECH_SKILL_COUNT];
 
 // 0x64CA54
-static tig_button_handle_t dword_64CA54;
+static tig_button_handle_t charedit_scheme_tab_btn;
 
 // 0x64CA58
 static int charedit_skills_hint;
 
 // 0x64CA5C
-static tig_button_handle_t dword_64CA5C;
+static tig_button_handle_t charedit_next_follower_btn;
 
 // 0x64CA60
 static tig_window_handle_t charedit_scheme_win;
@@ -677,7 +716,7 @@ static tig_window_handle_t charedit_skills_win;
 static mes_file_handle_t charedit_mes_file;
 
 // 0x64CA74
-static const char* dword_64CA74[TRAINING_COUNT];
+static const char* charedit_training_names[TRAINING_COUNT];
 
 // 0x64CA84
 static const char* charedit_seconds_str;
@@ -722,13 +761,13 @@ static tig_font_handle_t charedit_morph15_yellow_font;
 static tig_button_handle_t spell_plus_bid;
 
 // 0x64CDD8
-static tig_button_handle_t dword_64CDD8;
+static tig_button_handle_t charedit_scheme_scroll_up_btn;
 
 // 0x64CDDC
 static int charedit_player_spell_college_levels_tbl[8][COLLEGE_COUNT];
 
 // 0x64CFDC
-static tig_button_handle_t dword_64CFDC;
+static tig_button_handle_t charedit_level_down_btn;
 
 // 0x64CFE0
 static tig_font_handle_t charedit_nick16_white_font;
@@ -737,13 +776,13 @@ static tig_font_handle_t charedit_nick16_white_font;
 static int charedit_scheme_ids[200];
 
 // 0x64D304
-static int dword_64D304[23];
+static int charedit_initial_stat_values[23];
 
 // 0x64D360
 static int charedit_spells_hint;
 
 // 0x64D364
-static int dword_64D364[COLLEGE_COUNT];
+static int charedit_initial_college_levels[COLLEGE_COUNT];
 
 // 0x64D3A4
 static tig_font_handle_t charedit_icons17_white_font;
@@ -752,7 +791,7 @@ static tig_font_handle_t charedit_icons17_white_font;
 static tig_font_handle_t charedit_morph15_white_font;
 
 // 0x64D3AC
-static tig_button_handle_t dword_64D3AC;
+static tig_button_handle_t charedit_scheme_scroll_down_btn;
 
 // 0x64D3B0
 static tig_font_handle_t charedit_nick16_gray_font;
@@ -761,7 +800,7 @@ static tig_font_handle_t charedit_nick16_gray_font;
 static tig_button_handle_t charedit_inc_tech_degree_btn;
 
 // 0x64D3B8
-static tig_button_handle_t dword_64D3B8;
+static tig_button_handle_t charedit_spells_tab_btn;
 
 // 0x64D3BC
 static tig_font_handle_t charedit_morph15_red_font;
@@ -779,7 +818,7 @@ static tig_font_handle_t charedit_pork12_yellow_font;
 static int charedit_top_scheme_index;
 
 // 0x64D428
-static tig_button_handle_t dword_64D428;
+static tig_button_handle_t charedit_level_up_btn;
 
 // 0x64D42C
 static tig_font_handle_t charedit_garmond9_gray_font;
@@ -791,6 +830,15 @@ static tig_button_handle_t spell_minus_bid;
 static int charedit_player_stats_tbl[8][CHAREDIT_STAT_COUNT];
 
 // 0x64D714
+// NOTE: Unused here, and unlike the other dead placeholders in this tree it is
+// *not* dead in the original - it is a difference CE has already made and got
+// right. At 0x55D2C8 `charedit_scheme_win_refresh` copies the scheme name into
+// this buffer, terminates it, and points `charedit_scheme_name_label.str`
+// (0x5C8E40) at the copy. CE assigns `auto_level_scheme_name(...)` to that
+// field directly instead, which is safe because the function returns a pointer
+// into a loaded .mes file, and those outlive the label. So the copy is
+// redundant rather than dropped. Left declared for layout fidelity; naming it
+// would suggest it does something.
 static char byte_64D714[2000];
 
 // 0x64DEE4
@@ -800,7 +848,7 @@ static bool charedit_scheme_scrollbar_initialized;
 static const char* charedit_minimum_level_str;
 
 // 0x64DEEC
-static int dword_64DEEC[TECH_COUNT];
+static int charedit_initial_tech_degrees[TECH_COUNT];
 
 // 0x64DF0C
 static tig_font_handle_t charedit_pork12_white_font;
@@ -814,14 +862,19 @@ static int64_t charedit_obj;
 // 0x64E018
 static bool charedit_created;
 
+// Which of the four lower panels is on top: 0 skills, 1 tech, 2 spells,
+// 3 scheme. The four `charedit_*_tab_btn` handlers each raise their window and
+// store their own number here; 3 is special-cased because leaving the scheme
+// tab has to commit it (`charedit_scheme_scrollbar_ensure`/
+// `charedit_scheme_scrollbar_release`).
 // 0x64E01C
-static int dword_64E01C;
+static int charedit_tab;
 
 // 0x64E020
-static int dword_64E020;
+static int charedit_skill_group;
 
 // 0x64E024
-static int dword_64E024;
+static int charedit_college;
 
 // 0x64E028
 static int charedit_selected_tech;
@@ -964,11 +1017,11 @@ bool charedit_open(int64_t obj, ChareditMode mode)
     tig_art_interface_id_create(24, 0, 0, 0, &button_data.art_id);
     for (index = 0; index < 10; index++) {
         if (charedit_mode == CHAREDIT_MODE_PASSIVE) {
-            stru_5C7F88[index].button_handle = TIG_BUTTON_HANDLE_INVALID;
+            charedit_stats_plus_buttons[index].button_handle = TIG_BUTTON_HANDLE_INVALID;
         } else {
-            button_data.x = stru_5C7F88[index].x;
-            button_data.y = stru_5C7F88[index].y;
-            if (tig_button_create(&button_data, &(stru_5C7F88[index].button_handle))) {
+            button_data.x = charedit_stats_plus_buttons[index].x;
+            button_data.y = charedit_stats_plus_buttons[index].y;
+            if (tig_button_create(&button_data, &(charedit_stats_plus_buttons[index].button_handle))) {
                 intgame_big_window_unlock();
                 charedit_obj = OBJ_HANDLE_NULL;
                 return false;
@@ -979,11 +1032,11 @@ bool charedit_open(int64_t obj, ChareditMode mode)
     tig_art_interface_id_create(23, 0, 0, 0, &button_data.art_id);
     for (index = 0; index < 10; index++) {
         if (charedit_mode == CHAREDIT_MODE_PASSIVE) {
-            stru_5C8028[index].button_handle = TIG_BUTTON_HANDLE_INVALID;
+            charedit_stats_minus_buttons[index].button_handle = TIG_BUTTON_HANDLE_INVALID;
         } else {
-            button_data.x = stru_5C8028[index].x;
-            button_data.y = stru_5C8028[index].y;
-            if (tig_button_create(&button_data, &(stru_5C8028[index].button_handle))) {
+            button_data.x = charedit_stats_minus_buttons[index].x;
+            button_data.y = charedit_stats_minus_buttons[index].y;
+            if (tig_button_create(&button_data, &(charedit_stats_minus_buttons[index].button_handle))) {
                 intgame_big_window_unlock();
                 charedit_obj = OBJ_HANDLE_NULL;
                 return false;
@@ -994,7 +1047,7 @@ bool charedit_open(int64_t obj, ChareditMode mode)
     charedit_refresh_basic_info();
 
     if (intgame_examine_portrait(pc_obj, charedit_obj, &portrait)) {
-        portrait_draw_native(charedit_obj, portrait, charedit_window_handle, stru_5C89A8[0].x, stru_5C89A8[0].y);
+        portrait_draw_native(charedit_obj, portrait, charedit_window_handle, charedit_hint_areas[0].x, charedit_hint_areas[0].y);
     } else {
         tig_art_interface_id_create(portrait, 0, 0, 0, &art_id);
         tig_art_frame_data(art_id, &art_frame_data);
@@ -1004,8 +1057,8 @@ bool charedit_open(int64_t obj, ChareditMode mode)
         src_rect.width = art_frame_data.width;
         src_rect.height = art_frame_data.height;
 
-        dst_rect.x = stru_5C89A8[0].x;
-        dst_rect.y = stru_5C89A8[0].y;
+        dst_rect.x = charedit_hint_areas[0].x;
+        dst_rect.y = charedit_hint_areas[0].y;
         dst_rect.width = art_frame_data.width;
         dst_rect.height = art_frame_data.height;
 
@@ -1026,7 +1079,7 @@ bool charedit_open(int64_t obj, ChareditMode mode)
 
     button_data.x = 527;
     button_data.y = 11;
-    if (tig_button_create(&button_data, &dword_64C7B4) != TIG_OK) {
+    if (tig_button_create(&button_data, &charedit_skills_tab_btn) != TIG_OK) {
         intgame_big_window_unlock();
         charedit_obj = OBJ_HANDLE_NULL;
         return false;
@@ -1034,7 +1087,7 @@ bool charedit_open(int64_t obj, ChareditMode mode)
 
     button_data.x = 595;
     tig_art_interface_id_create(35, 0, 0, 0, &(button_data.art_id));
-    if (tig_button_create(&button_data, &dword_64C83C) != TIG_OK) {
+    if (tig_button_create(&button_data, &charedit_tech_tab_btn) != TIG_OK) {
         intgame_big_window_unlock();
         charedit_obj = OBJ_HANDLE_NULL;
         return false;
@@ -1042,7 +1095,7 @@ bool charedit_open(int64_t obj, ChareditMode mode)
 
     button_data.x = 663;
     tig_art_interface_id_create(36, 0, 0, 0, &(button_data.art_id));
-    if (tig_button_create(&button_data, &dword_64D3B8) != TIG_OK) {
+    if (tig_button_create(&button_data, &charedit_spells_tab_btn) != TIG_OK) {
         intgame_big_window_unlock();
         charedit_obj = OBJ_HANDLE_NULL;
         return false;
@@ -1051,7 +1104,7 @@ bool charedit_open(int64_t obj, ChareditMode mode)
     button_data.x = 754;
     button_data.y = 21;
     tig_art_interface_id_create(568, 0, 0, 0, &(button_data.art_id));
-    if (tig_button_create(&button_data, &dword_64CA54) != TIG_OK) {
+    if (tig_button_create(&button_data, &charedit_scheme_tab_btn) != TIG_OK) {
         intgame_big_window_unlock();
         charedit_obj = OBJ_HANDLE_NULL;
         return false;
@@ -1061,24 +1114,24 @@ bool charedit_open(int64_t obj, ChareditMode mode)
     tig_window_show(charedit_spells_win);
     tig_window_show(charedit_tech_win);
     tig_window_show(charedit_scheme_win);
-    sub_51E850(charedit_skills_win);
+    tig_window_raise(charedit_skills_win);
 
     if (charedit_mode == CHAREDIT_MODE_PASSIVE) {
         for (index = 0; index < 15; index++) {
-            tig_button_hide(dword_64C7E8[index]);
+            tig_button_hide(charedit_scheme_row_buttons[index]);
         }
     } else {
         for (index = 0; index < 15; index++) {
-            tig_button_show(dword_64C7E8[index]);
+            tig_button_show(charedit_scheme_row_buttons[index]);
         }
     }
 
-    dword_64E01C = 0;
-    sub_55BD10(dword_64E020);
+    charedit_tab = 0;
+    charedit_skill_group_set(charedit_skill_group);
 
     if (charedit_obj != OBJ_HANDLE_NULL) {
-        dword_64D428 = TIG_BUTTON_HANDLE_INVALID;
-        dword_64CFDC = TIG_BUTTON_HANDLE_INVALID;
+        charedit_level_up_btn = TIG_BUTTON_HANDLE_INVALID;
+        charedit_level_down_btn = TIG_BUTTON_HANDLE_INVALID;
     } else {
         button_data.flags = 1;
         button_data.window_handle = charedit_window_handle;
@@ -1090,21 +1143,25 @@ bool charedit_open(int64_t obj, ChareditMode mode)
         tig_art_interface_id_create(24, 0, 0, 0, &(button_data.art_id));
         button_data.x = 82;
         button_data.y = 196;
-        tig_button_create(&button_data, &dword_64D428);
+        tig_button_create(&button_data, &charedit_level_up_btn);
 
         button_data.y += 12;
         tig_art_interface_id_create(23, 0, 0, 0, &(button_data.art_id));
-        tig_button_create(&button_data, &dword_64CFDC);
+        tig_button_create(&button_data, &charedit_level_down_btn);
     }
 
     charedit_refresh_internal();
     location_origin_set(obj_field_int64_get(charedit_obj, OBJ_F_LOCATION));
 
     pc_lens.window_handle = charedit_window_handle;
-    pc_lens.rect = &stru_5C8930;
+    pc_lens.rect = &charedit_portrait_lens_rect;
 
     // FIX: Use 222 ("char_pcc.art") instead of 198 ("pcwincvr.art") to match
     // character editor background.
+    //
+    // NOTE: Confirmed independently - UAP makes the identical substitution at
+    // 0x559DE8, so this is applied unconditionally rather than behind the
+    // `uap fixes` switch.
     tig_art_interface_id_create(222, 0, 0, 0, &(pc_lens.art_id));
 
     if (charedit_mode == CHAREDIT_MODE_ACTIVE || charedit_mode == CHAREDIT_MODE_PASSIVE) {
@@ -1113,23 +1170,23 @@ bool charedit_open(int64_t obj, ChareditMode mode)
 
     if (charedit_mode != CHAREDIT_MODE_3) {
         for (index = 0; index < 23; index++) {
-            dword_64D304[index] = charedit_stat_value_get(charedit_obj, index);
+            charedit_initial_stat_values[index] = charedit_stat_value_get(charedit_obj, index);
         }
 
         for (index = 0; index < TECH_COUNT; index++) {
-            dword_64DEEC[index] = tech_degree_get(charedit_obj, index);
+            charedit_initial_tech_degrees[index] = tech_degree_get(charedit_obj, index);
         }
 
         for (index = 0; index < COLLEGE_COUNT; index++) {
-            dword_64D364[index] = spell_college_level_get(charedit_obj, index);
+            charedit_initial_college_levels[index] = spell_college_level_get(charedit_obj, index);
         }
 
         for (index = 0; index < BASIC_SKILL_COUNT; index++) {
-            dword_64C7B8[index] = basic_skill_points_get(charedit_obj, index);
+            charedit_initial_basic_skill_points[index] = basic_skill_points_get(charedit_obj, index);
         }
 
         for (index = 0; index < TECH_SKILL_COUNT; index++) {
-            dword_64C82C[index] = tech_skill_points_get(charedit_obj, index);
+            charedit_initial_tech_skill_points[index] = tech_skill_points_get(charedit_obj, index);
         }
     }
 
@@ -1142,17 +1199,22 @@ bool charedit_open(int64_t obj, ChareditMode mode)
     button_data.art_id = TIG_ART_ID_INVALID;
 
     for (index = 0; index < 32; index++) {
-        button_data.x = stru_5C89A8[index].x;
-        button_data.y = stru_5C89A8[index].y;
-        button_data.width = stru_5C89A8[index].width;
-        button_data.height = stru_5C89A8[index].height;
-        tig_button_create(&button_data, &stru_5C89A8[index].button_handle);
+        button_data.x = charedit_hint_areas[index].x;
+        button_data.y = charedit_hint_areas[index].y;
+        button_data.width = charedit_hint_areas[index].width;
+        button_data.height = charedit_hint_areas[index].height;
+        tig_button_create(&button_data, &charedit_hint_areas[index].button_handle);
     }
 
-    dword_64C824 = TIG_BUTTON_HANDLE_INVALID;
-    dword_64CA5C = TIG_BUTTON_HANDLE_INVALID;
+    charedit_prev_follower_btn = TIG_BUTTON_HANDLE_INVALID;
+    charedit_next_follower_btn = TIG_BUTTON_HANDLE_INVALID;
 
-    if (charedit_mode == CHAREDIT_MODE_PASSIVE
+    // UAP (0x559FEF): the prev/next-follower arrows move from the read-only
+    // mode to the editable one, because UAP's follower context menu now opens
+    // a party member's sheet with `CHAREDIT_MODE_ACTIVE` (see
+    // `follower_ui_message_filter`). Without this the arrows would disappear
+    // from the only screen that still shows them.
+    if (charedit_mode == (uap_fixes_enabled() ? CHAREDIT_MODE_ACTIVE : CHAREDIT_MODE_PASSIVE)
         && critter_leader_get(charedit_obj) == pc_obj
         && critter_follower_next(charedit_obj) != charedit_obj) {
         button_data.flags = TIG_BUTTON_MOMENTARY;
@@ -1161,12 +1223,12 @@ bool charedit_open(int64_t obj, ChareditMode mode)
         tig_art_interface_id_create(827, 0, 0, 0, &(button_data.art_id));
         button_data.x = 126;
         button_data.y = 44;
-        tig_button_create(&button_data, &dword_64C824);
+        tig_button_create(&button_data, &charedit_prev_follower_btn);
 
         tig_art_interface_id_create(828, 0, 0, 0, &(button_data.art_id));
         button_data.x = 461;
         button_data.y = 44;
-        tig_button_create(&button_data, &dword_64CA5C);
+        tig_button_create(&button_data, &charedit_next_follower_btn);
     }
 
     charedit_hint = -1;
@@ -1183,7 +1245,7 @@ bool charedit_open(int64_t obj, ChareditMode mode)
     // the charedit UI is closed, the affected NPC stands still until it's time
     // to act somehow. I'm not sure this is needed at all, so for now let's skip
     // it and see what happens.
-    // sub_424070(obj, 4, 0, 1);
+    // anim_interrupt_all_goals_of_obj(obj, 4, 0, 1);
 
     charedit_created = true;
 
@@ -1215,7 +1277,7 @@ void charedit_close(void)
         charedit_obj = OBJ_HANDLE_NULL;
         iso_interface_refresh();
         intgame_mode_set(INTGAME_MODE_MAIN);
-        sub_55EFB0();
+        charedit_scheme_scrollbar_destroy();
         if (charedit_combat_auto_attack_was_set) {
             combat_auto_attack_set(true);
             charedit_combat_auto_attack_was_set = false;
@@ -1246,19 +1308,38 @@ void charedit_refresh_basic_info(void)
     const char* labels[7];
     int index;
 
-    sub_55B880(charedit_window_handle, charedit_morph15_white_font, &(stru_5C8150[0]), NULL, -1, 3);
-    sub_55B880(charedit_window_handle, charedit_morph15_yellow_font, &(stru_5C8150[3]), NULL, -1, 1);
+    charedit_draw_text_rows(charedit_window_handle, charedit_morph15_white_font, &(charedit_basic_info_labels[0]), NULL, -1, 3);
+    charedit_draw_text_rows(charedit_window_handle, charedit_morph15_yellow_font, &(charedit_basic_info_labels[3]), NULL, -1, 1);
 
-    if (obj_field_int32_get(charedit_obj, OBJ_F_TYPE) == OBJ_TYPE_PC) {
-        sub_55B880(charedit_window_handle, charedit_morph15_white_font, &(stru_5C8150[4]), NULL, -1, 5);
+    // UAP (0x55A29E, 0x55A2FC): a follower's sheet shows the same basic-info
+    // fields as the player's, the display half of "distribute their character
+    // points yourself".
+    //
+    // The patch gets there sideways because it cannot restructure in place. It
+    // flips `jne` to `jge` at 0x55A29E, so the `== OBJ_TYPE_PC` test now only
+    // catches types *below* `OBJ_TYPE_PC` - none of which ever reach a
+    // character sheet - which funnels every critter into the non-monstrous
+    // branch; then it rewrites that branch's second call from
+    // `(&charedit_basic_info_labels[7], 2)` to `(&charedit_basic_info_labels[4], 5)`, the PC branch's own
+    // call. The branch's first call, `(&charedit_basic_info_labels[4], 2)`, has no spare
+    // bytes to remove and is left redrawing two labels identically over
+    // themselves. Written out here without that redundant draw.
+    if (uap_fixes_enabled()) {
+        if (critter_is_monstrous(charedit_obj)) {
+            charedit_draw_text_rows(charedit_window_handle, charedit_morph15_white_font, &(charedit_basic_info_labels[7]), NULL, -1, 2);
+        } else {
+            charedit_draw_text_rows(charedit_window_handle, charedit_morph15_white_font, &(charedit_basic_info_labels[4]), NULL, -1, 5);
+        }
+    } else if (obj_field_int32_get(charedit_obj, OBJ_F_TYPE) == OBJ_TYPE_PC) {
+        charedit_draw_text_rows(charedit_window_handle, charedit_morph15_white_font, &(charedit_basic_info_labels[4]), NULL, -1, 5);
     } else if (critter_is_monstrous(charedit_obj)) {
-        sub_55B880(charedit_window_handle, charedit_morph15_white_font, &(stru_5C8150[7]), NULL, -1, 2);
+        charedit_draw_text_rows(charedit_window_handle, charedit_morph15_white_font, &(charedit_basic_info_labels[7]), NULL, -1, 2);
     } else {
-        sub_55B880(charedit_window_handle, charedit_morph15_white_font, &(stru_5C8150[4]), NULL, -1, 2);
-        sub_55B880(charedit_window_handle, charedit_morph15_white_font, &(stru_5C8150[7]), NULL, -1, 2);
+        charedit_draw_text_rows(charedit_window_handle, charedit_morph15_white_font, &(charedit_basic_info_labels[4]), NULL, -1, 2);
+        charedit_draw_text_rows(charedit_window_handle, charedit_morph15_white_font, &(charedit_basic_info_labels[7]), NULL, -1, 2);
     }
 
-    sub_55B880(charedit_window_handle, charedit_flare12_white_font, stru_5C81E0, NULL, -1, 13);
+    charedit_draw_text_rows(charedit_window_handle, charedit_flare12_white_font, charedit_secondary_stat_labels, NULL, -1, 13);
 
     object_examine(charedit_obj, charedit_obj, buffers[3]);
     tig_font_push(charedit_morph15_yellow_font);
@@ -1294,13 +1375,20 @@ void charedit_refresh_basic_info(void)
         labels[index] = buffers[index];
     }
 
-    sub_55B880(charedit_window_handle, charedit_morph15_white_font, &(stru_5C8150[0]), &(labels[0]), -1, 3);
-    sub_55B880(charedit_window_handle, charedit_morph15_yellow_font, &(stru_5C8150[3]), &(labels[3]), -1, 1);
+    charedit_draw_text_rows(charedit_window_handle, charedit_morph15_white_font, &(charedit_basic_info_labels[0]), &(labels[0]), -1, 3);
+    charedit_draw_text_rows(charedit_window_handle, charedit_morph15_yellow_font, &(charedit_basic_info_labels[3]), &(labels[3]), -1, 1);
 
-    if (obj_field_int32_get(charedit_obj, OBJ_F_TYPE) == OBJ_TYPE_PC) {
-        sub_55B880(charedit_window_handle, charedit_morph15_white_font, &(stru_5C8150[4]), &(labels[4]), -1, 3);
+    // UAP (0x55A542, 0x55A593): the same widening applied to the value column
+    // - `jne` becomes `jge` and the non-monstrous branch's count goes 2 -> 3,
+    // matching the PC branch.
+    if (uap_fixes_enabled()) {
+        if (!critter_is_monstrous(charedit_obj)) {
+            charedit_draw_text_rows(charedit_window_handle, charedit_morph15_white_font, &(charedit_basic_info_labels[4]), &(labels[4]), -1, 3);
+        }
+    } else if (obj_field_int32_get(charedit_obj, OBJ_F_TYPE) == OBJ_TYPE_PC) {
+        charedit_draw_text_rows(charedit_window_handle, charedit_morph15_white_font, &(charedit_basic_info_labels[4]), &(labels[4]), -1, 3);
     } else if (!critter_is_monstrous(charedit_obj)) {
-        sub_55B880(charedit_window_handle, charedit_morph15_white_font, &(stru_5C8150[4]), &(labels[4]), -1, 2);
+        charedit_draw_text_rows(charedit_window_handle, charedit_morph15_white_font, &(charedit_basic_info_labels[4]), &(labels[4]), -1, 2);
     }
 }
 
@@ -1318,58 +1406,58 @@ bool charedit_window_message_filter(TigMessage* msg)
     case TIG_MESSAGE_BUTTON:
         switch (msg->data.button.state) {
         case TIG_BUTTON_STATE_MOUSE_INSIDE:
-            if (msg->data.button.button_handle == dword_64C7B4) {
+            if (msg->data.button.button_handle == charedit_skills_tab_btn) {
                 charedit_hint = 132;
                 return true;
             }
 
-            if (msg->data.button.button_handle == dword_64C83C) {
+            if (msg->data.button.button_handle == charedit_tech_tab_btn) {
                 charedit_hint = 133;
                 return true;
             }
 
-            if (msg->data.button.button_handle == dword_64D3B8) {
+            if (msg->data.button.button_handle == charedit_spells_tab_btn) {
                 charedit_hint = 134;
                 return true;
             }
 
-            if (msg->data.button.button_handle == dword_64CA54) {
+            if (msg->data.button.button_handle == charedit_scheme_tab_btn) {
                 charedit_hint = 140;
                 return true;
             }
 
             for (index = 0; index < 32; index++) {
-                if (msg->data.button.button_handle == stru_5C89A8[index].button_handle) {
-                    charedit_hint = stru_5C89A8[index].field_10;
+                if (msg->data.button.button_handle == charedit_hint_areas[index].button_handle) {
+                    charedit_hint = charedit_hint_areas[index].field_10;
                     return true;
                 }
             }
 
             for (index = 0; index < 10; index++) {
-                if (msg->data.button.button_handle == stru_5C7F88[index].button_handle) {
-                    charedit_hint = dword_5C80C8[index];
+                if (msg->data.button.button_handle == charedit_stats_plus_buttons[index].button_handle) {
+                    charedit_hint = charedit_stat_hints[index];
                     return true;
                 }
 
-                if (msg->data.button.button_handle == stru_5C8028[index].button_handle) {
-                    charedit_hint = dword_5C80C8[index];
+                if (msg->data.button.button_handle == charedit_stats_minus_buttons[index].button_handle) {
+                    charedit_hint = charedit_stat_hints[index];
                     return true;
                 }
             }
 
             return false;
         case TIG_BUTTON_STATE_MOUSE_OUTSIDE:
-            if (msg->data.button.button_handle == dword_64C7B4
-                || msg->data.button.button_handle == dword_64C83C
-                || msg->data.button.button_handle == dword_64D3B8
-                || msg->data.button.button_handle == dword_64CA54) {
+            if (msg->data.button.button_handle == charedit_skills_tab_btn
+                || msg->data.button.button_handle == charedit_tech_tab_btn
+                || msg->data.button.button_handle == charedit_spells_tab_btn
+                || msg->data.button.button_handle == charedit_scheme_tab_btn) {
                 charedit_hint = -1;
                 intgame_message_window_clear();
                 return true;
             }
 
             for (index = 0; index < 32; index++) {
-                if (msg->data.button.button_handle == stru_5C89A8[index].button_handle) {
+                if (msg->data.button.button_handle == charedit_hint_areas[index].button_handle) {
                     charedit_hint = -1;
                     intgame_message_window_clear();
                     return true;
@@ -1377,8 +1465,8 @@ bool charedit_window_message_filter(TigMessage* msg)
             }
 
             for (index = 0; index < 10; index++) {
-                if (msg->data.button.button_handle == stru_5C7F88[index].button_handle
-                    || msg->data.button.button_handle == stru_5C8028[index].button_handle) {
+                if (msg->data.button.button_handle == charedit_stats_plus_buttons[index].button_handle
+                    || msg->data.button.button_handle == charedit_stats_minus_buttons[index].button_handle) {
                     charedit_hint = -1;
                     intgame_message_window_clear();
                     return true;
@@ -1387,12 +1475,12 @@ bool charedit_window_message_filter(TigMessage* msg)
 
             return false;
         case TIG_BUTTON_STATE_RELEASED:
-            if (msg->data.button.button_handle == dword_64C824) {
+            if (msg->data.button.button_handle == charedit_prev_follower_btn) {
                 charedit_cycle_obj(false);
                 return true;
             }
 
-            if (msg->data.button.button_handle == dword_64CA5C) {
+            if (msg->data.button.button_handle == charedit_next_follower_btn) {
                 charedit_cycle_obj(true);
                 return true;
             }
@@ -1400,8 +1488,8 @@ bool charedit_window_message_filter(TigMessage* msg)
             return false;
         case TIG_BUTTON_STATE_PRESSED:
             for (index = 0; index < 10; index++) {
-                if (msg->data.button.button_handle == stru_5C7F88[index].button_handle) {
-                    param = stru_5C7F88[index].art_num;
+                if (msg->data.button.button_handle == charedit_stats_plus_buttons[index].button_handle) {
+                    param = charedit_stats_plus_buttons[index].art_num;
                     value = charedit_stat_value_get(charedit_obj, param) + 1;
                     if (param == CHAREDIT_STAT_HP_PTS_MAXIMUM || param == CHAREDIT_STAT_FATIGUE_PTS_MAXIMUM) {
                         cost = 1;
@@ -1436,10 +1524,10 @@ bool charedit_window_message_filter(TigMessage* msg)
                     return true;
                 }
 
-                if (msg->data.button.button_handle == stru_5C8028[index].button_handle) {
-                    param = stru_5C8028[index].art_num;
+                if (msg->data.button.button_handle == charedit_stats_minus_buttons[index].button_handle) {
+                    param = charedit_stats_minus_buttons[index].art_num;
                     value = charedit_stat_value_get(charedit_obj, param);
-                    if (value == dword_64D304[param]) {
+                    if (value == charedit_initial_stat_values[param]) {
                         charedit_error_msg.str = charedit_errors[CHAREDIT_ERR_STAT_AT_ACCEPTED_LEVEL];
                         intgame_message_window_display_msg(&charedit_error_msg);
                         return true;
@@ -1462,8 +1550,8 @@ bool charedit_window_message_filter(TigMessage* msg)
                             return true;
                         }
 
-                        if (dword_5C8124[index] != -1
-                            && !skill_check_stat(charedit_obj, dword_5C8124[index], value - 1)) {
+                        if (charedit_stat_row_to_stat[index] != -1
+                            && !skill_check_stat(charedit_obj, charedit_stat_row_to_stat[index], value - 1)) {
                             charedit_error_msg.str = charedit_errors[CHAREDIT_ERR_STAT_SKILL_PREREQUISITE];
                             intgame_message_window_display_msg(&charedit_error_msg);
                             return true;
@@ -1502,47 +1590,47 @@ bool charedit_window_message_filter(TigMessage* msg)
                 }
             }
 
-            if (msg->data.button.button_handle == dword_64C7B4) {
-                if (dword_64E01C == 3) {
-                    sub_55F0D0();
+            if (msg->data.button.button_handle == charedit_skills_tab_btn) {
+                if (charedit_tab == 3) {
+                    charedit_scheme_scrollbar_release();
                 }
-                sub_51E850(charedit_skills_win);
-                dword_64E01C = 0;
+                tig_window_raise(charedit_skills_win);
+                charedit_tab = 0;
                 charedit_refresh_internal();
                 return true;
             }
 
-            if (msg->data.button.button_handle == dword_64C83C) {
-                if (dword_64E01C == 3) {
-                    sub_55F0D0();
+            if (msg->data.button.button_handle == charedit_tech_tab_btn) {
+                if (charedit_tab == 3) {
+                    charedit_scheme_scrollbar_release();
                 }
-                sub_51E850(charedit_tech_win);
-                dword_64E01C = 1;
+                tig_window_raise(charedit_tech_win);
+                charedit_tab = 1;
                 charedit_refresh_internal();
                 return true;
             }
 
-            if (msg->data.button.button_handle == dword_64D3B8) {
-                if (dword_64E01C == 3) {
-                    sub_55F0D0();
+            if (msg->data.button.button_handle == charedit_spells_tab_btn) {
+                if (charedit_tab == 3) {
+                    charedit_scheme_scrollbar_release();
                 }
-                sub_51E850(charedit_spells_win);
-                dword_64E01C = 2;
+                tig_window_raise(charedit_spells_win);
+                charedit_tab = 2;
                 charedit_refresh_internal();
                 return true;
             }
 
-            if (msg->data.button.button_handle == dword_64CA54) {
-                sub_51E850(charedit_scheme_win);
-                if (dword_64E01C != 3) {
-                    sub_55EFE0();
+            if (msg->data.button.button_handle == charedit_scheme_tab_btn) {
+                tig_window_raise(charedit_scheme_win);
+                if (charedit_tab != 3) {
+                    charedit_scheme_scrollbar_ensure();
                 }
-                dword_64E01C = 3;
+                charedit_tab = 3;
                 charedit_refresh_internal();
                 return true;
             }
 
-            if (msg->data.button.button_handle == dword_64D428) {
+            if (msg->data.button.button_handle == charedit_level_up_btn) {
                 value = stat_base_get(charedit_obj, STAT_LEVEL) + 1;
                 if (stat_base_set(charedit_obj, STAT_LEVEL, value) == value) {
                     unspent_points = stat_base_get(charedit_obj, STAT_UNSPENT_POINTS);
@@ -1552,7 +1640,7 @@ bool charedit_window_message_filter(TigMessage* msg)
                 return true;
             }
 
-            if (msg->data.button.button_handle == dword_64CFDC) {
+            if (msg->data.button.button_handle == charedit_level_down_btn) {
                 unspent_points = stat_base_get(charedit_obj, STAT_UNSPENT_POINTS);
                 if (unspent_points >= 1) {
                     value = stat_base_get(charedit_obj, STAT_LEVEL) - 1;
@@ -1601,7 +1689,7 @@ void charedit_show_hint(int hint)
 
     if (hint >= 109 && hint <= 116) {
         ui_message.type = UI_MSG_TYPE_STAT;
-        ui_message.field_8 = dword_5C8124[hint - 109 + 2];
+        ui_message.field_8 = charedit_stat_row_to_stat[hint - 109 + 2];
         value = stat_base_get(charedit_obj, ui_message.field_8);
         if (value < stat_level_max(charedit_obj, ui_message.field_8)) {
             ui_message.field_C = stat_cost(value + 1);
@@ -1675,7 +1763,7 @@ void charedit_refresh_internal(void)
 {
     charedit_refresh_stats();
     charedit_refresh_secondary_stats();
-    switch (dword_64E01C) {
+    switch (charedit_tab) {
     case 0:
         charedit_refresh_skills_win();
         break;
@@ -1710,16 +1798,16 @@ void charedit_refresh_secondary_stats(void)
     for (index = 0; index < 8; index++) {
         snprintf(buffers[index], sizeof(buffers[index]),
             ": %d  ",
-            stat_level_get(charedit_obj, stru_5C81E0[index].value));
+            stat_level_get(charedit_obj, charedit_secondary_stat_labels[index].value));
     }
 
     for (index = 8; index < 13; index++) {
         snprintf(buffers[index], sizeof(buffers[index]),
             ": %d  ",
-            object_get_resistance(charedit_obj, stru_5C81E0[index].value, true));
+            object_get_resistance(charedit_obj, charedit_secondary_stat_labels[index].value, true));
     }
 
-    sub_55B880(charedit_window_handle, charedit_flare12_white_font, stru_5C81E0, labels, -1, 13);
+    charedit_draw_text_rows(charedit_window_handle, charedit_flare12_white_font, charedit_secondary_stat_labels, labels, -1, 13);
 }
 
 // 0x55B280
@@ -1776,10 +1864,10 @@ void charedit_refresh_stat(int stat)
     }
 
     snprintf(str, sizeof(str), " %d ", value);
-    stru_5C8F50.str = str;
-    stru_5C8F50.x = stru_5C7E70[stat].x;
-    stru_5C8F50.y = stru_5C7E70[stat].y;
-    sub_55B880(charedit_window_handle, font, &stru_5C8F50, NULL, -1, 1);
+    charedit_stat_value_label.str = str;
+    charedit_stat_value_label.x = charedit_stat_value_positions[stat].x;
+    charedit_stat_value_label.y = charedit_stat_value_positions[stat].y;
+    charedit_draw_text_rows(charedit_window_handle, font, &charedit_stat_value_label, NULL, -1, 1);
 }
 
 // 0x55B410
@@ -1821,7 +1909,7 @@ int charedit_stat_map_to_critter_stat(int stat)
     case CHAREDIT_STAT_CHARISMA_LEVEL:
         return STAT_CHARISMA;
     default:
-        // FIXME: Ideally should return something else to denote error.
+        // NOTE: Verified against 0x55B410 - original initializes the return to 0 and falls through; transcription faithful.
         return 0;
     }
 }
@@ -1919,7 +2007,7 @@ void charedit_stat_value_set(int64_t obj, int stat, int value)
 }
 
 // 0x55B880
-void sub_55B880(tig_window_handle_t window_handle, tig_font_handle_t font, S5C8150* a3, const char** list, int a5, int a6)
+void charedit_draw_text_rows(tig_window_handle_t window_handle, tig_font_handle_t font, S5C8150* a3, const char** list, int a5, int a6)
 {
     TigWindowData window_data;
     TigArtBlitInfo art_blit_info;
@@ -1998,7 +2086,17 @@ void sub_55B880(tig_window_handle_t window_handle, tig_font_handle_t font, S5C81
             rect.height = font_desc.height;
         }
 
-        hrp_apply(&rect, GRAVITY_CENTER_HORIZONTAL | GRAVITY_CENTER_VERTICAL);
+        // The rect above was made window-relative by subtracting
+        // window_data.rect, which already carries the offset hrp_apply gave the
+        // window when it was created. This call adds that offset back so the
+        // two cancel and what reaches tig_window_blit_art is window-relative -
+        // which means it has to use the *same* gravity the window was created
+        // with. Every window this draws into (the shared big window plus the
+        // skills, tech, spells and scheme windows) follows MenuPosition, so
+        // this does too. Using GRAVITY_CENTER_VERTICAL here instead would leave
+        // every label out by (menu offset - centre offset), i.e. correct only
+        // at MenuPosition 1.
+        hrp_apply(&rect, GRAVITY_CENTER_HORIZONTAL | hrp_menu_gravity());
 
         art_blit_info.src_rect = &rect;
         art_blit_info.dst_rect = &rect;
@@ -2030,7 +2128,8 @@ bool charedit_create_skills_win(void)
     window_data.rect.height = art_frame_data.height;
     window_data.background_color = 0;
     window_data.message_filter = charedit_skills_win_message_filter;
-    hrp_apply(&(window_data.rect), GRAVITY_CENTER_HORIZONTAL | GRAVITY_CENTER_VERTICAL);
+    // MenuPosition: charedit_create_skills_win.
+    hrp_apply(&(window_data.rect), GRAVITY_CENTER_HORIZONTAL | hrp_menu_gravity());
 
     if (tig_window_create(&window_data, &charedit_skills_win) != TIG_OK) {
         return false;
@@ -2076,7 +2175,7 @@ bool charedit_create_skills_win(void)
         button_handles[index] = charedit_skill_group_buttons[index].button_handle;
     }
 
-    tig_button_radio_group_create(CHAREDIT_SKILL_GROUP_COUNT, button_handles, dword_64E020);
+    tig_button_radio_group_create(CHAREDIT_SKILL_GROUP_COUNT, button_handles, charedit_skill_group);
 
     button_data.flags = TIG_BUTTON_MOMENTARY;
     button_data.mouse_down_snd_id = -1;
@@ -2089,14 +2188,14 @@ bool charedit_create_skills_win(void)
         button_data.width = charedit_skills_hover_areas[index].width;
         button_data.height = charedit_skills_hover_areas[index].height;
         tig_button_create(&button_data, &(charedit_skills_hover_areas[index].button_handle));
-        // FIXME: No error checking as seen above.
+        // NOTE: Verified against 0x55BCC3-0x55BD01 - original ignores tig_button_create for the hover areas; transcription faithful.
     }
 
     return true;
 }
 
 // 0x55BD10
-void sub_55BD10(int group)
+void charedit_skill_group_set(int group)
 {
     int index;
     tig_art_id_t art_id;
@@ -2113,12 +2212,12 @@ void sub_55BD10(int group)
         tig_button_hide(charedit_skills_minus_buttons[index].button_handle);
     }
 
-    dword_64E020 = group;
+    charedit_skill_group = group;
 
     if (charedit_mode != CHAREDIT_MODE_PASSIVE) {
         for (index = 0; index < 4; index++) {
-            tig_button_show(charedit_skills_plus_buttons[4 * dword_64E020 + index].button_handle);
-            tig_button_show(charedit_skills_minus_buttons[4 * dword_64E020 + index].button_handle);
+            tig_button_show(charedit_skills_plus_buttons[4 * charedit_skill_group + index].button_handle);
+            tig_button_show(charedit_skills_minus_buttons[4 * charedit_skill_group + index].button_handle);
         }
     }
 
@@ -2139,18 +2238,18 @@ void sub_55BD10(int group)
     art_blit_info.dst_rect = &rect;
     tig_window_blit_art(charedit_skills_win, &art_blit_info);
 
-    sub_55B880(charedit_skills_win, charedit_morph15_white_font, &stru_5C82F0[4 * dword_64E020], 0, -1, 4);
+    charedit_draw_text_rows(charedit_skills_win, charedit_morph15_white_font, &charedit_skill_labels[4 * charedit_skill_group], 0, -1, 4);
 
     for (index = 0; index < 4; index++) {
-        if (dword_64E020 < 3) {
+        if (charedit_skill_group < 3) {
             training = basic_skill_training_get(charedit_obj,
-                stru_5C82F0[4 * dword_64E020 + index].value);
+                charedit_skill_labels[4 * charedit_skill_group + index].value);
         } else {
             training = tech_skill_training_get(charedit_obj,
-                stru_5C82F0[4 * dword_64E020 + index].value);
+                charedit_skill_labels[4 * charedit_skill_group + index].value);
         }
 
-        v2[index] = dword_64CA74[training];
+        v2[index] = charedit_training_names[training];
         trainings[index] = training;
     }
 
@@ -2164,7 +2263,7 @@ void sub_55BD10(int group)
         v2[index] = v1[index];
     }
 
-    sub_55B880(charedit_skills_win, charedit_morph15_white_font, &stru_5C82F0[4 * dword_64E020], v2, -1, 4);
+    charedit_draw_text_rows(charedit_skills_win, charedit_morph15_white_font, &charedit_skill_labels[4 * charedit_skill_group], v2, -1, 4);
     charedit_refresh_skills_win();
 }
 
@@ -2201,16 +2300,16 @@ void charedit_refresh_skills_win(void)
 
     index = 0;
     for (y = 87; y < 351; y += 66) {
-        if (dword_64E020 < 3) {
+        if (charedit_skill_group < 3) {
             skill_level = basic_skill_level(charedit_obj,
-                stru_5C82F0[dword_64E020 * 4 + index].value);
+                charedit_skill_labels[charedit_skill_group * 4 + index].value);
             basic_skill_cost_inc(charedit_obj,
-                stru_5C82F0[dword_64E020 * 4 + index].value);
+                charedit_skill_labels[charedit_skill_group * 4 + index].value);
         } else {
             skill_level = tech_skill_level(charedit_obj,
-                stru_5C82F0[dword_64E020 * 4 + index].value);
+                charedit_skill_labels[charedit_skill_group * 4 + index].value);
             tech_skill_cost_inc(charedit_obj,
-                stru_5C82F0[dword_64E020 * 4 + index].value);
+                charedit_skill_labels[charedit_skill_group * 4 + index].value);
         }
 
         src_rect.x = 59;
@@ -2268,7 +2367,8 @@ bool charedit_create_tech_win(void)
     window_data.rect.height = art_frame_data.height;
     window_data.background_color = 0;
     window_data.message_filter = charedit_tech_win_message_filter;
-    hrp_apply(&(window_data.rect), GRAVITY_CENTER_HORIZONTAL | GRAVITY_CENTER_VERTICAL);
+    // MenuPosition: charedit_create_tech_win.
+    hrp_apply(&(window_data.rect), GRAVITY_CENTER_HORIZONTAL | hrp_menu_gravity());
 
     if (tig_window_create(&window_data, &charedit_tech_win) != TIG_OK) {
         return false;
@@ -2393,23 +2493,23 @@ void charedit_refresh_tech_win(void)
     tig_window_blit_art(charedit_tech_win, &art_blit_info);
 
     for (index = 0; index < 3; index++) {
-        stru_5C8FC8[index].str = str[0];
+        charedit_tech_header_labels[index].str = str[0];
     }
 
     str[0][0] = (char)('1' + charedit_selected_tech);
     str[0][1] = '\0';
-    sub_55B880(charedit_tech_win, charedit_icons17_white_font, &(stru_5C8FC8[0]), 0, -1, 1);
+    charedit_draw_text_rows(charedit_tech_win, charedit_icons17_white_font, &(charedit_tech_header_labels[0]), 0, -1, 1);
 
     snprintf(str[0], sizeof(str[0]),
         "%s %s",
         tech_discipline_name_get(charedit_selected_tech),
         tech_degree_name_get(tech_degree_get(charedit_obj, charedit_selected_tech)));
-    sub_55B880(charedit_tech_win, charedit_nick16_white_font, &(stru_5C8FC8[1]), 0, -1, 1);
+    charedit_draw_text_rows(charedit_tech_win, charedit_nick16_white_font, &(charedit_tech_header_labels[1]), 0, -1, 1);
 
     snprintf(str[0], sizeof(str[0]),
         "%d",
         tech_degree_level_get(charedit_obj, charedit_selected_tech));
-    sub_55B880(charedit_tech_win, charedit_flare12_blue_font, &(stru_5C8FC8[2]), 0, -1, 1);
+    charedit_draw_text_rows(charedit_tech_win, charedit_flare12_blue_font, &(charedit_tech_header_labels[2]), 0, -1, 1);
 
     degree = tech_degree_get(charedit_obj, charedit_selected_tech);
     next_degree = degree < 7 ? degree + 1 : degree;
@@ -2418,32 +2518,34 @@ void charedit_refresh_tech_win(void)
         charedit_draw_tech_degree_icon(index);
     }
 
+    charedit_apply_schematic_label_offsets();
+
     for (index = 1; index - 1 < 7; index++) {
-        stru_5C8850[index - 1].str = schematic_ui_learned_schematic_product_name(charedit_selected_tech, index);
+        charedit_schematic_product_labels[index - 1].str = schematic_ui_learned_schematic_product_name(charedit_selected_tech, index);
         schematic_ui_learned_schematic_component_names(charedit_selected_tech, index, components[0], components[1]);
         snprintf(str[index - 1], sizeof(str[index - 1]),
             "[%s]+[%s]",
             components[0],
             components[1]);
-        stru_5C88C0[index - 1].str = str[index - 1];
+        charedit_schematic_component_labels[index - 1].str = str[index - 1];
     }
 
     if (next_degree > degree) {
         if (degree > 0) {
-            sub_55B880(charedit_tech_win, charedit_nick16_white_font, stru_5C8850, 0, -1, degree);
-            sub_55B880(charedit_tech_win, charedit_garmond9_white_font, stru_5C88C0, 0, -1, degree);
+            charedit_draw_text_rows(charedit_tech_win, charedit_nick16_white_font, charedit_schematic_product_labels, 0, -1, degree);
+            charedit_draw_text_rows(charedit_tech_win, charedit_garmond9_white_font, charedit_schematic_component_labels, 0, -1, degree);
         }
 
-        sub_55B880(charedit_tech_win, charedit_nick16_yellow_font, &(stru_5C8850[degree]), 0, -1, 1);
-        sub_55B880(charedit_tech_win, charedit_garmond9_yellow_font, &(stru_5C88C0[degree]), 0, -1, 1);
+        charedit_draw_text_rows(charedit_tech_win, charedit_nick16_yellow_font, &(charedit_schematic_product_labels[degree]), 0, -1, 1);
+        charedit_draw_text_rows(charedit_tech_win, charedit_garmond9_yellow_font, &(charedit_schematic_component_labels[degree]), 0, -1, 1);
 
         if (degree + 1 < 7) {
-            sub_55B880(charedit_tech_win, charedit_nick16_gray_font, &stru_5C8850[degree + 1], 0, -1, 6 - degree);
-            sub_55B880(charedit_tech_win, charedit_garmond9_gray_font, &stru_5C88C0[degree + 1], 0, -1, 6 - degree);
+            charedit_draw_text_rows(charedit_tech_win, charedit_nick16_gray_font, &charedit_schematic_product_labels[degree + 1], 0, -1, 6 - degree);
+            charedit_draw_text_rows(charedit_tech_win, charedit_garmond9_gray_font, &charedit_schematic_component_labels[degree + 1], 0, -1, 6 - degree);
         }
     } else {
-        sub_55B880(charedit_tech_win, charedit_nick16_white_font, stru_5C8850, 0, -1, 7);
-        sub_55B880(charedit_tech_win, charedit_garmond9_white_font, stru_5C88C0, 0, -1, 7);
+        charedit_draw_text_rows(charedit_tech_win, charedit_nick16_white_font, charedit_schematic_product_labels, 0, -1, 7);
+        charedit_draw_text_rows(charedit_tech_win, charedit_garmond9_white_font, charedit_schematic_component_labels, 0, -1, 7);
     }
 
     button_data.flags = TIG_BUTTON_MOMENTARY;
@@ -2465,7 +2567,7 @@ void charedit_refresh_tech_win(void)
         && charedit_mode != CHAREDIT_MODE_PASSIVE
         && (charedit_mode == CHAREDIT_MODE_CREATE
             || charedit_mode == CHAREDIT_MODE_3
-            || dword_64DEEC[charedit_selected_tech] < degree)) {
+            || charedit_initial_tech_degrees[charedit_selected_tech] < degree)) {
         tig_art_interface_id_create(648, 0, 0, 0, &(button_data.art_id));
         button_data.x = charedit_tech_degree_icons_x[degree - 1];
         button_data.y = charedit_tech_degree_icons_y[degree - 1];
@@ -2510,7 +2612,8 @@ bool charedit_create_spells_win(void)
     window_data.rect.height = art_frame_data.height;
     window_data.background_color = 0;
     window_data.message_filter = charedit_spells_win_message_filter;
-    hrp_apply(&(window_data.rect), GRAVITY_CENTER_HORIZONTAL | GRAVITY_CENTER_VERTICAL);
+    // MenuPosition: charedit_create_spells_win.
+    hrp_apply(&(window_data.rect), GRAVITY_CENTER_HORIZONTAL | hrp_menu_gravity());
 
     if (tig_window_create(&window_data, &charedit_spells_win) != TIG_OK) {
         return false;
@@ -2550,7 +2653,7 @@ bool charedit_create_spells_win(void)
         }
     }
 
-    tig_button_radio_group_create(COLLEGE_COUNT, button_handles, dword_64E024);
+    tig_button_radio_group_create(COLLEGE_COUNT, button_handles, charedit_college);
 
     spell_plus_bid = TIG_BUTTON_HANDLE_INVALID;
     spell_minus_bid = TIG_BUTTON_HANDLE_INVALID;
@@ -2559,7 +2662,7 @@ bool charedit_create_spells_win(void)
 }
 
 // 0x55CA70
-void sub_55CA70(int a1, int a2)
+void charedit_spell_icon_draw(int index, int college_level)
 {
     int art_num;
     tig_art_id_t art_id;
@@ -2571,7 +2674,7 @@ void sub_55CA70(int a1, int a2)
     TigPaletteModifyInfo palette_modify_info;
     TigPalette* tmp_palette;
 
-    art_num = spell_icon(a1 + 5 * dword_64E024);
+    art_num = spell_icon(index + 5 * charedit_college);
     if (art_num != -1) {
         tig_art_interface_id_create(art_num, 0, 0, 0, &art_id);
         tig_art_frame_data(art_id, &art_frame_data);
@@ -2584,7 +2687,7 @@ void sub_55CA70(int a1, int a2)
         art_blit_info.art_id = art_id;
         art_blit_info.src_rect = &src_rect;
 
-        if (a1 < a2) {
+        if (index < college_level) {
             art_blit_info.flags = 0;
             tmp_palette = NULL;
         } else {
@@ -2600,8 +2703,8 @@ void sub_55CA70(int a1, int a2)
             art_blit_info.palette = tmp_palette;
         }
 
-        dst_rect.x = dword_5C8FF8[a1] - 503;
-        dst_rect.y = dword_5C900C[a1] - 104;
+        dst_rect.x = charedit_spell_row_x[index] - 503;
+        dst_rect.y = charedit_spell_row_y[index] - 104;
         dst_rect.width = art_frame_data.width;
         dst_rect.height = art_frame_data.height;
 
@@ -2657,44 +2760,44 @@ void charedit_refresh_spells_win(void)
     spell_minus_bid = TIG_BUTTON_HANDLE_INVALID;
 
     for (index = 0; index < 5; index++) {
-        if (stru_5C8DC8[index].button_handle != TIG_BUTTON_HANDLE_INVALID) {
-            tig_button_destroy(stru_5C8DC8[index].button_handle);
+        if (charedit_spell_hover_areas[index].button_handle != TIG_BUTTON_HANDLE_INVALID) {
+            tig_button_destroy(charedit_spell_hover_areas[index].button_handle);
         }
     }
 
     tig_window_blit_art(charedit_spells_win, &art_blit_info);
 
-    cnt = spell_college_level_get(charedit_obj, dword_64E024);
+    cnt = spell_college_level_get(charedit_obj, charedit_college);
 
-    // TODO: Refactor v1.
+    // NOTE: Verified against 0x55CBC0 - original does `v1 = cnt; if (v1 < 5) v1++;`; transcription faithful.
     v1 = cnt;
     if (v1 < 5) {
         v1++;
     }
 
     for (index = 0; index < 5; index++) {
-        sub_55CA70(index, cnt);
+        charedit_spell_icon_draw(index, cnt);
     }
 
     for (index = 0; index < 5; index++) {
-        spells[index] = index + 5 * dword_64E024;
+        spells[index] = index + 5 * charedit_college;
         charedit_spell_title_labels[index].str = spell_name(spells[index]);
     }
 
     if (v1 > cnt) {
         if (cnt > 0) {
-            sub_55B880(charedit_spells_win, charedit_morph15_white_font, &(charedit_spell_title_labels[0]), NULL, -1, cnt);
+            charedit_draw_text_rows(charedit_spells_win, charedit_morph15_white_font, &(charedit_spell_title_labels[0]), NULL, -1, cnt);
         }
 
-        sub_55B880(charedit_spells_win,
+        charedit_draw_text_rows(charedit_spells_win,
             charedit_mode == CHAREDIT_MODE_PASSIVE ? charedit_morph15_gray_font : charedit_morph15_yellow_font,
             &charedit_spell_title_labels[cnt], NULL, -1, 1);
 
         if (cnt + 1 < 5) {
-            sub_55B880(charedit_spells_win, charedit_morph15_gray_font, &(charedit_spell_title_labels[cnt + 1]), NULL, -1, 4 - cnt);
+            charedit_draw_text_rows(charedit_spells_win, charedit_morph15_gray_font, &(charedit_spell_title_labels[cnt + 1]), NULL, -1, 4 - cnt);
         }
     } else {
-        sub_55B880(charedit_spells_win, charedit_morph15_white_font, &(charedit_spell_title_labels[0]), 0, -1, 5);
+        charedit_draw_text_rows(charedit_spells_win, charedit_morph15_white_font, &(charedit_spell_title_labels[0]), 0, -1, 5);
     }
 
     for (index = 0; index < 5; index++) {
@@ -2707,18 +2810,18 @@ void charedit_refresh_spells_win(void)
 
     if (v1 > cnt) {
         if (cnt > 0) {
-            sub_55B880(charedit_spells_win, charedit_pork12_white_font, &(charedit_spell_minimum_level_labels[0]), 0, -1, cnt);
+            charedit_draw_text_rows(charedit_spells_win, charedit_pork12_white_font, &(charedit_spell_minimum_level_labels[0]), 0, -1, cnt);
         }
 
-        sub_55B880(charedit_spells_win,
+        charedit_draw_text_rows(charedit_spells_win,
             charedit_mode == CHAREDIT_MODE_PASSIVE ? charedit_pork12_gray_font : charedit_pork12_yellow_font,
             &(charedit_spell_minimum_level_labels[cnt]), NULL, -1, 1);
 
         if (cnt + 1 < 5) {
-            sub_55B880(charedit_spells_win, charedit_pork12_gray_font, &(charedit_spell_minimum_level_labels[cnt + 1]), NULL, -1, 4 - cnt);
+            charedit_draw_text_rows(charedit_spells_win, charedit_pork12_gray_font, &(charedit_spell_minimum_level_labels[cnt + 1]), NULL, -1, 4 - cnt);
         }
     } else {
-        sub_55B880(charedit_spells_win, charedit_pork12_white_font, &(charedit_spell_minimum_level_labels[0]), 0, -1, 5);
+        charedit_draw_text_rows(charedit_spells_win, charedit_pork12_white_font, &(charedit_spell_minimum_level_labels[0]), 0, -1, 5);
     }
 
     button_data.flags = TIG_BUTTON_MOMENTARY;
@@ -2731,8 +2834,8 @@ void charedit_refresh_spells_win(void)
     if (v1 > cnt) {
         if (charedit_mode != CHAREDIT_MODE_PASSIVE) {
             tig_art_interface_id_create(647, 0, 0, 0, &(button_data.art_id));
-            button_data.x = dword_5C8FF8[v1 - 1] - 503;
-            button_data.y = dword_5C900C[v1 - 1] - 104;
+            button_data.x = charedit_spell_row_x[v1 - 1] - 503;
+            button_data.y = charedit_spell_row_y[v1 - 1] - 104;
 
             rc = tig_button_create(&button_data, &spell_plus_bid);
             if (rc != TIG_OK) {
@@ -2745,10 +2848,10 @@ void charedit_refresh_spells_win(void)
         && charedit_mode != CHAREDIT_MODE_PASSIVE
         && (charedit_mode == CHAREDIT_MODE_CREATE
             || charedit_mode == CHAREDIT_MODE_3
-            || dword_64D364[dword_64E024] < cnt)) {
+            || charedit_initial_college_levels[charedit_college] < cnt)) {
         tig_art_interface_id_create(648, 0, 0, 0, &(button_data.art_id));
-        button_data.x = dword_5C8FF8[cnt - 1] - 503;
-        button_data.y = dword_5C900C[cnt - 1] - 104;
+        button_data.x = charedit_spell_row_x[cnt - 1] - 503;
+        button_data.y = charedit_spell_row_y[cnt - 1] - 104;
 
         rc = tig_button_create(&button_data, &spell_minus_bid);
         if (rc != TIG_OK) {
@@ -2763,12 +2866,12 @@ void charedit_refresh_spells_win(void)
     button_data.art_id = TIG_ART_ID_INVALID;
 
     for (index = 0; index < 5; index++) {
-        button_data.x = stru_5C8DC8[index].x - 503;
-        button_data.y = stru_5C8DC8[index].y - 63;
-        button_data.width = stru_5C8DC8[index].width;
-        button_data.height = stru_5C8DC8[index].height;
+        button_data.x = charedit_spell_hover_areas[index].x - 503;
+        button_data.y = charedit_spell_hover_areas[index].y - 63;
+        button_data.width = charedit_spell_hover_areas[index].width;
+        button_data.height = charedit_spell_hover_areas[index].height;
 
-        rc = tig_button_create(&button_data, &(stru_5C8DC8[index].button_handle));
+        rc = tig_button_create(&button_data, &(charedit_spell_hover_areas[index].button_handle));
         if (rc != TIG_OK) {
             tig_debug_printf("spells_print_all: ERROR: failed to create Hover Help Spell Start: %d!\n", rc);
         }
@@ -2797,7 +2900,8 @@ bool charedit_scheme_win_create(void)
     window_data.rect.height = art_frame_data.height;
     window_data.background_color = 0;
     window_data.message_filter = charedit_scheme_win_message_filter;
-    hrp_apply(&(window_data.rect), GRAVITY_CENTER_HORIZONTAL | GRAVITY_CENTER_VERTICAL);
+    // MenuPosition: charedit_scheme_win_create.
+    hrp_apply(&(window_data.rect), GRAVITY_CENTER_HORIZONTAL | hrp_menu_gravity());
 
     if (tig_window_create(&window_data, &charedit_scheme_win) != TIG_OK) {
         return false;
@@ -2835,11 +2939,11 @@ bool charedit_scheme_win_create(void)
     button_data.art_id = TIG_ART_ID_INVALID;
 
     for (index = 0; index < 15; index++) {
-        button_data.x = stru_5C8E50[index].x - 503;
-        button_data.y = stru_5C8E50[index].y - 104;
+        button_data.x = charedit_scheme_list_labels[index].x - 503;
+        button_data.y = charedit_scheme_list_labels[index].y - 104;
         button_data.width = 160;
         button_data.height = 16;
-        tig_button_create(&button_data, &(dword_64C7E8[index]));
+        tig_button_create(&button_data, &(charedit_scheme_row_buttons[index]));
     }
 
     return true;
@@ -2869,7 +2973,7 @@ void charedit_scheme_win_refresh(void)
     art_blit_info.dst_rect = &rect;
     tig_window_blit_art(charedit_scheme_win, &art_blit_info);
 
-    stru_5C8E40.str = auto_level_scheme_name(auto_level_scheme_get(charedit_obj));
+    charedit_scheme_name_label.str = auto_level_scheme_name(auto_level_scheme_get(charedit_obj));
 
     cnt = charedit_num_schemes;
     if (cnt >= 15) {
@@ -2877,11 +2981,11 @@ void charedit_scheme_win_refresh(void)
     }
 
     for (index = 0; index < cnt; index++) {
-        stru_5C8E50[index].str = charedit_scheme_names[charedit_top_scheme_index + index];
+        charedit_scheme_list_labels[index].str = charedit_scheme_names[charedit_top_scheme_index + index];
     }
 
-    sub_55B880(charedit_scheme_win, charedit_flare12_blue_font, &stru_5C8E40, NULL, -1, 1);
-    sub_55B880(charedit_scheme_win, charedit_flare12_white_font, &(stru_5C8E50[0]), NULL, -1, cnt);
+    charedit_draw_text_rows(charedit_scheme_win, charedit_flare12_blue_font, &charedit_scheme_name_label, NULL, -1, 1);
+    charedit_draw_text_rows(charedit_scheme_win, charedit_flare12_white_font, &(charedit_scheme_list_labels[0]), NULL, -1, cnt);
 
     scrollbar_ui_control_redraw(charedit_scheme_scrollbar);
 }
@@ -2909,7 +3013,7 @@ bool charedit_skills_win_message_filter(TigMessage* msg)
 
             for (index = 0; index < CHAREDIT_SKILLS_PER_GROUP; index++) {
                 if (msg->data.button.button_handle == charedit_skills_hover_areas[index].button_handle) {
-                    charedit_skills_hint = 4 * dword_64E020 + 1000 + index;
+                    charedit_skills_hint = 4 * charedit_skill_group + 1000 + index;
                     return true;
                 }
             }
@@ -2968,7 +3072,7 @@ bool charedit_skills_win_message_filter(TigMessage* msg)
                     // FIX: Original code has mess with plus/minus buttons, but
                     // it does not affect outcome as both plus/minus buttons
                     // refer to the same skills.
-                    if (basic_skill_points_get(charedit_obj, charedit_skills_minus_buttons[index].art_num) == dword_64C7B8[charedit_skills_minus_buttons[index].art_num]) {
+                    if (basic_skill_points_get(charedit_obj, charedit_skills_minus_buttons[index].art_num) == charedit_initial_basic_skill_points[charedit_skills_minus_buttons[index].art_num]) {
                         charedit_error_msg.str = charedit_errors[CHAREDIT_ERR_SKILL_AT_ACCEPTED_LEVEL];
                         intgame_message_window_display_msg(&charedit_error_msg);
                     } else {
@@ -2981,7 +3085,7 @@ bool charedit_skills_win_message_filter(TigMessage* msg)
 
             for (index = 0; index < CHAREDIT_SKILL_GROUP_COUNT; index++) {
                 if (msg->data.button.button_handle == charedit_skill_group_buttons[index].button_handle) {
-                    sub_55BD10(index);
+                    charedit_skill_group_set(index);
                     return true;
                 }
             }
@@ -2992,11 +3096,11 @@ bool charedit_skills_win_message_filter(TigMessage* msg)
         break;
     }
 
-    return sub_55D6F0(msg);
+    return charedit_skills_win_tech_filter(msg);
 }
 
 // 0x55D6F0
-bool sub_55D6F0(TigMessage* msg)
+bool charedit_skills_win_tech_filter(TigMessage* msg)
 {
     int index;
 
@@ -3044,7 +3148,7 @@ bool sub_55D6F0(TigMessage* msg)
                 }
 
                 if (msg->data.button.button_handle == charedit_skills_minus_buttons[BASIC_SKILL_COUNT + index].button_handle) {
-                    if (tech_skill_points_get(charedit_obj, charedit_skills_minus_buttons[BASIC_SKILL_COUNT + index].art_num) == dword_64C82C[charedit_skills_minus_buttons[BASIC_SKILL_COUNT + index].art_num]) {
+                    if (tech_skill_points_get(charedit_obj, charedit_skills_minus_buttons[BASIC_SKILL_COUNT + index].art_num) == charedit_initial_tech_skill_points[charedit_skills_minus_buttons[BASIC_SKILL_COUNT + index].art_num]) {
                         charedit_error_msg.str = charedit_errors[CHAREDIT_ERR_SKILL_AT_ACCEPTED_LEVEL];
                         intgame_message_window_display_msg(&charedit_error_msg);
                     } else {
@@ -3164,6 +3268,10 @@ bool charedit_tech_win_message_filter(TigMessage* msg)
             if (msg->data.button.button_handle == charedit_dec_tech_degree_btn) {
                 // TODO: Missing check for accepted level, check.
                 tech_ui_dec_degree(charedit_obj, charedit_selected_tech);
+                // FIX (porting bug #234): the press is consumed (0x55DC2F
+                // `mov eax,1` after tech_ui_dec_degree), as the increment is;
+                // CE passed it on to the windows below.
+                return true;
             }
         }
 
@@ -3197,19 +3305,19 @@ bool charedit_spells_win_message_filter(TigMessage* msg)
             }
 
             for (index = 0; index < 5; index++) {
-                if (msg->data.button.button_handle == stru_5C8DC8[index].button_handle) {
-                    charedit_spells_hint = 2000 + 5 * dword_64E024 + index;
+                if (msg->data.button.button_handle == charedit_spell_hover_areas[index].button_handle) {
+                    charedit_spells_hint = 2000 + 5 * charedit_college + index;
                     return true;
                 }
             }
 
             if (msg->data.button.button_handle == spell_plus_bid) {
-                charedit_spells_hint = spell_college_level_get(charedit_obj, dword_64E024) + 5 * (dword_64E024 + 400);
+                charedit_spells_hint = spell_college_level_get(charedit_obj, charedit_college) + 5 * (charedit_college + 400);
                 return true;
             }
 
             if (msg->data.button.button_handle == spell_minus_bid) {
-                charedit_spells_hint = spell_college_level_get(charedit_obj, dword_64E024) - 1 + 5 * (dword_64E024 + 400);
+                charedit_spells_hint = spell_college_level_get(charedit_obj, charedit_college) - 1 + 5 * (charedit_college + 400);
                 return true;
             }
 
@@ -3226,7 +3334,7 @@ bool charedit_spells_win_message_filter(TigMessage* msg)
             }
 
             for (index = 0; index < 5; index++) {
-                if (msg->data.button.button_handle == stru_5C8DC8[index].button_handle) {
+                if (msg->data.button.button_handle == charedit_spell_hover_areas[index].button_handle) {
                     charedit_spells_hint = -1;
                     intgame_message_window_clear();
                     return true;
@@ -3251,8 +3359,8 @@ bool charedit_spells_win_message_filter(TigMessage* msg)
         if (msg->data.button.state == TIG_BUTTON_STATE_PRESSED) {
             for (index = 0; index < COLLEGE_COUNT; index++) {
                 if (msg->data.button.button_handle == charedit_college_buttons[index].button_handle) {
-                    if (dword_64E024 != index) {
-                        dword_64E024 = index;
+                    if (charedit_college != index) {
+                        charedit_college = index;
                         charedit_refresh_spells_win();
                     }
 
@@ -3261,18 +3369,18 @@ bool charedit_spells_win_message_filter(TigMessage* msg)
             }
 
             if (msg->data.button.button_handle == spell_plus_bid) {
-                v1 = spell_college_level_get(charedit_obj, dword_64E024);
-                spell_ui_add(charedit_obj, 5 * dword_64E024 + v1);
+                v1 = spell_college_level_get(charedit_obj, charedit_college);
+                spell_ui_add(charedit_obj, 5 * charedit_college + v1);
                 return true;
             }
 
             if (msg->data.button.button_handle == spell_minus_bid) {
-                v1 = spell_college_level_get(charedit_obj, dword_64E024);
-                if (v1 == dword_64D364[dword_64E024]) {
+                v1 = spell_college_level_get(charedit_obj, charedit_college);
+                if (v1 == charedit_initial_college_levels[charedit_college]) {
                     charedit_error_msg.str = charedit_errors[CHAREDIT_ERR_SPELL_AT_ACCEPTED_LEVEL];
                     intgame_message_window_display_msg(&charedit_error_msg);
                 } else {
-                    spell_ui_remove(charedit_obj, 5 * dword_64E024 + v1 - 1);
+                    spell_ui_remove(charedit_obj, 5 * charedit_college + v1 - 1);
                 }
                 return true;
             }
@@ -3294,9 +3402,9 @@ bool charedit_scheme_win_message_filter(TigMessage* msg)
     if (msg->type == TIG_MESSAGE_BUTTON) {
         if (msg->data.button.state == TIG_BUTTON_STATE_MOUSE_INSIDE) {
             for (index = 0; index < 15; index++) {
-                if (msg->data.button.button_handle == dword_64C7E8[index]) {
+                if (msg->data.button.button_handle == charedit_scheme_row_buttons[index]) {
                     if (index < charedit_num_schemes) {
-                        sub_55B880(charedit_scheme_win, charedit_flare12_blue_font, &stru_5C8E50[index], NULL, -1, 1);
+                        charedit_draw_text_rows(charedit_scheme_win, charedit_flare12_blue_font, &charedit_scheme_list_labels[index], NULL, -1, 1);
                     }
 
                     return true;
@@ -3308,9 +3416,9 @@ bool charedit_scheme_win_message_filter(TigMessage* msg)
 
         if (msg->data.button.state == TIG_BUTTON_STATE_MOUSE_OUTSIDE) {
             for (index = 0; index < 15; index++) {
-                if (msg->data.button.button_handle == dword_64C7E8[index]) {
+                if (msg->data.button.button_handle == charedit_scheme_row_buttons[index]) {
                     if (index < charedit_num_schemes) {
-                        sub_55B880(charedit_scheme_win, charedit_flare12_white_font, &stru_5C8E50[index], NULL, -1, 1);
+                        charedit_draw_text_rows(charedit_scheme_win, charedit_flare12_white_font, &charedit_scheme_list_labels[index], NULL, -1, 1);
                     }
 
                     return true;
@@ -3322,7 +3430,7 @@ bool charedit_scheme_win_message_filter(TigMessage* msg)
 
         if (msg->data.button.state == TIG_BUTTON_STATE_PRESSED) {
             for (index = 0; index < 15; index++) {
-                if (msg->data.button.button_handle == dword_64C7E8[index]) {
+                if (msg->data.button.button_handle == charedit_scheme_row_buttons[index]) {
                     if (index < charedit_num_schemes) {
                         auto_level_scheme_set(charedit_obj, charedit_scheme_ids[index + charedit_top_scheme_index]);
                         charedit_scheme_win_refresh();
@@ -3332,7 +3440,7 @@ bool charedit_scheme_win_message_filter(TigMessage* msg)
                 }
             }
 
-            if (msg->data.button.button_handle == dword_64CDD8) {
+            if (msg->data.button.button_handle == charedit_scheme_scroll_up_btn) {
                 if (charedit_top_scheme_index > 0) {
                     charedit_top_scheme_index--;
                     charedit_scheme_win_refresh();
@@ -3341,7 +3449,7 @@ bool charedit_scheme_win_message_filter(TigMessage* msg)
                 return true;
             }
 
-            if (msg->data.button.button_handle == dword_64D3AC) {
+            if (msg->data.button.button_handle == charedit_scheme_scroll_down_btn) {
                 if (charedit_top_scheme_index < charedit_num_schemes - 15) {
                     charedit_top_scheme_index++;
                     charedit_scheme_win_refresh();
@@ -3376,7 +3484,7 @@ bool charedit_labels_init(void)
     for (index = 0; index < 9; index++) {
         mes_file_entry.num = num++;
         mes_get_msg(charedit_mes_file, &mes_file_entry);
-        stru_5C8150[index].str = mes_file_entry.str;
+        charedit_basic_info_labels[index].str = mes_file_entry.str;
     }
 
     // Skip "Base" and "Adj."
@@ -3390,11 +3498,11 @@ bool charedit_labels_init(void)
 
     for (index = 0; index < 13; index++) {
         if (index < 8) {
-            stru_5C81E0[index].str = stat_name(stru_5C81E0[index].value);
+            charedit_secondary_stat_labels[index].str = stat_name(charedit_secondary_stat_labels[index].value);
         } else {
             mes_file_entry.num = num++;
             mes_get_msg(charedit_mes_file, &mes_file_entry);
-            stru_5C81E0[index].str = mes_file_entry.str;
+            charedit_secondary_stat_labels[index].str = mes_file_entry.str;
         }
     }
 
@@ -3425,19 +3533,19 @@ bool charedit_labels_init(void)
     charedit_minimum_level_str = mes_file_entry.str;
 
     for (index = 0; index < BASIC_SKILL_COUNT; index++) {
-        stru_5C82F0[index].str = basic_skill_name(index);
+        charedit_skill_labels[index].str = basic_skill_name(index);
     }
 
     for (index = 0; index < TECH_SKILL_COUNT; index++) {
-        stru_5C82F0[BASIC_SKILL_COUNT + index].str = tech_skill_name(index);
+        charedit_skill_labels[BASIC_SKILL_COUNT + index].str = tech_skill_name(index);
     }
 
     for (index = 0; index < TRAINING_COUNT; index++) {
-        dword_64CA74[index] = training_name(index);
+        charedit_training_names[index] = training_name(index);
     }
 
     for (index = 0; index < 4; index++) {
-        stru_5C83F0[index].str = stru_5C8150[0].str;
+        stru_5C83F0[index].str = charedit_basic_info_labels[0].str;
     }
 
     font_desc.flags = 0;
@@ -3671,20 +3779,20 @@ void charedit_refresh_alignment_aptitude_bars(void)
 
     tig_art_interface_id_create(22, 0, 0, 0, &(art_blit_info.art_id));
 
-    art_blit_info.src_rect = &stru_5C8970;
-    art_blit_info.dst_rect = &stru_5C8970;
+    art_blit_info.src_rect = &charedit_aptitude_top_bg_rect;
+    art_blit_info.dst_rect = &charedit_aptitude_top_bg_rect;
     art_blit_info.flags = 0;
     tig_window_blit_art(charedit_window_handle, &art_blit_info);
 
-    art_blit_info.src_rect = &stru_5C8980;
-    art_blit_info.dst_rect = &stru_5C8980;
+    art_blit_info.src_rect = &charedit_aptitude_bottom_bg_rect;
+    art_blit_info.dst_rect = &charedit_aptitude_bottom_bg_rect;
     tig_window_blit_art(charedit_window_handle, &art_blit_info);
 
-    sub_55B880(charedit_window_handle, charedit_cloister18_white_font, stru_5C8940, labels, -1, 3);
+    charedit_draw_text_rows(charedit_window_handle, charedit_cloister18_white_font, charedit_alignment_aptitude_labels, labels, -1, 3);
 }
 
 // 0x55EFB0
-void sub_55EFB0(void)
+void charedit_scheme_scrollbar_destroy(void)
 {
     if (charedit_scheme_scrollbar_initialized) {
         scrollbar_ui_control_destroy(charedit_scheme_scrollbar);
@@ -3693,13 +3801,16 @@ void sub_55EFB0(void)
 }
 
 // 0x55EFE0
-void sub_55EFE0(void)
+// NOTE: In the original this entry is a bare `jmp 0x55EFF0` compiled as
+// its own function; the tab switch handler calls it when entering the scheme
+// tab.
+void charedit_scheme_scrollbar_ensure(void)
 {
-    sub_55EFF0();
+    charedit_scheme_scrollbar_create();
 }
 
 // 0x55EFF0
-void sub_55EFF0(void)
+void charedit_scheme_scrollbar_create(void)
 {
     ScrollbarUiControlInfo sb;
 
@@ -3719,9 +3830,9 @@ void sub_55EFF0(void)
         } else {
             sb.max_value = 0;
         }
-        sb.scrollbar_rect = stru_5C8F40;
+        sb.scrollbar_rect = charedit_scheme_scrollbar_rect;
         sb.min_value = 0;
-        sb.content_rect.width = stru_5C8F40.width + 160;
+        sb.content_rect.width = charedit_scheme_scrollbar_rect.width + 160;
         sb.content_rect.x = 23;
         sb.content_rect.y = 66;
         sb.content_rect.height = 240;
@@ -3734,9 +3845,12 @@ void sub_55EFF0(void)
 }
 
 // 0x55F0D0
-void sub_55F0D0(void)
+// NOTE: In the original this entry is a bare `jmp 0x55EFB0` compiled as
+// its own function; the tab switch handler calls it when leaving the scheme
+// tab.
+void charedit_scheme_scrollbar_release(void)
 {
-    sub_55EFB0();
+    charedit_scheme_scrollbar_destroy();
 }
 
 // 0x55F0E0
@@ -3744,7 +3858,7 @@ void charedit_scheme_scrollbar_value_changed(int value)
 {
     if (charedit_scheme_scrollbar_initialized) {
         charedit_top_scheme_index = value;
-        if (dword_64E01C == 3) {
+        if (charedit_tab == 3) {
             charedit_scheme_win_refresh();
         }
     }
@@ -3880,7 +3994,10 @@ void charedit_error_skill_is_zero(void)
 // 0x55F340
 void charedit_error_skill_at_min(void)
 {
-    if (charedit_created) {
+    // FIX (porting bug #235): the message shows while the editor is open
+    // (0x55F347 `je` past it when it is not), as charedit_error_skill_is_zero
+    // has it; CE had the test inverted.
+    if (!charedit_created) {
         return;
     }
 

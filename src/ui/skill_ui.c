@@ -1,8 +1,10 @@
 #include "ui/skill_ui.h"
 
 #include "game/anim.h"
+#include "game/combat.h"
 #include "game/critter.h"
 #include "game/dialog.h"
+#include "game/feature.h"
 #include "game/mes.h"
 #include "game/obj.h"
 #include "game/player.h"
@@ -11,6 +13,7 @@
 #include "game/stat.h"
 #include "game/target.h"
 #include "game/tf.h"
+#include "game/uap.h"
 #include "ui/charedit_ui.h"
 #include "ui/dialog_ui.h"
 #include "ui/intgame.h"
@@ -19,14 +22,14 @@
 
 #define FOUR 4
 
-static bool sub_57A5E0(int64_t obj);
-static void sub_57A620(SkillInvocation* skill_invocation);
-static void sub_57A6B0(SkillInvocation* skill_invocation);
-static bool sub_57A710(int64_t a1, int64_t a2);
-static bool sub_57A770(int64_t source_obj, int64_t target_obj, bool success);
+static bool skill_ui_is_pickpocket_immune(int64_t obj);
+static void skill_ui_delegate_to_follower(SkillInvocation* skill_invocation);
+static void skill_ui_run_invocation(SkillInvocation* skill_invocation);
+static bool skill_ui_open_steal_loot(int64_t a1, int64_t a2);
+static bool skill_ui_success_fail_msg_field_0(int64_t source_obj, int64_t target_obj, bool success);
 static bool skill_ui_steal_item(int64_t source_obj, int64_t target_obj, int64_t item_obj, bool success);
 static bool skill_ui_plant_item(int64_t source_obj, int64_t target_obj, int64_t item_obj, bool success);
-static bool sub_57A990(int64_t source_obj, int64_t target_obj, bool success);
+static bool skill_ui_success_fail_msg_field_C(int64_t source_obj, int64_t target_obj, bool success);
 static bool skill_ui_disarm_trap(int64_t source_obj, int64_t target_obj, bool success);
 static bool skill_ui_repair(int64_t source_obj, int64_t target_obj, bool success);
 static bool skill_ui_no_repair(int64_t source_obj, int64_t target_obj, bool success);
@@ -34,7 +37,7 @@ static bool skill_ui_lock(int64_t source_obj, int64_t target_obj, bool success);
 static bool skill_ui_no_lock(int64_t source_obj);
 
 // 0x5CB220
-static int dword_5CB220[FOUR] = {
+static int skill_ui_button_art_nums[FOUR] = {
     279,
     280,
     282,
@@ -42,7 +45,7 @@ static int dword_5CB220[FOUR] = {
 };
 
 // 0x5CB230
-static int dword_5CB230[FOUR] = {
+static int skill_ui_icon_art_nums[FOUR] = {
     279,
     280,
     282,
@@ -50,7 +53,7 @@ static int dword_5CB230[FOUR] = {
 };
 
 // 0x5CB240
-static int dword_5CB240[FOUR] = {
+static int skill_ui_skills[FOUR] = {
     SKILL_PROWLING,
     SKILL_PICK_POCKET,
     SKILL_DISARM_TRAPS,
@@ -58,7 +61,7 @@ static int dword_5CB240[FOUR] = {
 };
 
 // 0x5CB250
-static uint64_t qword_5CB250[FOUR] = {
+static uint64_t skill_ui_target_flags[FOUR] = {
     TGT_SELF,
     TGT_OBJ_NO_ST_CRITTER_ANIMAL | TGT_OBJ_T_CRITTER | TGT_OBJECT,
     TGT_TILE | TGT_OBJECT,
@@ -66,16 +69,16 @@ static uint64_t qword_5CB250[FOUR] = {
 };
 
 // 0x5CB270
-static int dword_5CB270 = -1;
+static int skill_ui_current_type = -1;
 
 // 0x683478
-static char* dword_683478[FOUR];
+static char* skill_ui_names[FOUR];
 
 // 0x683488
 static mes_file_handle_t skill_ui_mes_file;
 
 // 0x683490
-static int64_t qword_683490;
+static int64_t skill_ui_current_obj;
 
 // 0x579E80
 bool skill_ui_init(GameInitInfo* init_info)
@@ -86,10 +89,10 @@ bool skill_ui_init(GameInitInfo* init_info)
 
     (void)init_info;
 
-    callbacks.field_0 = sub_57A770;
+    callbacks.field_0 = skill_ui_success_fail_msg_field_0;
     callbacks.steal_item_func = skill_ui_steal_item;
     callbacks.plant_item_output = skill_ui_plant_item;
-    callbacks.field_C = sub_57A990;
+    callbacks.field_C = skill_ui_success_fail_msg_field_C;
     callbacks.disarm_trap_func = skill_ui_disarm_trap;
     callbacks.repair_func = skill_ui_repair;
     callbacks.no_repair_func = skill_ui_no_repair;
@@ -104,7 +107,7 @@ bool skill_ui_init(GameInitInfo* init_info)
     for (index = 0; index < FOUR; index++) {
         mes_file_entry.num = 100 + index;
         mes_get_msg(skill_ui_mes_file, &mes_file_entry);
-        dword_683478[index] = mes_file_entry.str;
+        skill_ui_names[index] = mes_file_entry.str;
     }
 
     return true;
@@ -113,7 +116,7 @@ bool skill_ui_init(GameInitInfo* init_info)
 // 0x579F30
 void skill_ui_reset(void)
 {
-    qword_683490 = OBJ_HANDLE_NULL;
+    skill_ui_current_obj = OBJ_HANDLE_NULL;
 }
 
 // 0x579F40
@@ -123,25 +126,28 @@ void skill_ui_exit(void)
 }
 
 // 0x579F50
-int sub_579F50(int index)
+int skill_ui_button_art_num(int index)
 {
-    return index >= 0 && index < FOUR ? dword_5CB220[index] : dword_5CB220[0];
+    return index >= 0 && index < FOUR ? skill_ui_button_art_nums[index] : skill_ui_button_art_nums[0];
 }
 
 // 0x579F70
-int sub_579F70(int index)
+int skill_ui_icon_art_num(int index)
 {
-    return index >= 0 && index < FOUR ? dword_5CB230[index] : dword_5CB230[0];
+    return index >= 0 && index < FOUR ? skill_ui_icon_art_nums[index] : skill_ui_icon_art_nums[0];
 }
 
 // 0x579F90
-int sub_579F90(void)
+int skill_ui_current_type_get(void)
 {
-    return dword_5CB270;
+    return skill_ui_current_type;
 }
 
+// Entry point from the skill buttons and hotkeyed skills: remembers obj/type,
+// cancels an active skill mode, and starts the skill UI or preprocessing.
+//
 // 0x579FA0
-void sub_579FA0(int64_t obj, int type)
+void skill_ui_begin(int64_t obj, int type)
 {
     int64_t pc_obj;
 
@@ -151,21 +157,30 @@ void sub_579FA0(int64_t obj, int type)
             || critter_is_unconscious(pc_obj)) {
             return;
         }
+    }
 
-        if (critter_is_dead(obj)
-            || critter_is_unconscious(obj)) {
-            return;
-        }
+    // FIX (porting bug #98): the actor itself is tested whoever it is. The
+    // original checks `obj` after the PC block, unconditionally
+    // (0x579FE8-0x57A006); CE nested it inside `pc_obj != obj`, so for the
+    // player - every skill button - an unconscious PC could still start a
+    // skill.
+    if (critter_is_dead(obj)
+        || critter_is_unconscious(obj)) {
+        return;
     }
 
     if (intgame_mode_get() == INTGAME_MODE_SKILL) {
         skill_ui_cancel();
     }
 
-    qword_683490 = obj;
-    dword_5CB270 = type;
+    skill_ui_current_obj = obj;
+    skill_ui_current_type = type;
 
-    if ((qword_5CB250[type] & 0x2000000) != 0
+    // The original also broadcasts a skill-mode Packet1E here when
+    // multiplayer_is_locked() is false. CE never reaches that branch:
+    // tig_net_is_active() is always 0, so multiplayer_is_locked() is always
+    // true. The branch is deliberately not transcribed.
+    if ((skill_ui_target_flags[type] & 0x2000000) != 0
         || intgame_mode_set(INTGAME_MODE_MAIN)) {
         skill_ui_preprocess(obj, type);
     }
@@ -179,14 +194,38 @@ void skill_ui_preprocess(int64_t obj, int type)
     SkillInvocation skill_invocation;
 
     is_pc = player_is_local_pc_obj(obj);
-    qword_683490 = obj;
-    dword_5CB270 = type;
+    skill_ui_current_obj = obj;
+    skill_ui_current_type = type;
 
-    tgt = qword_5CB250[type];
+    tgt = skill_ui_target_flags[type];
     skill_invocation_init(&skill_invocation);
 
     switch (type) {
     case 0:
+        // CE (`prowl in combat master only`; zsogg, 2026-10-12): the manual's
+        // Master perk - only a master prowler starts prowling in combat mode.
+        // One already prowling when the fight starts keeps prowling.
+        if (feature_enabled(FEATURE_PROWL_IN_COMBAT_MASTER_ONLY)
+            && !critter_is_concealed(obj)
+            && combat_critter_is_combat_mode_active(obj)
+            && basic_skill_training_get(obj, BASIC_SKILL_PROWLING) < TRAINING_MASTER) {
+            tf_add(obj, TF_TYPE_WHITE, "Only a master prowler hides in a fight");
+            // CE (card MI1, IN-3): a refused press leaves no command a replay
+            // could record, so the log says it happened.
+            tig_debug_printf("Prowl: refused: not a master prowler, in combat mode\n");
+            break;
+        }
+        // CE (`prowl in combat costs ap`; zsogg, 2026-10-28): starting to prowl
+        // in combat mode costs AP, so a backstabber cannot hide again between
+        // strikes for nothing. Turn-based only: the call charges nothing
+        // outside it.
+        if (feature_enabled(FEATURE_PROWL_IN_COMBAT_COSTS_AP)
+            && !critter_is_concealed(obj)
+            && combat_critter_is_combat_mode_active(obj)
+            && !combat_consume_action_points(obj, COMBAT_PROWL_COST)) {
+            tig_debug_printf("Prowl: refused: %d AP to prowl in combat mode\n", COMBAT_PROWL_COST);
+            break;
+        }
         critter_set_concealed(obj, !critter_is_concealed(obj));
         break;
     case 1:
@@ -217,7 +256,7 @@ void skill_ui_preprocess(int64_t obj, int type)
 void skill_ui_cancel(void)
 {
     intgame_mode_set(INTGAME_MODE_MAIN);
-    qword_683490 = OBJ_HANDLE_NULL;
+    skill_ui_current_obj = OBJ_HANDLE_NULL;
 }
 
 // 0x57A1F0
@@ -227,9 +266,9 @@ void skill_ui_apply(TargetDescriptor* td)
 
     pc_obj = player_get_local_pc_obj();
 
-    if ((pc_obj == qword_683490 || !critter_is_unconscious(pc_obj))
-        && !critter_is_unconscious(qword_683490)) {
-        skill_ui_activate(td, qword_683490, dword_5CB270);
+    if ((pc_obj == skill_ui_current_obj || !critter_is_unconscious(pc_obj))
+        && !critter_is_unconscious(skill_ui_current_obj)) {
+        skill_ui_activate(td, skill_ui_current_obj, skill_ui_current_type);
     }
 }
 
@@ -247,7 +286,7 @@ void skill_ui_activate(TargetDescriptor* td, int64_t obj, int a3)
     }
 
     is_pc = player_is_local_pc_obj(obj);
-    skill = sub_57A6C0(a3, td);
+    skill = skill_ui_skill_for_action(a3, td);
 
     switch (skill) {
     case SKILL_PICK_POCKET:
@@ -259,7 +298,7 @@ void skill_ui_activate(TargetDescriptor* td, int64_t obj, int a3)
             spell_flags = obj_field_int32_get(obj, OBJ_F_SPELL_FLAGS);
 
             if ((obj_field_int32_get(td->obj, OBJ_F_SPELL_FLAGS) & OSF_STONED) == 0) {
-                if (sub_57A5E0(td->obj)) {
+                if (skill_ui_is_pickpocket_immune(td->obj)) {
                     if (player_is_local_pc_obj(obj)) {
                         mes_file_entry.num = 525; // "You cannot pickpocket this creature."
                         mes_get_msg(skill_ui_mes_file, &mes_file_entry);
@@ -268,11 +307,11 @@ void skill_ui_activate(TargetDescriptor* td, int64_t obj, int a3)
                 } else if (critter_is_dead(td->obj)) {
                     if (object_script_execute(obj, td->obj, obj, SAP_USE, 0)
                         && (spell_flags & OSF_POLYMORPHED) == 0
-                        && !sub_423300(td->obj, 0)) {
+                        && !anim_is_busy(td->obj, 0)) {
                         ui_show_inven_loot(obj, td->obj);
                     }
                 } else {
-                    sub_57A710(obj, td->obj);
+                    skill_ui_open_steal_loot(obj, td->obj);
                 }
             }
         }
@@ -280,24 +319,25 @@ void skill_ui_activate(TargetDescriptor* td, int64_t obj, int a3)
     case SKILL_REPAIR:
         if (!td->is_loc) {
             skill_invocation_init(&skill_invocation);
-            sub_4440E0(obj, &(skill_invocation.source));
-            sub_4440E0(td->obj, &(skill_invocation.target));
-            sub_4440E0(OBJ_HANDLE_NULL, &(skill_invocation.item));
+            object_ref_init(obj, &(skill_invocation.source));
+            object_ref_init(td->obj, &(skill_invocation.target));
+            object_ref_init(OBJ_HANDLE_NULL, &(skill_invocation.item));
             skill_invocation.flags = 0;
             skill_invocation.skill = SKILL_REPAIR;
-            sub_57A6B0(&skill_invocation);
+            skill_ui_run_invocation(&skill_invocation);
         }
         return;
     case SKILL_DISARM_TRAPS:
-        if (!td->is_loc && combat_consume_action_points(obj, 4)) {
+        // CE (real-time session C): the shared cost - the original's 4.
+        if (!td->is_loc && combat_consume_action_points(obj, combat_skill_cost(obj, SKILL_DISARM_TRAPS))) {
             skill_invocation_init(&skill_invocation);
-            sub_4440E0(obj, &(skill_invocation.source));
-            sub_4440E0(td->obj, &(skill_invocation.target));
-            sub_4440E0(OBJ_HANDLE_NULL, &(skill_invocation.item));
+            object_ref_init(obj, &(skill_invocation.source));
+            object_ref_init(td->obj, &(skill_invocation.target));
+            object_ref_init(OBJ_HANDLE_NULL, &(skill_invocation.item));
             skill_invocation.flags = SKILL_INVOCATION_0x04;
             skill_invocation.skill = SKILL_DISARM_TRAPS;
-            sub_57A620(&skill_invocation);
-            sub_57A6B0(&skill_invocation);
+            skill_ui_delegate_to_follower(&skill_invocation);
+            skill_ui_run_invocation(&skill_invocation);
         }
         return;
     default:
@@ -308,15 +348,21 @@ void skill_ui_activate(TargetDescriptor* td, int64_t obj, int a3)
     }
 }
 
+// Pickpocketing is refused for mechanical critters and for critters flagged
+// OCF2_NO_PICKPOCKET.
+//
 // 0x57A5E0
-bool sub_57A5E0(int64_t obj)
+bool skill_ui_is_pickpocket_immune(int64_t obj)
 {
     return (obj_field_int32_get(obj, OBJ_F_CRITTER_FLAGS2) & OCF2_NO_PICKPOCKET) != 0
         || (obj_field_int32_get(obj, OBJ_F_CRITTER_FLAGS) & OCF_MECHANICAL) != 0;
 }
 
+// Unless CTRL is held, let the best-qualified follower attempt the skill and
+// float the "let me handle it" line when ownership changes.
+//
 // 0x57A620
-void sub_57A620(SkillInvocation* skill_invocation)
+void skill_ui_delegate_to_follower(SkillInvocation* skill_invocation)
 {
     int64_t obj;
     char str[1000];
@@ -332,27 +378,42 @@ void sub_57A620(SkillInvocation* skill_invocation)
 }
 
 // 0x57A6A0
-int sub_57A6A0(int index)
+int skill_ui_skill(int index)
 {
-    return dword_5CB240[index];
+    return skill_ui_skills[index];
 }
 
 // 0x57A6B0
-void sub_57A6B0(SkillInvocation* skill_invocation)
+void skill_ui_run_invocation(SkillInvocation* skill_invocation)
 {
     skill_invocation_run(skill_invocation);
 }
 
 // 0x57A6C0
-int sub_57A6C0(int a1, TargetDescriptor* td)
+int skill_ui_skill_for_action(int a1, TargetDescriptor* td)
 {
     int v1;
     int complexity;
 
-    v1 = dword_5CB240[a1];
+    v1 = skill_ui_skills[a1];
     if (v1 == -1) {
         complexity = obj_field_int32_get(td->obj, OBJ_F_ITEM_MAGIC_TECH_COMPLEXITY);
-        if (a1 == 3 && complexity >= 20) {
+        // FIX: the original returns SKILL_REPAIR for complexity *below* 20,
+        // not at or above it. `cmp $0x14,%eax` then `mov $0xc,%eax` (which
+        // does not touch the flags) then `jl 0x57A6F8` at 0x57A6EC-0x57A6F4:
+        // the jump SKIPS the `mov %edi,%eax` that restores `v1`, so taking it
+        // - complexity < 20 - is what returns 12. CE had the comparison the
+        // other way round.
+        //
+        // NOT a numbered porting bug: the branch is dead as shipped. It runs
+        // only when `skill_ui_skills[a1]` is -1, and the original's table at
+        // 0x5CB240 holds {6, 5, 15, 12} - byte-identical to CE's - with the
+        // only two references to it in the whole image being the reads here
+        // and in `skill_ui_skill_get` (0x57A6A0). Corrected anyway, on the
+        // same reasoning as the blit stepping: unreachable as shipped,
+        // correct for whoever changes the table next, which in a modding
+        // toolkit is a live prospect.
+        if (a1 == 3 && complexity < 20) {
             v1 = SKILL_REPAIR;
         }
     }
@@ -361,13 +422,16 @@ int sub_57A6C0(int a1, TargetDescriptor* td)
 }
 
 // 0x57A700
-char* sub_57A700(int index)
+char* skill_ui_name(int index)
 {
-    return dword_683478[index];
+    return skill_ui_names[index];
 }
 
+// Opens the target inventory in steal mode for critters and loot mode for
+// containers/corpses.
+//
 // 0x57A710
-bool sub_57A710(int64_t pc_obj, int64_t target_obj)
+bool skill_ui_open_steal_loot(int64_t pc_obj, int64_t target_obj)
 {
     int mode;
 
@@ -381,8 +445,12 @@ bool sub_57A710(int64_t pc_obj, int64_t target_obj)
     return true;
 }
 
+// Generic success/fail feedback for SkillCallbacks.field_0. The original also
+// never reads field_0 after skill_ui_init assigns it (xrefs to 0x6876A0 have
+// only skill_set_callbacks/skill_init writes); kept as the named callback slot.
+//
 // 0x57A770
-bool sub_57A770(int64_t source_obj, int64_t target_obj, bool success)
+bool skill_ui_success_fail_msg_field_0(int64_t source_obj, int64_t target_obj, bool success)
 {
     MesFileEntry mes_file_entry;
     UiMessage ui_message;
@@ -475,8 +543,12 @@ bool skill_ui_plant_item(int64_t source_obj, int64_t target_obj, int64_t item_ob
     return true;
 }
 
+// Byte-identical twin of skill_ui_success_fail_msg_field_0, wired to
+// SkillCallbacks.field_C and invoked by the non-trap-handling disarm path in
+// skill_invocation_run.
+//
 // 0x57A990
-bool sub_57A990(int64_t source_obj, int64_t target_obj, bool success)
+bool skill_ui_success_fail_msg_field_C(int64_t source_obj, int64_t target_obj, bool success)
 {
     MesFileEntry mes_file_entry;
     UiMessage ui_message;
@@ -642,10 +714,16 @@ void skill_ui_adjust_skill(int64_t obj, int skill, int action)
 // 0x57AC90
 void skill_ui_set_training(int64_t obj, int skill, int training)
 {
-    if (IS_TECH_SKILL(skill)) {
-        basic_skill_training_set(obj, GET_TECH_SKILL(skill), training);
+    // FIX (porting bug #99): tech skills to the tech setter. The original
+    // sends `skill > 12` to tech_skill_training_set(skill - 12) and the rest
+    // to basic_skill_training_set (0x57AC98 `cmp $0xc`/`jle`); CE had the
+    // setters swapped. The original's own test leaves 12 (Repair) to the
+    // basic setter, which refuses it - kept, since only multiplayer calls
+    // this.
+    if (skill > 12) {
+        tech_skill_training_set(obj, skill - 12, training);
     } else {
-        tech_skill_training_set(obj, GET_BASIC_SKILL(skill), training);
+        basic_skill_training_set(obj, skill, training);
     }
 }
 
@@ -658,7 +736,15 @@ void skill_ui_inc_skill(int64_t obj, int skill)
     int cost;
     int points;
 
-    is_pc = player_is_local_pc_obj(obj);
+    // UAP (0x57ACE1): "You can now disable your party members auto-level
+    // scheme and distribute their character points yourself if you so
+    // desire." The patch redirects this call to 0x40DA0E - the
+    // `mov eax, 1; ret` tail inside `player_is_local_pc_obj` - so the test is
+    // unconditionally true. `is_pc` gates only the character editor's
+    // feedback (error floaters, `charedit_refresh`, the message-window
+    // clear), so without it a follower's +/- buttons apply the change but
+    // never redraw it.
+    is_pc = uap_fixes_enabled() || player_is_local_pc_obj(obj);
     if (IS_TECH_SKILL(skill)) {
         skill = GET_TECH_SKILL(skill);
         base = tech_skill_points_get(obj, skill);
@@ -729,15 +815,23 @@ void skill_ui_dec_skill(int64_t obj, int skill)
 {
     bool is_pc;
     int base;
-    int level;
     int cost;
     int points;
 
-    is_pc = player_is_local_pc_obj(obj);
+    // UAP (0x57AEC1): "You can now disable your party members auto-level
+    // scheme and distribute their character points yourself if you so
+    // desire." The patch redirects this call to 0x40DA0E - the
+    // `mov eax, 1; ret` tail inside `player_is_local_pc_obj` - so the test is
+    // unconditionally true. `is_pc` gates only the character editor's
+    // feedback (error floaters, `charedit_refresh`, the message-window
+    // clear), so without it a follower's +/- buttons apply the change but
+    // never redraw it.
+    is_pc = uap_fixes_enabled() || player_is_local_pc_obj(obj);
     if (IS_TECH_SKILL(skill)) {
         skill = GET_TECH_SKILL(skill);
         base = tech_skill_points_get(obj, skill);
-        level = tech_skill_level(obj, skill); // FIXME: Unused.
+        // NOTE: Verified against 0x57AFBF-0x57AFC7 - original calls tech_skill_level and discards the result.
+        tech_skill_level(obj, skill);
         cost = tech_skill_cost_dec(obj, skill);
         points = stat_level_get(obj, STAT_UNSPENT_POINTS);
 
@@ -762,28 +856,25 @@ void skill_ui_dec_skill(int64_t obj, int skill)
     } else {
         skill = GET_BASIC_SKILL(skill);
         base = basic_skill_points_get(obj, skill);
-        level = basic_skill_level(obj, skill);
         cost = basic_skill_cost_dec(obj, skill);
         points = stat_level_get(obj, STAT_UNSPENT_POINTS);
 
-        // NOTE: This code is different from tech skills code path above.
-        while (level == basic_skill_level(obj, skill)) {
-            if (basic_skill_points_set(obj, skill, base - cost) != base - cost) {
-                if (basic_skill_points_get(obj, skill) != 0) {
-                    // FIXME: No check for pc/charedit.
-                    charedit_error_skill_at_min();
-                } else {
-                    // FIXME: No check for pc/charedit.
-                    charedit_error_skill_is_zero();
-                }
-                return;
+        // Refund once even if a bonus keeps the effective level at the cap.
+        if (basic_skill_points_set(obj, skill, base - cost) != base - cost) {
+            if (basic_skill_points_get(obj, skill) != 0) {
+                // NOTE: Verified against 0x57AF98-0x57AFA8 - original calls charedit_error_skill_at_min/zero unconditionally on the basic-skill failure path; transcription faithful.
+                charedit_error_skill_at_min();
+            } else {
+                // NOTE: Same original path at 0x57AF9A/0x57B069 and 0x57AFA0; the is_pc/charedit checks are intentionally absent.
+                charedit_error_skill_is_zero();
             }
+            return;
+        }
 
-            points = stat_base_set(obj, STAT_UNSPENT_POINTS, points + cost);
-            if (is_pc && charedit_is_created()) {
-                charedit_refresh();
-                intgame_message_window_clear();
-            }
+        stat_base_set(obj, STAT_UNSPENT_POINTS, points + cost);
+        if (is_pc && charedit_is_created()) {
+            charedit_refresh();
+            intgame_message_window_clear();
         }
     }
 }

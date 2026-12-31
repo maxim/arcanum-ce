@@ -10,7 +10,7 @@
 #include "game/stat.h"
 #include "game/tile.h"
 
-static bool sub_4F28A0(int x, int y, TargetDescriptor* td);
+static bool target_pick(int x, int y, TargetDescriptor* td);
 static void target_list_add_obj_unless_off(TargetList* list, int64_t obj);
 static void target_list_add_obj_unless_destroyed(TargetList* list, int64_t obj);
 static void target_list_add_loc(TargetList* list, int64_t loc);
@@ -63,10 +63,10 @@ static int64_t target_path_from;
 static int64_t target_path_to;
 
 // 0x603CB8
-static TargetContext stru_603CB8;
+static TargetContext target_current_ctx;
 
 // 0x603D20
-static TargetParams stru_603D20;
+static TargetParams target_current_params;
 
 // 0x603D38
 static bool target_initialized;
@@ -92,7 +92,7 @@ bool target_init(GameInitInfo* init_info)
     }
 
     target_iso_content_rect = window_data.rect;
-    target_context_init(&stru_603CB8, &stru_603D20, OBJ_HANDLE_NULL);
+    target_context_init(&target_current_ctx, &target_current_params, OBJ_HANDLE_NULL);
     target_initialized = true;
 
     return true;
@@ -123,7 +123,7 @@ void target_resize(GameResizeInfo* resize_info)
  */
 void target_flags_set(uint64_t flags)
 {
-    stru_603D20.tgt = flags;
+    target_current_params.tgt = flags;
 }
 
 /**
@@ -133,7 +133,7 @@ void target_flags_set(uint64_t flags)
  */
 uint64_t target_flags_get(void)
 {
-    return stru_603D20.tgt;
+    return target_current_params.tgt;
 }
 
 // 0x4F25E0
@@ -164,6 +164,13 @@ void target_context_init(TargetContext* ctx, TargetParams* params, int64_t sourc
     ctx->summoned_obj = OBJ_HANDLE_NULL;
     ctx->target_loc = 0;
     ctx->target_obj = OBJ_HANDLE_NULL;
+    // FIX (porting bug #44): the original clears `source_spell_flags` here and
+    // CE did not. `mov %edi,0x5c(%esi)` at 0x4F2628, with EDI zeroed at
+    // 0x4F2613 -- one of the fifteen stores this function makes, and the only
+    // one that was missing. Found by emudiff: the case poisons the struct
+    // before the call and this was the single slot of twenty that disagreed,
+    // on all four inputs.
+    ctx->source_spell_flags = 0;
     ctx->target_spell_flags = 0;
 
     if (params != NULL) {
@@ -172,30 +179,30 @@ void target_context_init(TargetContext* ctx, TargetParams* params, int64_t sourc
 }
 
 // 0x4F2680
-bool sub_4F2680(S4F2680* a1)
+bool target_is_valid(S4F2680* a1)
 {
-    stru_603CB8.source_obj = a1->field_0;
+    target_current_ctx.source_obj = a1->field_0;
 
     if (a1->td->is_loc) {
-        stru_603CB8.orig_target_loc = a1->td->loc;
-        stru_603CB8.target_loc = a1->td->loc;
-        stru_603CB8.target_obj = OBJ_HANDLE_NULL;
-        stru_603CB8.orig_target_obj = OBJ_HANDLE_NULL;
+        target_current_ctx.orig_target_loc = a1->td->loc;
+        target_current_ctx.target_loc = a1->td->loc;
+        target_current_ctx.target_obj = OBJ_HANDLE_NULL;
+        target_current_ctx.orig_target_obj = OBJ_HANDLE_NULL;
     } else {
         if ((obj_field_int32_get(a1->td->obj, OBJ_F_FLAGS) & OF_CLICK_THROUGH) != 0) {
             return false;
         }
 
-        stru_603CB8.orig_target_obj = a1->td->obj;
-        stru_603CB8.target_obj = a1->td->obj;
-        stru_603CB8.target_loc = OBJ_HANDLE_NULL;
-        stru_603CB8.orig_target_loc = OBJ_HANDLE_NULL;
+        target_current_ctx.orig_target_obj = a1->td->obj;
+        target_current_ctx.target_obj = a1->td->obj;
+        target_current_ctx.target_loc = OBJ_HANDLE_NULL;
+        target_current_ctx.orig_target_loc = OBJ_HANDLE_NULL;
     }
 
-    stru_603CB8.self_obj = a1->field_8;
+    target_current_ctx.self_obj = a1->field_8;
 
-    if (target_context_evaluate(&stru_603CB8)) {
-        if (stru_603D20.tgt) {
+    if (target_context_evaluate(&target_current_ctx)) {
+        if (target_current_params.tgt) {
             return true;
         }
         return false;
@@ -203,11 +210,11 @@ bool sub_4F2680(S4F2680* a1)
 
     if (!a1->td->is_loc) {
         if (a1->td->obj != OBJ_HANDLE_NULL) {
-            stru_603CB8.target_loc = obj_field_int64_get(a1->td->obj, OBJ_F_LOCATION);
-            stru_603CB8.orig_target_loc = stru_603CB8.target_loc;
+            target_current_ctx.target_loc = obj_field_int64_get(a1->td->obj, OBJ_F_LOCATION);
+            target_current_ctx.orig_target_loc = target_current_ctx.target_loc;
         }
-        if (target_context_evaluate(&stru_603CB8) && stru_603D20.tgt) {
-            target_descriptor_set_loc(a1->td, stru_603CB8.target_loc);
+        if (target_context_evaluate(&target_current_ctx) && target_current_params.tgt) {
+            target_descriptor_set_loc(a1->td, target_current_ctx.target_loc);
             return true;
         }
     }
@@ -261,11 +268,11 @@ bool target_pick_at_screen_xy(int x, int y, TargetDescriptor* td, bool fullscree
         y -= target_iso_content_rect.y;
     }
 
-    return sub_4F28A0(x, y, td);
+    return target_pick(x, y, td);
 }
 
 // 0x4F28A0
-bool sub_4F28A0(int x, int y, TargetDescriptor* td)
+bool target_pick(int x, int y, TargetDescriptor* td)
 {
     int64_t pc_obj;
     S4F2680 v1;
@@ -290,11 +297,11 @@ bool sub_4F28A0(int x, int y, TargetDescriptor* td)
     v1.field_8 = pc_obj;
     v1.td = td;
 
-    if ((stru_603D20.tgt & TGT_OBJ_NO_SELF) != 0) {
+    if ((target_current_params.tgt & TGT_OBJ_NO_SELF) != 0) {
         object_flags_set(pc_obj, OF_CLICK_THROUGH);
     }
 
-    if ((stru_603D20.tgt & TGT_NON_PARTY_CRITTERS) != 0) {
+    if ((target_current_params.tgt & TGT_NON_PARTY_CRITTERS) != 0) {
         object_list_all_followers(pc_obj, &party_members);
         node = party_members.head;
         while (node != NULL) {
@@ -312,9 +319,14 @@ bool sub_4F28A0(int x, int y, TargetDescriptor* td)
         }
     }
 
-    if ((stru_603D20.tgt & TGT_OBJ_NO_ST_CRITTER_DEAD) != 0) {
+    // FIX (porting bug #306): the dead critters walked are the vicinity's
+    // (0x4f29ab and 0x4f2bd6 read that list), and each list is destroyed
+    // after its flags are restored (0x4f2b7a, 0x4f2bb9, 0x4f2c0f); CE walked
+    // the multiplayer party list, empty in single player, so corpses were
+    // never click-through, and leaked all three lists' nodes.
+    if ((target_current_params.tgt & TGT_OBJ_NO_ST_CRITTER_DEAD) != 0) {
         object_list_vicinity(pc_obj, OBJ_TM_PC | OBJ_TM_NPC, &dead_critters);
-        node = mp_party_members.head;
+        node = dead_critters.head;
         while (node != NULL) {
             if (critter_is_dead(node->obj)) {
                 object_flags_set(node->obj, OF_CLICK_THROUGH);
@@ -323,10 +335,10 @@ bool sub_4F28A0(int x, int y, TargetDescriptor* td)
         }
     }
 
-    if (sub_43D9F0(x, y, &v2, 0x3)) {
-        sub_4F2C60(&v2);
+    if (object_at_screen_pos(x, y, &v2, 0x3)) {
+        target_obj_resolve(&v2);
         target_descriptor_set_obj(td, v2);
-        if (sub_4F2680(&v1)) {
+        if (target_is_valid(&v1)) {
             ret = true;
         }
     }
@@ -337,9 +349,9 @@ bool sub_4F28A0(int x, int y, TargetDescriptor* td)
             node = objects.head;
             while (node != NULL) {
                 v2 = node->obj;
-                sub_4F2C60(&v2);
+                target_obj_resolve(&v2);
                 target_descriptor_set_obj(td, v2);
-                if (sub_4F2680(&v1)) {
+                if (target_is_valid(&v1)) {
                     ret = true;
                     break;
                 }
@@ -349,23 +361,24 @@ bool sub_4F28A0(int x, int y, TargetDescriptor* td)
 
             if (!ret) {
                 target_descriptor_set_loc(td, loc);
-                if (sub_4F2680(&v1)) {
+                if (target_is_valid(&v1)) {
                     ret = true;
                 }
             }
         }
     }
 
-    if ((stru_603D20.tgt & TGT_OBJ_NO_SELF) != 0) {
+    if ((target_current_params.tgt & TGT_OBJ_NO_SELF) != 0) {
         object_flags_unset(pc_obj, OF_CLICK_THROUGH);
     }
 
-    if ((stru_603D20.tgt & TGT_NON_PARTY_CRITTERS) != 0) {
+    if ((target_current_params.tgt & TGT_NON_PARTY_CRITTERS) != 0) {
         node = party_members.head;
         while (node != NULL) {
             object_flags_unset(node->obj, OF_CLICK_THROUGH);
             node = node->next;
         }
+        object_list_destroy(&party_members);
 
         if (tig_net_is_host()) {
             node = mp_party_members.head;
@@ -373,17 +386,19 @@ bool sub_4F28A0(int x, int y, TargetDescriptor* td)
                 object_flags_unset(node->obj, OF_CLICK_THROUGH);
                 node = node->next;
             }
+            object_list_destroy(&mp_party_members);
         }
     }
 
-    if ((stru_603D20.tgt & TGT_OBJ_NO_ST_CRITTER_DEAD) != 0) {
-        node = mp_party_members.head;
+    if ((target_current_params.tgt & TGT_OBJ_NO_ST_CRITTER_DEAD) != 0) {
+        node = dead_critters.head;
         while (node != NULL) {
             if (critter_is_dead(node->obj)) {
                 object_flags_unset(node->obj, OF_CLICK_THROUGH);
             }
             node = node->next;
         }
+        object_list_destroy(&dead_critters);
     }
 
     if (!ret) {
@@ -395,7 +410,7 @@ bool sub_4F28A0(int x, int y, TargetDescriptor* td)
 }
 
 // 0x4F2C60
-int sub_4F2C60(int64_t* obj_ptr)
+int target_obj_resolve(int64_t* obj_ptr)
 {
     int type;
     int64_t whos_in_me_obj;
@@ -435,7 +450,7 @@ bool target_pick_at_screen_xy_ex(int x, int y, TargetDescriptor* td, uint64_t tg
 
     old_tgt = target_flags_get();
     target_flags_set(tgt);
-    rc = sub_4F28A0(x, y, td);
+    rc = target_pick(x, y, td);
     target_flags_set(old_tgt);
     return rc;
 }
@@ -659,8 +674,8 @@ bool target_context_evaluate(TargetContext* ctx)
                         return false;
                     }
                 } else if ((tgt & TGT_NON_PARTY_CRITTERS) != 0) {
-                    // TODO: Looks the same as the code below, probably one of
-                    // it should be inverted, check.
+                    // NOTE: Verified against 0x4F2D20 - self block has 3 conditions, attacker block has 4 (extra target==attacker); transcription faithful.
+
                     if (ctx->self_obj != OBJ_HANDLE_NULL) {
                         int64_t v1;
                         int64_t v2;
@@ -726,7 +741,7 @@ bool target_context_evaluate(TargetContext* ctx)
                 }
             } else if ((tgt & TGT_OBJ_T_PORTAL) != 0) {
                 if (obj_type != OBJ_TYPE_PORTAL) {
-                    // TODO: Check, looks odd.
+                    // NOTE: Verified against 0x4F2D20 - portal fallthrough-to-container is in the original; transcription faithful.
                     if ((tgt & TGT_OBJ_T_CONTAINER) == 0) {
                         return false;
                     }
@@ -756,8 +771,8 @@ bool target_context_evaluate(TargetContext* ctx)
 
                 if ((tgt & TGT_NON_PARTY_CRITTERS) != 0
                     && obj_type_is_critter(obj_type)) {
-                    // TODO: Looks the same as the code above, probably one of
-                    // it should be inverted, check.
+                    // NOTE: Verified against 0x4F2D20 - self 3 conditions, attacker 4; the two blocks are intentionally asymmetric, not inverted.
+
                     if (ctx->self_obj != OBJ_HANDLE_NULL) {
                         int64_t v1;
                         int64_t v2;
@@ -831,9 +846,13 @@ bool target_context_evaluate(TargetContext* ctx)
                     return false;
                 }
             } else if ((tgt & TGT_OBJ_NO_DAMAGED) != 0) {
+                // FIX (porting bug #307): damaged means hurt or, for a critter,
+                // injured (0x4f37db jg rejects any damage, 0x4f3800 tests
+                // 0x780 on critters); CE required damage and then a non-critter
+                // or an injury. No shipped spell uses this flag.
                 if (object_hp_damage_get(ctx->target_obj) > 0
-                    && (!obj_type_is_critter(obj_type)
-                        || (obj_field_int32_get(ctx->target_obj, OBJ_F_CRITTER_FLAGS) & OCF_INJURED) != 0)) {
+                    || (obj_type_is_critter(obj_type)
+                        && (obj_field_int32_get(ctx->target_obj, OBJ_F_CRITTER_FLAGS) & OCF_INJURED) != 0)) {
                     target_last_rejection = TGT_OBJ_NO_DAMAGED;
                     return false;
                 }
@@ -1029,8 +1048,20 @@ bool target_context_evaluate(TargetContext* ctx)
         }
     }
 
+    // NOTE: Faithful, and the duplicated argument is Troika's. The original
+    // loads one field and pushes it as both parameters, at 0x4F3E56:
+    //
+    //     mov  ecx, [esi+0x3C]   ; orig_target_loc, high half
+    //     mov  eax, [esi+0x38]   ; orig_target_loc, low half
+    //     push ecx / push eax / push ecx / push eax
+    //     call 0x4B96F0          ; location_dist
+    //
+    // (`TargetCtx+0x38` is `orig_target_loc` and `TargetParams+0x10` is
+    // `radius`, so the operands are identified.) The distance is therefore
+    // always 0 and TGT_TILE_RADIUS rejects nothing unless `radius` is negative -
+    // the check is dead in the original too. Presumably one side was meant to be
+    // `target_loc`, but that is a guess, so it is left as the original has it.
     if ((tgt & TGT_TILE_RADIUS) != 0
-        // TODO: Sames args looks wrong, check.
         && location_dist(ctx->orig_target_loc, ctx->orig_target_loc) > ctx->params->radius) {
         return false;
     }
@@ -1255,7 +1286,7 @@ void target_context_build_list(TargetContext* ctx)
         obj_node = objects.head;
         while (obj_node != NULL) {
             int64_t tmp_obj = obj_node->obj;
-            if (sub_4F2C60(&tmp_obj) != OBJ_TYPE_SCENERY || all) {
+            if (target_obj_resolve(&tmp_obj) != OBJ_TYPE_SCENERY || all) {
                 tmp_target_ctx.target_obj = tmp_obj;
                 if (target_context_evaluate(&tmp_target_ctx)) {
                     target_list_add_obj_unless_off(targets, tmp_obj);
@@ -1340,13 +1371,18 @@ void target_context_build_list(TargetContext* ctx)
             rot = 0;
         }
 
+        // FIX (porting bug #302): rotation 2 steps diagonally (jump table
+        // 0x4f4da8 entry 2: 0x4f4628 sets both to -1), and the wall reaches
+        // its radius on each side (0x4f47ff jle); CE repeated rotation 1's
+        // step and stopped one short, so Radius 2 walls were 3 tiles long,
+        // not 5.
         switch (rot) {
         case 1:
             sx = 0;
             sy = -1;
             break;
         case 2:
-            sx = 0;
+            sx = -1;
             sy = -1;
             break;
         case 3:
@@ -1379,7 +1415,7 @@ void target_context_build_list(TargetContext* ctx)
         dy1 = 0;
         dx2 = 0;
         dy2 = 0;
-        for (range = 0; range < target_params->radius; range++) {
+        for (range = 0; range <= target_params->radius; range++) {
             tmp_target_ctx.target_loc = location_make(location_get_x(origin) + dx1, location_get_y(origin) + dy1);
             if (target_context_evaluate(&tmp_target_ctx)) {
                 target_list_add_loc(targets, tmp_target_ctx.target_loc);
@@ -1411,7 +1447,7 @@ void target_context_build_list(TargetContext* ctx)
         target_list_add_loc(targets, obj_field_int64_get(ctx->target_obj, OBJ_F_LOCATION));
     }
 
-    // FIXME: The code below does not look like implementation of cone.
+    // NOTE: Verified against 0x4F40B0 - original "cone" is a square radius scan; transcription faithful.
     if ((target_params->tgt & TGT_CONE) != 0) {
         target_context_init(&tmp_target_ctx, &tmp_target_params, ctx->source_obj);
         tmp_target_ctx.attacker_obj = ctx->attacker_obj;
@@ -1466,7 +1502,7 @@ void target_context_build_list(TargetContext* ctx)
                         obj_node = objects.head;
                         while (obj_node != NULL) {
                             int64_t tmp_obj = obj_node->obj;
-                            if (sub_4F2C60(&tmp_obj) != OBJ_TYPE_SCENERY
+                            if (target_obj_resolve(&tmp_obj) != OBJ_TYPE_SCENERY
                                 || all) {
                                 tmp_target_ctx.target_obj = tmp_obj;
                                 if (target_context_evaluate(&tmp_target_ctx)) {
@@ -1482,11 +1518,19 @@ void target_context_build_list(TargetContext* ctx)
                             obj_node = obj_node->next;
                         }
                         object_list_destroy(&objects);
+
+                        // FIX (porting bug #308): a used-up count ends the
+                        // scan at this tile (0x4f4a85-0x4f4a8b test the
+                        // requested count > 0 and the remaining == 0, then
+                        // 0x4f4a99-0x4f4aa2 leave the row loop); CE finished
+                        // the row, where a count of 0 then added every
+                        // object. An earlier note here read those two
+                        // counts as one. No shipped cone sets a count.
+                        if (done) {
+                            break;
+                        }
                     }
 
-                    // NOTE: There is a bug in the original code related to tracking
-                    // count. It checks for `count > 0 && count == 0` to break out of
-                    // this outer loop, which is obviously wrong.
                     if (done) {
                         break;
                     }
@@ -1501,7 +1545,7 @@ void target_context_build_list(TargetContext* ctx)
                         if (target_context_evaluate(&tmp_target_ctx)) {
                             target_list_add_loc(targets, tmp_target_ctx.target_loc);
 
-                            // FIXME: Missing count tracking.
+                            // NOTE: Verified against 0x4F40B0 - original's cone tile-scan does not track count; transcription faithful.
                         }
                     }
                 }
@@ -1518,12 +1562,12 @@ void target_context_build_list(TargetContext* ctx)
             }
         } else {
             for (idx = 0; idx < targets->cnt; idx++) {
-                // FIXME: Leaking node when object handle is null.
+                // NOTE: Verified against 0x4F40B0 - original leaks the created node when obj is null; transcription faithful.
                 mt_obj_node = mt_obj_node_create();
                 if (targets->entries[idx].obj != OBJ_HANDLE_NULL) {
                     mt_obj_node->obj = targets->entries[idx].obj;
                     mt_obj_node->next = *ctx->obj_list;
-                    sub_443EB0(mt_obj_node->obj, &(mt_obj_node->field_8));
+                    object_locator_init(mt_obj_node->obj, &(mt_obj_node->field_8));
                     if (mt_obj_node->obj != OBJ_HANDLE_NULL) {
                         mt_obj_node->type = obj_field_int32_get(mt_obj_node->obj, OBJ_F_TYPE);
                         if (obj_type_is_critter(mt_obj_node->type)) {

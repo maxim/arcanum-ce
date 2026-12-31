@@ -186,6 +186,14 @@ int tig_window_create(TigWindowData* window_data, tig_window_handle_t* window_ha
     }
 
     win->message_filter = window_data->message_filter;
+
+    // FIX (porting bug #356): a filtering window - modal ones included - with
+    // no filter is refused before anything is created (0x51cbf2-0x51cc07);
+    // CE created it, and `tig_window_filter_message` then called NULL.
+    if ((win->flags & TIG_WINDOW_MESSAGE_FILTER) != 0 && win->message_filter == NULL) {
+        return TIG_ERR_INVALID_PARAM;
+    }
+
     win->frame = window_data->rect;
     win->bounds.x = 0;
     win->bounds.y = 0;
@@ -395,7 +403,7 @@ int tig_window_display(void)
         while (node != NULL) {
             tig_window_dirty_rects = node->next;
 
-            sub_51D050(&(node->rect), NULL, 0, 0, TIG_WINDOW_TOP);
+            tig_window_repaint_rect(&(node->rect), NULL, 0, 0, TIG_WINDOW_TOP);
             tig_rect_node_destroy(node);
 
             node = tig_window_dirty_rects;
@@ -414,7 +422,7 @@ int tig_window_display(void)
 }
 
 // 0x51D050
-void sub_51D050(TigRect* src_rect, TigVideoBuffer* dst_video_buffer, int dx, int dy, int top_window_index)
+void tig_window_repaint_rect(TigRect* src_rect, TigVideoBuffer* dst_video_buffer, int dx, int dy, int top_window_index)
 {
     TigVideoBufferBlitInfo vb_blit_info;
     TigRectListNode* head;
@@ -475,11 +483,15 @@ void sub_51D050(TigRect* src_rect, TigVideoBuffer* dst_video_buffer, int dx, int
                     if ((win->flags & TIG_WINDOW_TRANSPARENT) == 0) {
                         cont = true;
                     } else if ((tig_window_ctx_flags & TIG_INITIALIZE_SCRATCH_BUFFER) != 0) {
-                        sub_51D050(&dirty_rect,
+                        // FIX (porting bug #357): the windows below are the
+                        // ones under this stack position (0x51d206-0x51d231);
+                        // CE passed the window's slot index. Latent: nothing
+                        // sets TIG_INITIALIZE_SCRATCH_BUFFER.
+                        tig_window_repaint_rect(&dirty_rect,
                             win->secondary_video_buffer,
                             dirty_rect.x - win->frame.x,
                             dirty_rect.y - win->frame.y,
-                            window_index - 1);
+                            top_window_index - 1);
                         src_video_buffer = win->secondary_video_buffer;
                         cont = true;
                     } else if (v38 < 20) {
@@ -981,7 +993,10 @@ int tig_window_copy(tig_window_handle_t dst_window_handle, TigRect* dst_rect, ti
         dirty_rect.x = dst_rect->x + windows[dst_window_index].frame.x;
         dirty_rect.y = dst_rect->y + windows[dst_window_index].frame.y;
         dirty_rect.width = dst_rect->width;
-        dirty_rect.width = dst_rect->height;
+        // FIX (porting bug #358): the height is the rect's height
+        // (0x51de46-0x51de5d); CE wrote it over the width and left the height
+        // unset, so the PC lens repainted the wrong area.
+        dirty_rect.height = dst_rect->height;
         tig_window_invalidate_rect(&dirty_rect);
     }
 
@@ -1025,7 +1040,10 @@ int tig_window_copy_from_vbuffer(tig_window_handle_t dst_window_handle, TigRect*
     return TIG_OK;
 }
 
-// NOTE: The purpose of this alias is unclear. Not used.
+// NOTE: An exact forwarder to `tig_window_copy_from_vbuffer`, with no caller
+// in CE. Left unnamed 2026-08-23: the original exported both symbols, so they
+// meant something different to Troika, and inventing a distinguishing name
+// would assert a difference no evidence supports.
 //
 // 0x51DF60
 int sub_51DF60(tig_window_handle_t dst_window_handle, TigRect* dst_rect, TigVideoBuffer* src_video_buffer, TigRect* src_rect)
@@ -1347,11 +1365,13 @@ int tig_window_get_at_position(int x, int y, tig_window_handle_t* window_handle_
         window_handle = tig_window_stack[index];
         window_index = tig_window_handle_to_index(window_handle);
         win = &(windows[window_index]);
+        // FIX (porting bug #359): the right and bottom edges are outside
+        // (0x51e6f3-0x51e702); CE counted the pixel past them as inside.
         if ((win->flags & TIG_WINDOW_HIDDEN) == 0
             && x >= win->frame.x
             && y >= win->frame.y
-            && x <= win->frame.x + win->frame.width
-            && y <= win->frame.y + win->frame.height) {
+            && x < win->frame.x + win->frame.width
+            && y < win->frame.y + win->frame.height) {
             if ((win->flags & TIG_WINDOW_TRANSPARENT) != 0) {
                 if (tig_video_buffer_get_pixel_color(win->video_buffer, x - win->frame.x, y - win->frame.y, &color) == TIG_OK
                     && color == win->color_key) {
@@ -1402,8 +1422,16 @@ bool tig_window_filter_message(TigMessage* msg)
     return false;
 }
 
-// 0x51E850
-int sub_51E850(tig_window_handle_t window_handle)
+/**
+ * Moves a window to the top of the window stack and invalidates it.
+ *
+ * NOTE: Behaviourally identical to `tig_window_move_on_top` below - the
+ * original binary contains both copies. Left unnamed because it is unclear
+ * which of the two the original sources called this one.
+ *
+ * 0x51E850
+ */
+int tig_window_raise(tig_window_handle_t window_handle)
 {
     int window_index;
 
@@ -1535,6 +1563,9 @@ int tig_window_modal_dialog(TigWindowModalDialogInfo* modal_info, TigWindowModal
     window_data.rect.y = modal_info->y;
 
     if (tig_window_create(&window_data, &tig_window_modal_dialog_window_handle) != TIG_OK) {
+        // FIX (porting bug #360): the font `tig_window_modal_dialog_init`
+        // created is destroyed (0x51eb11, 0x51ebd8); CE kept it.
+        tig_window_modal_dialog_exit();
         return TIG_ERR_GENERIC;
     }
 
@@ -1579,7 +1610,28 @@ bool tig_window_modal_dialog_message_filter(TigMessage* msg)
 {
     switch (msg->type) {
     case TIG_MESSAGE_KEYBOARD:
-        if (msg->data.keyboard.pressed) {
+        // FIX (porting bug #361): an OK/Cancel dialog takes Enter and Escape
+        // when they are released (0x51ec73-0x51ec9c); CE took them pressed,
+        // so the release went on to the window beneath - the save menu, which
+        // acts on release, ran its Enter or Escape a second time.
+        //
+        // CE: the original reads the shortcut letters, and closes an OK or a
+        // Cancel dialog, on the character message (0x51ebfe-0x51ec71); CE
+        // sends text messages only while a text field is open, so a key press
+        // stands in for it, and any key closes those two, not only keys that
+        // type a character.
+        if (!msg->data.keyboard.pressed) {
+            if (tig_window_modal_dialog_info.type == TIG_WINDOW_MODAL_DIALOG_TYPE_OK_CANCEL) {
+                if (msg->data.keyboard.scancode == SDL_SCANCODE_RETURN
+                    || msg->data.keyboard.scancode == SDL_SCANCODE_KP_ENTER) {
+                    tig_message_modal_dialog_choice = TIG_WINDOW_MODAL_DIALOG_CHOICE_OK;
+                    tig_window_modal_dialog_close();
+                } else if (msg->data.keyboard.scancode == SDL_SCANCODE_ESCAPE) {
+                    tig_message_modal_dialog_choice = TIG_WINDOW_MODAL_DIALOG_CHOICE_CANCEL;
+                    tig_window_modal_dialog_close();
+                }
+            }
+        } else {
             switch (tig_window_modal_dialog_info.type) {
             case TIG_WINDOW_MODAL_DIALOG_TYPE_OK:
                 tig_message_modal_dialog_choice = TIG_WINDOW_MODAL_DIALOG_CHOICE_OK;
@@ -1590,13 +1642,10 @@ bool tig_window_modal_dialog_message_filter(TigMessage* msg)
                 tig_window_modal_dialog_close();
                 break;
             case TIG_WINDOW_MODAL_DIALOG_TYPE_OK_CANCEL:
-                if (msg->data.keyboard.scancode == SDL_SCANCODE_RETURN
-                    || msg->data.keyboard.scancode == SDL_SCANCODE_KP_ENTER
-                    || SDL_toupper(msg->data.keyboard.key) == SDL_toupper(tig_window_modal_dialog_info.keys[0])) {
+                if (SDL_toupper(msg->data.keyboard.key) == SDL_toupper(tig_window_modal_dialog_info.keys[0])) {
                     tig_message_modal_dialog_choice = TIG_WINDOW_MODAL_DIALOG_CHOICE_OK;
                     tig_window_modal_dialog_close();
-                } else if (msg->data.keyboard.scancode == SDL_SCANCODE_ESCAPE
-                    || SDL_toupper(msg->data.keyboard.key) == SDL_toupper(tig_window_modal_dialog_info.keys[1])) {
+                } else if (SDL_toupper(msg->data.keyboard.key) == SDL_toupper(tig_window_modal_dialog_info.keys[1])) {
                     tig_message_modal_dialog_choice = TIG_WINDOW_MODAL_DIALOG_CHOICE_CANCEL;
                     tig_window_modal_dialog_close();
                 }
@@ -1787,19 +1836,46 @@ int tig_window_move(tig_window_handle_t window_handle, int x, int y)
 {
     int window_index;
     TigWindow* win;
+    int dx;
+    int dy;
+    int index;
 
     window_index = tig_window_handle_to_index(window_handle);
     win = &(windows[window_index]);
 
-    if ((win->flags & TIG_WINDOW_HIDDEN) != 0) {
-        tig_window_invalidate_rect(&(win->frame));
-    }
+    // CE: Repaint what the window uncovers and what it now covers. This was
+    // guarded by `(flags & TIG_WINDOW_HIDDEN) != 0`, which is backwards - a
+    // hidden window that moves changes nothing on screen, and a visible one is
+    // the case that needs both rects repainted. The guard also made the two
+    // real callers useless in opposite ways: `intgame_hide` hides before
+    // moving, so the invalidate fired when there was nothing to repaint, while
+    // `intgame_show` shows before moving, so `tig_window_show` invalidated the
+    // *old* position and the move then skipped the new one entirely. Nothing
+    // showed only because both callers sit inside a menu transition that
+    // redraws the screen anyway. Invalidating unconditionally costs a repaint
+    // of a region that may not need one; missing one costs a stale rectangle.
+    tig_window_invalidate_rect(&(win->frame));
+
+    dx = x - win->frame.x;
+    dy = y - win->frame.y;
 
     win->frame.x = x;
     win->frame.y = y;
 
-    if ((win->flags & TIG_WINDOW_HIDDEN) != 0) {
-        tig_window_invalidate_rect(&(win->frame));
+    tig_window_invalidate_rect(&(win->frame));
+
+    // CE (porting bug #10): carry the window's buttons with it. Their rects
+    // are cached in screen space by `tig_button_create`, so without this they
+    // keep the origin the window had when they were created - which draws them
+    // at the wrong offset inside the moved window and leaves that misdraw
+    // baked into its video
+    // buffer. `intgame_hide`/`intgame_show` move the bottom bar between the
+    // menu and in-game positions, so at any screen height other than 600 the
+    // two positions differ and every button in the bar was ghosted.
+    if (dx != 0 || dy != 0) {
+        for (index = 0; index < win->num_buttons; index++) {
+            tig_button_translate(win->buttons[index], dx, dy);
+        }
     }
 
     return TIG_OK;

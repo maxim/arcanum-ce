@@ -11,8 +11,11 @@ static TigRect ci_indicator_frame;
 // 0x5FC3B0
 static TigArtBlitInfo ci_indicator_blit_info;
 
+// Lock depth, not a boolean: `ci_lock` increments and `ci_unlock` decrements
+// with no clamp at either end. `ci_lock_count` is the accessor.
+//
 // 0x5FC3DC
-static int dword_5FC3DC;
+static int ci_locks;
 
 // 0x5FC3E0
 static TigVideoBuffer* ci_indicator_vb;
@@ -33,7 +36,11 @@ bool ci_init(GameInitInfo* init_info)
         return false;
     }
 
-    // FIXME: Does the same thing as above.
+    // NOTE: Verified against 0x4BB734/0x4BB76F - the original really calls
+    // tig_art_interface_id_create(601, ...) twice (idempotent), once before
+    // each frame_data check; an earlier transcription dropped the second.
+    tig_art_interface_id_create(601, 0, 0, 0, &ci_indicator_art_id);
+
     if (tig_art_frame_data(ci_indicator_art_id, &art_frame_data) != TIG_OK) {
         return false;
     }
@@ -81,25 +88,28 @@ void ci_exit(void)
 }
 
 // 0x4BB8E0
-void sub_4BB8E0(void)
+void ci_lock(void)
 {
-    dword_5FC3DC++;
+    ci_locks++;
 }
 
 // 0x4BB8F0
-void sub_4BB8F0(void)
+void ci_unlock(void)
 {
-    dword_5FC3DC--;
+    ci_locks--;
 }
 
 // 0x4BB900
-int sub_4BB900(void)
+int ci_lock_count(void)
 {
-    return dword_5FC3DC;
+    return ci_locks;
 }
 
 // 0x4BB910
-void sub_4BB910(void)
+// NOTE: The locked section of the ci update - and empty in the original too:
+// 0x4BB910 is a bare `ret`, so the lock/count trio guards nothing in either
+// binary. Named from its call pattern in combat.c, not its body.
+void ci_update(void)
 {
 }
 

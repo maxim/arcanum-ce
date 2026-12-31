@@ -1,16 +1,20 @@
 #include "ui/intgame.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #include "game/ai.h"
 #include "game/anim.h"
 #include "game/bless.h"
 #include "game/broadcast.h"
 #include "game/combat.h"
+#include "game/combat_observer.h"
+#include "game/creature_rules.h"
 #include "game/critter.h"
 #include "game/curse.h"
 #include "game/damage_type.h"
 #include "game/descriptions.h"
+#include "game/feature.h"
 #include "game/gamelib.h"
 #include "game/gsound.h"
 #include "game/hrp.h"
@@ -28,6 +32,7 @@
 #include "game/portrait.h"
 #include "game/proto.h"
 #include "game/reaction.h"
+#include "game/reload.h"
 #include "game/resistance.h"
 #include "game/scroll.h"
 #include "game/sfx.h"
@@ -38,9 +43,13 @@
 #include "game/target.h"
 #include "game/tc.h"
 #include "game/tech.h"
+#include "game/tf.h"
 #include "game/timeevent.h"
+#include "game/uap.h"
+#include "game/weapon_rules.h"
 #include "ui/anim_ui.h"
 #include "ui/broadcast_ui.h"
+#include "ui/called_shot.h"
 #include "ui/charedit_ui.h"
 #include "ui/compact_ui.h"
 #include "ui/dialog_ui.h"
@@ -66,7 +75,10 @@
 
 #define MAX_INTERFACE_WINDOW_ROTATION_STEPS 6
 
-#define MAX_MESSAGE_HISTORY_ITEMS 10
+// CE (card HW1, zsogg 2026-11-11): 100 lines of message history, where the
+// original keeps 10 (0x64C540-0x64C630, 10 x 24 bytes); a fight could push out
+// everything older than its last few messages. Not saved.
+#define MAX_MESSAGE_HISTORY_ITEMS 100
 #define MAX_MESSAGE_HISTORY_STRING_SIZE 200
 
 typedef enum IntgameCounter {
@@ -134,6 +146,8 @@ typedef struct IntgameIsoWindowTypeInfo {
 static bool button_create_flags(UiButtonInfo* button_info, unsigned int flags);
 static bool button_create_no_art(UiButtonInfo* button_info, int width, int height);
 static void intgame_draw_counter(int counter, int value, int digits);
+static void intgame_draw_counter_text(int counter, const char* str, tig_font_handle_t font);
+static void intgame_draw_loaded_counter(int64_t weapon_obj, int capacity, int spare);
 static void intgame_draw_bar_rect(TigRect* rect);
 static void intgame_ammo_icon_refresh(tig_art_id_t art_id);
 static bool iso_interface_message_filter(TigMessage* msg);
@@ -141,11 +155,13 @@ static void intgame_secondary_button_toggle(IntgameSecondaryButton btn, Rotating
 static bool handle_button_unhover(TigMessage* msg);
 static void intgame_center_on_player(void);
 static void intgame_combat_mode_toggle(void);
-static void sub_54ECD0(void);
-static void sub_54ED30(TargetDescriptor* td);
-static void sub_550000(int64_t critter_obj, Hotkey* a2, int inventory_location);
-static bool sub_5501C0(void);
-static bool sub_5503F0(RotatingWindowType window_type, int progress);
+static void intgame_combat_mode_toggle_inner(void);
+static void intgame_turn_based_toggle(void);
+static void intgame_examine_refresh(void);
+
+static void intgame_hotkey_equip_item(int64_t critter_obj, Hotkey* a2, int inventory_location);
+static bool intgame_interface_controls_create(void);
+static bool intgame_rotwin_button_draw_progress(RotatingWindowType window_type, int progress);
 static void iso_interface_window_disable(RotatingWindowType window_type);
 static void intgame_message_window_write_text_centered(char* str, TigRect* rect);
 static bool intgame_message_window_write_text(tig_window_handle_t window_handle, char* str, TigRect* rect, tig_font_handle_t font, unsigned int flags);
@@ -157,19 +173,19 @@ static void intgame_mt_spells_disable(void);
 static void iso_interface_window_enable(RotatingWindowType window_type);
 static void intgame_mt_spells_enable(void);
 static int find_interface_window_index(int x, int y);
-static void sub_5517F0(void);
-static bool sub_5518C0(int x, int y);
-static void sub_551910(TigMessage* msg);
-static void sub_551A10(int64_t obj);
+static void intgame_hover_examine_refresh(void);
+static bool intgame_xy_is_over_iso_window(int x, int y);
+static void intgame_hover_examine(TigMessage* msg);
+static void intgame_center_on_obj(int64_t obj);
 static void intgame_force_fullscreen(void);
 static void intgame_unforce_fullscreen(void);
-static void sub_551F80(void);
-static bool sub_552050(int x, int y, TargetDescriptor* td);
-static void sub_5520D0(RotatingWindowType window_type, int step);
+static void intgame_update_target_flags(void);
+static bool intgame_target_pick(int x, int y, TargetDescriptor* td);
+static void iso_interface_window_rotate_step(RotatingWindowType window_type, int step);
 static void iso_interface_window_swap(RotatingWindowType window_type);
 static void intgame_clock_refresh(void);
-static void sub_552740(int64_t obj, ChareditMode mode);
-static void sub_552770(UiMessage* ui_message);
+static void intgame_open_charedit(int64_t obj, ChareditMode mode);
+static void intgame_message_history_add(UiMessage* ui_message);
 static void intgame_message_history_scroll_up(void);
 static void intgame_message_history_scroll_down(void);
 static void intgame_message_refresh(bool play_sound);
@@ -177,12 +193,12 @@ static void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* u
 static void intgame_spell_maintain_art_set_func(UiButtonInfo* button, int slot, tig_art_id_t art_id, tig_window_handle_t window_handle);
 static void intgame_spell_maintain_refresh_func(tig_button_handle_t button_handle, UiButtonInfo* info, int slot, bool active, tig_window_handle_t window_handle);
 static void intgame_refresh_quantity(void);
-static void sub_553A70(TigMessage* msg);
+static void intgame_hover_on_mouse_move(TigMessage* msg);
 static void intgame_examine_critter(int64_t pc_obj, int64_t critter_obj, char* str);
 static void intgame_message_window_draw_image(tig_window_handle_t window_handle, int num);
-static void sub_554640(int a1, int a2, TigRect* rect, int value);
-static void sub_554830(int64_t a1, int64_t a2);
-static void sub_554B00(tig_window_handle_t window_handle, int art_num, int x, int y);
+static void intgame_draw_progress_bar(int a1, int a2, TigRect* rect, int value);
+static void intgame_examine_combat_target(int64_t pc_obj, int64_t target_obj);
+static void intgame_message_window_draw_art(tig_window_handle_t window_handle, int art_num, int x, int y);
 static int intgame_item_icon_get(int64_t item_obj);
 static void intgame_examine_item(int64_t pc_obj, int64_t item_obj, char* str);
 static void append_stat(char* buffer, size_t maxlen, int num, int min, int max, int a5, bool is_modifier);
@@ -194,7 +210,7 @@ static void intgame_examine_container(int64_t pc_obj, int64_t container_obj, cha
 static void intgame_draw_portrait(int64_t obj, int portrait, tig_window_handle_t window_handle, int x, int y);
 static void intgame_refresh_primary_button(UiPrimaryButton btn);
 static void intgame_refresh_experience_gauges(int64_t obj);
-static void sub_556EA0(int64_t item_obj);
+static void intgame_magictech_item_set(int64_t item_obj);
 static void intgame_mt_button_enable(void);
 static void intgame_mt_button_disable(void);
 static bool intgame_big_window_create(void);
@@ -298,7 +314,7 @@ static UiButtonInfo intgame_rotwin_button_info[ROTWIN_TYPE_COUNT] = {
 };
 
 // 0x5C65F8
-static UiButtonInfo stru_5C65F8[] = {
+static UiButtonInfo intgame_message_scroll_buttons[] = {
     { 210, 545, 0, TIG_BUTTON_HANDLE_INVALID },
     { 210, 504, 0, TIG_BUTTON_HANDLE_INVALID },
 };
@@ -417,7 +433,7 @@ static UiButtonInfo intgame_mt_spell_buttons[] = {
 };
 
 // 0x5C6C68
-static UiButtonInfo stru_5C6C68[4] = {
+static UiButtonInfo intgame_skill_buttons[4] = {
     { 288, 514, -1, TIG_BUTTON_HANDLE_INVALID },
     { 351, 514, -1, TIG_BUTTON_HANDLE_INVALID },
     { 414, 514, -1, TIG_BUTTON_HANDLE_INVALID },
@@ -425,7 +441,7 @@ static UiButtonInfo stru_5C6C68[4] = {
 };
 
 // 0x5C6CA8
-static UiButtonInfo stru_5C6CA8[] = {
+static UiButtonInfo intgame_map_note_buttons[] = {
     { 396, 550, 201, TIG_BUTTON_HANDLE_INVALID },
     { 511, 550, 202, TIG_BUTTON_HANDLE_INVALID },
     { 281, 549, 203, TIG_BUTTON_HANDLE_INVALID },
@@ -443,6 +459,11 @@ static UiButtonInfo intgame_quantity_buttons[INTGAME_QUANTITY_BUTTON_COUNT] = {
     /*   INTGAME_QUANTITY_BUTTON_CANCEL */ { 545, 557, 32, TIG_BUTTON_HANDLE_INVALID },
 };
 
+// NOTE: Write-only, in the original too. `intgame_interface_controls_create` sets it to -1 and the two
+// window-swap paths store the outgoing type into it (0x5503D4, 0x5520BC,
+// 0x552158), but nothing anywhere reads 0x5C6D58. It looks like a "previous
+// window" meant for a back gesture that was never built.
+//
 // 0x5C6D58
 static RotatingWindowType dword_5C6D58 = ROTWIN_TYPE_INVALID;
 
@@ -488,6 +509,12 @@ static TigRect intgame_maintain_window_rects[5] = {
     { 481, 3, 32, 32 },
 };
 
+// NOTE: Created by `iso_interface_create` and then ignored - its
+// `button_handle` at 0x5C6F3C is read by no instruction in the exe, so nothing
+// handles its presses in the original either. Art 182 at (616, 455) in the
+// bottom panel; unnamed because a button nobody listens to gives no evidence
+// of what it is.
+//
 // 0x5C6F30
 static UiButtonInfo stru_5C6F30 = { 616, 455, 182, TIG_BUTTON_HANDLE_INVALID };
 
@@ -498,7 +525,7 @@ static UiButtonInfo intgame_recent_action_buttons[] = {
 };
 
 // 0x5C6F60
-static int dword_5C6F60[] = {
+static int intgame_recent_action_default_skills[] = {
     1,
     0,
 };
@@ -529,6 +556,33 @@ static int intgame_race_icons[RACE_COUNT] = {
     /*      RACE_OGRE */ 382, // racehogreicon.art
     /*       RACE_ORC */ 381, // racehorcicon.art
 };
+
+/**
+ * The message-window icon for a critter's race.
+ *
+ * UAP (0x5C6FC0): "Restored race icons for Dark Elves, Ogres and Orcs." The
+ * original has no art for those three and reuses the elf, half-ogre and
+ * half-orc icons; UAP points them at art of their own, which its archives
+ * ship. Substituted here rather than in `intgame_race_icons` so that table
+ * keeps matching the binary.
+ */
+static int intgame_race_icon(int race)
+{
+    if (uap_fixes_enabled()) {
+        switch (race) {
+        case RACE_DARK_ELF:
+            return 847;
+        case RACE_OGRE:
+            return 848;
+        case RACE_ORC:
+            return 849;
+        default:
+            break;
+        }
+    }
+
+    return intgame_race_icons[race];
+}
 
 // 0x5C6FCC
 static int intgame_alignment_icons[6] = {
@@ -620,38 +674,55 @@ static int intgame_message_icons[UI_MSG_TYPE_COUNT] = {
     /*   UI_MSG_TYPE_SCHEMATIC */ 0,
 };
 
+// The message window's text layout, in two variants.
+//
+// The normal one leaves the left of the window to the icon
+// `intgame_message_window_draw_image` puts there, so it starts at x=290: a
+// title row at y=63 drawn in morph15, then three body rows at 87, 105 and 123
+// in flare12, plus the spans a message needs when its text runs over several
+// rows.
+//
+// The `wide` variant starts at x=217 and reclaims the icon's column. It is a
+// *fallback*, not a choice: `intgame_message_window_write_text` returns false
+// when the string does not fit its rect, and the callers that can overflow
+// respond by clearing the window and rewriting into the wide rects with
+// `MSG_TEXT_TRUNCATE`, which chops characters off the end until it fits.
+//
 // 0x5C70C8
-static TigRect stru_5C70C8 = { 290, 63, 291, 19 };
+static TigRect intgame_message_title_rect = { 290, 63, 291, 19 };
 
 // 0x5C70D8
-static TigRect stru_5C70D8 = { 290, 87, 291, 18 };
+static TigRect intgame_message_row1_rect = { 290, 87, 291, 18 };
 
 // 0x5C70E8
-static TigRect stru_5C70E8 = { 290, 105, 291, 18 };
+static TigRect intgame_message_row2_rect = { 290, 105, 291, 18 };
 
 // 0x5C70F8
-static TigRect stru_5C70F8 = { 290, 123, 291, 18 };
+static TigRect intgame_message_row3_rect = { 290, 123, 291, 18 };
 
 // 0x5C7108
-static TigRect stru_5C7108 = { 290, 63, 291, 78 };
+static TigRect intgame_message_all_rows_rect = { 290, 63, 291, 78 };
 
+// A title allowed to wrap down over the first two body rows; the scenery
+// examine panel uses it and puts hit points on the last row.
+//
 // 0x5C7118
-static TigRect stru_5C7118 = { 290, 63, 291, 55 };
+static TigRect intgame_message_tall_title_rect = { 290, 63, 291, 55 };
 
 // 0x5C7128
-static TigRect stru_5C7128 = { 290, 105, 291, 36 };
+static TigRect intgame_message_rows2to3_rect = { 290, 105, 291, 36 };
 
 // 0x5C7138
-static TigRect stru_5C7138 = { 290, 87, 291, 54 };
+static TigRect intgame_message_rows1to3_rect = { 290, 87, 291, 54 };
 
 // 0x5C7148
-static TigRect stru_5C7148 = { 217, 63, 364, 19 };
+static TigRect intgame_message_wide_title_rect = { 217, 63, 364, 19 };
 
 // 0x5C7158
-static TigRect stru_5C7158 = { 217, 63, 364, 78 };
+static TigRect intgame_message_wide_all_rows_rect = { 217, 63, 364, 78 };
 
 // 0x5C7168
-static TigRect stru_5C7168 = { 217, 87, 364, 54 };
+static TigRect intgame_message_wide_rows1to3_rect = { 217, 87, 364, 54 };
 
 // 0x5C7178
 static int intgame_mode_cursors[INTGAME_MODE_COUNT] = {
@@ -679,7 +750,7 @@ static int intgame_mode_cursors[INTGAME_MODE_COUNT] = {
 };
 
 // 0x5C71D0
-static UiButtonInfo stru_5C71D0[10] = {
+static UiButtonInfo intgame_level_progress_pips[10] = {
     { 211, 37, 773, TIG_BUTTON_HANDLE_INVALID },
     { 249, 37, 774, TIG_BUTTON_HANDLE_INVALID },
     { 287, 37, 775, TIG_BUTTON_HANDLE_INVALID },
@@ -692,23 +763,39 @@ static UiButtonInfo stru_5C71D0[10] = {
     { 555, 37, 782, TIG_BUTTON_HANDLE_INVALID },
 };
 
+// The fractional pip at the end of the level progress gauge. Whole pips come
+// from `intgame_level_progress_pips`; this one is blitted clipped to
+// `(cnt % 100)` percent of its width, and is never made into a button despite
+// the type.
+//
 // 0x5C7270
-static UiButtonInfo stru_5C7270 = { 216, 47, 772, TIG_BUTTON_HANDLE_INVALID };
+static UiButtonInfo intgame_level_progress_partial_pip = { 216, 47, 772, TIG_BUTTON_HANDLE_INVALID };
 
+// The TGT_* filter `target_pick_at_screen_xy_ex` picks with, narrowed while a
+// spell or skill is armed so the cursor only takes legal targets, and reset to
+// plain TGT_OBJECT on the way back to INTGAME_MODE_MAIN.
+//
 // 0x5C7280
-static uint64_t qword_5C7280 = TGT_OBJECT;
+static uint64_t intgame_target_pick_flags = TGT_OBJECT;
 
 // 0x5C7288
 static tig_window_handle_t intgame_fs_hotkey_window = TIG_WINDOW_HANDLE_INVALID;
 
 // 0x5C728C
-static int dword_5C728C[TIG_ART_AMMO_TYPE_COUNT] = {
+static int intgame_ammo_art_nums[TIG_ART_AMMO_TYPE_COUNT] = {
     /*  TIG_ART_AMMO_TYPE_ARROW */ 250,
     /* TIG_ART_AMMO_TYPE_BULLET */ 251,
     /* TIG_ART_AMMO_TYPE_CHARGE */ 252,
     /*   TIG_ART_AMMO_TYPE_FUEL */ 253,
 };
 
+// NOTE: Unreferenced, so it keeps its placeholder name. Not just unused by CE -
+// 0x5C729C has no references in the original either, so the values never
+// reached any code that could say what they meant. They read like a rect
+// (199, 495, 80, 48) behind a leading zero, which would put it in the
+// interface's lower band, but that is a guess and a name would fix it as fact.
+//
+// 0x5C729C
 static int dword_5C729C[] = {
     0,
     199,
@@ -717,8 +804,12 @@ static int dword_5C729C[] = {
     48,
 };
 
+// Keeps the PC lens's render lock paired: 1 when the lock is not held, 0 while
+// PC_LENS_MODE_BLACKOUT holds it. Both guards test `< 1` rather than assuming,
+// so setting the same mode twice cannot acquire or release twice.
+//
 // 0x5C72B0
-static int dword_5C72B0 = 1;
+static int intgame_pc_lens_renderlock_balance = 1;
 
 // 0x5C72B4
 static bool intgame_mode_scrolling[INTGAME_MODE_COUNT] = {
@@ -745,11 +836,14 @@ static bool intgame_mode_scrolling[INTGAME_MODE_COUNT] = {
     /*   INTGAME_MODE_NPC_REPAIR */ false,
 };
 
+// The scroll offset last drawn, so the clock only repaints when it moves. -1
+// cannot collide with a real offset, which is always modulo the strip widths.
+//
 // 0x5C7308
-static int dword_5C7308 = -1;
+static int intgame_clock_scroll_offset = -1;
 
 // 0x5C730C
-static int dword_5C730C[8] = {
+static int intgame_moon_phase_days[8] = {
     0,
     4,
     9,
@@ -816,14 +910,24 @@ static tig_window_handle_t intgame_iso_window = TIG_WINDOW_HANDLE_INVALID;
 // 0x64C470
 static tig_font_handle_t intgame_morph15_blue_font;
 
+// NOTE: Created in `iso_interface_create` and destroyed in
+// `iso_interface_destroy`, and never drawn into - in the original too. Those
+// are the only two instructions in the exe that name 0x64C474 (0x54A393 and
+// 0x54AA16). Troika's dead allocation, sized off the health bar; kept because
+// removing it would change what the port does.
+//
 // 0x64C474
 static TigVideoBuffer* dword_64C474;
 
 // 0x64C478
 static int intgame_max_quantity;
 
+// Widths of the clock's two scrolling strips, art 207 and 208. The clock is a
+// band that scrolls once per day: `intgame_clock_refresh` maps seconds since
+// midnight onto their combined width.
+//
 // 0x64C47C
-static int dword_64C47C[2];
+static int intgame_clock_strip_widths[2];
 
 // 0x64C484
 static int intgame_ui_primary_button_icons[UI_PRIMARY_BUTTON_COUNT];
@@ -837,11 +941,26 @@ static tig_font_handle_t intgame_flare12_red_font;
 // 0x64C4A0
 static tig_font_handle_t intgame_flare14_white_font;
 
-// 0x64C4A8
-static UiButtonInfo stru_64C4A8[5];
+// The dialogue panel's reply rows. Must match `TEXT_CONVERSATION_LINES` in
+// game/tc.c, which is what actually lays the text out.
+#define DIALOG_ROW_COUNT 5
 
+// Five invisible momentary buttons laid over the dialogue panel's reply rows,
+// one per row. Nothing reads their handles: picking a reply is
+// `tc_handle_message`'s job, and it works off the mouse's y position against
+// `tc_content_rect`. Their only job is to sit in front of the iso window so a
+// click on a reply is not also a click on the world behind it.
+//
+// 0x64C4A8
+static UiButtonInfo intgame_dialog_row_buttons[DIALOG_ROW_COUNT];
+
+// The two windows of the main interface - the top bar and the bottom panel -
+// in the same order as `intgame_interface_window_frames`, which is what
+// `find_interface_window_index` searches to decide which of the two a given
+// screen position belongs to.
+//
 // 0x64C4F8
-static tig_window_handle_t dword_64C4F8[2];
+static tig_window_handle_t intgame_interface_window_handles[2];
 
 // 0x64C500
 static tig_font_handle_t intgame_flare12_blue_font;
@@ -859,10 +978,14 @@ static TigRect intgame_pc_lens_dst_rect;
 static PcLens intgame_pc_lens;
 
 // 0x64C52C
-static tig_window_handle_t dword_64C52C;
+static tig_window_handle_t intgame_iso_window_handle;
 
+// The spell college whose five spells the spell buttons currently show;
+// `intgame_spell_buttons` is indexed `5 * college + slot`. Part of the save,
+// and restored by pressing the matching `intgame_college_buttons` radio.
+//
 // 0x64C530
-static int dword_64C530;
+static int intgame_selected_college;
 
 // 0x64C534
 static UiPrimaryButton intgame_map_button;
@@ -885,8 +1008,14 @@ static TigRect intgame_pc_lens_src_rect;
 // 0x64C670
 static tig_font_handle_t intgame_cloister18_font;
 
+// The intgame.mes number the message window shows once the mouse has gone idle
+// over one of the interface buttons - 1000 "Spells" through 1010 "Multiplayer
+// Control" - or -1 when the pointer is not on one. Set on button enter,
+// cleared on leave; the display happens on TIG_MESSAGE_MOUSE_IDLE, which is
+// what makes it a hover delay rather than an immediate label.
+//
 // 0x64C674
-static int dword_64C674;
+static int intgame_hover_msg_num;
 
 // 0x64C678
 static int intgame_quantity;
@@ -897,23 +1026,46 @@ static bool intgame_compact_interface;
 // 0x64C680
 static bool intgame_fullscreen;
 
+// The item whose magick/tech spells the MT buttons currently offer: whatever
+// was handed to `intgame_magictech_item_set`, else the PC's wielded weapon.
+// Read back through `intgame_magictech_item_get`, and dropped when the item
+// leaves the PC's inventory or is destroyed.
+//
 // 0x64C688
-static int64_t qword_64C688;
+static int64_t intgame_magictech_item;
 
+// An object queued for examining by `intgame_set_examine_obj`, described again
+// when the mouse stops picking a target so the panel falls back to it instead
+// of going blank. Consumed and cleared at that point.
+//
 // 0x64C690
-static int64_t qword_64C690;
+static int64_t intgame_examine_obj;
 
+// NOTE: Never written, here or in the original - the only instruction naming
+// 0x64C698 is the PUSH in `intgame_pc_lens_do` that passes it. So the blackout
+// path hands `iso_content_rect_cache_set` a zero rect, which is presumably the point: the
+// other two modes pass NULL and the real lens rect.
+//
 // 0x64C698
 static TigRect stru_64C698;
 
 // 0x64C6A8
 static RotatingWindowType intgame_iso_window_type;
 
+// NOTE: Write-only, in the original too - both stores are in
+// `iso_interface_window_set` (0x5506F1, 0x550701) and there are no loads of
+// 0x64C6AC anywhere. Same shape as `dword_5C6D58` just above.
+//
 // 0x64C6AC
 static RotatingWindowType dword_64C6AC;
 
+// Set once by `iso_interface_create` and never cleared, so the drawing helpers
+// can bail before the interface windows exist. Distinct from
+// `intgame_iso_interface_created`, which tracks whether it is *currently* set
+// up: `iso_interface_create` sets it and `iso_interface_destroy` clears it.
+//
 // 0x64C6B0
-static bool dword_64C6B0;
+static bool intgame_iso_interface_exists;
 
 // 0x64C6B4
 static bool intgame_iso_interface_created;
@@ -936,26 +1088,51 @@ static int intgame_message_history_curr;
 // 0x64C6CC
 static bool (*intgame_dialog_process_event_func)(TigMessage* msg);
 
+// NOTE: Read once by `intgame_clock_refresh` and never written, here and in
+// the original - the load at 0x552309 is the only instruction in the exe that
+// names 0x64C6D0. So it is always zero and the branch it guards never runs.
+//
 // 0x64C6D0
 static int dword_64C6D0;
 
+// An override for how the message window shows a message: when set, the three
+// display entry points hand off to it instead of drawing themselves.
+//
+// NOTE: Always NULL, in the original as well. Its only writer is
+// `intgame_message_window_set_display_func`, which has exactly one caller in
+// the exe (0x541552, the one CE ports as `mainmenu_ui.c`'s
+// `..._set_display_func(0)`), and that caller passes 0. So every one of those
+// three branches always takes the else. Troika's extension point, never used.
+//
 // 0x64C6D4
-static void (*dword_64C6D4)(UiMessage* ui_message);
+static void (*intgame_message_window_display_func)(UiMessage* ui_message);
 
+// Whether the left button currently held down has already issued a move order.
+// Holding it and sweeping the mouse re-issues one per tile, and the previous
+// goal is cleared first; releasing clears the flag. It also suppresses
+// `intgame_perform_action_on_target`, so a drag that began as movement cannot
+// turn into an attack partway through.
+//
 // 0x64C6D8
-static int dword_64C6D8;
+static int intgame_drag_move_active;
 
 // 0x64C6DC
 static bool intgame_fullscreen_forced;
 
+// Whether a rotating window is currently enabled, so that enabling one first
+// disables whatever was there.
+//
 // 0x64C6E0
-static bool dword_64C6E0;
+static bool intgame_iso_window_enabled;
 
 // 0x64C6E4
 static TigVideoBuffer* intgame_pc_lens_video_buffer;
 
+// Re-entry guard on the intgame mode setter, which refreshes the cursor and
+// can loop back into itself through the UI it touches.
+//
 // 0x64C6E8
-static bool dword_64C6E8;
+static bool intgame_mode_set_in_progress;
 
 // 0x64C6F0
 static unsigned int intgame_iso_window_flags;
@@ -1023,7 +1200,7 @@ bool intgame_init(GameInitInfo* init_info)
 
     memcpy(intgame_ui_primary_button_icons, intgame_ui_primary_button_normal_icons, sizeof(intgame_ui_primary_button_icons));
     intgame_map_button = UI_PRIMARY_BUTTON_TOWNMAP;
-    dword_64C674 = -1;
+    intgame_hover_msg_num = -1;
 
     return true;
 }
@@ -1033,19 +1210,23 @@ void intgame_reset(void)
 {
     int index;
 
-    dword_64C6D8 = 0;
+    intgame_drag_move_active = 0;
+    // CE (card S1): a new game, a load or a controlled-character replacement
+    // all come through here, and none of them should inherit the last
+    // character's aim.
+    called_shot_reset();
     intgame_refresh_cursor();
     hotkey_ui_reset_recent_actions();
     intgame_clock_process_callback(NULL);
     iso_interface_window_swap(ROTWIN_TYPE_MSG);
 
     for (index = 0; index < 10; index++) {
-        sub_57F210(index);
+        hotkey_ui_clear_index(index);
     }
 
     intgame_map_button = UI_PRIMARY_BUTTON_TOWNMAP;
     memcpy(intgame_ui_primary_button_icons, intgame_ui_primary_button_normal_icons, sizeof(intgame_ui_primary_button_icons));
-    sub_54AA30();
+    intgame_mode_stack_reset();
 }
 
 // 0x549F60
@@ -1056,7 +1237,7 @@ void intgame_resize(GameResizeInfo* resize_info)
     TigRect rect;
 
     hotkey_ui_end();
-    dword_64C52C = resize_info->window_handle;
+    intgame_iso_window_handle = resize_info->window_handle;
 
     if (intgame_fs_hotkey_window != TIG_WINDOW_HANDLE_INVALID) {
         tig_window_destroy(intgame_fs_hotkey_window);
@@ -1064,7 +1245,7 @@ void intgame_resize(GameResizeInfo* resize_info)
     }
 
     if (!intgame_compact_interface) {
-        hotkey_ui_start(dword_64C4F8[1], &(intgame_interface_window_frames[1]), dword_64C4F8[1], false);
+        hotkey_ui_start(intgame_interface_window_handles[1], &(intgame_interface_window_frames[1]), intgame_interface_window_handles[1], false);
 
         for (index = 0; index < 5; index++) {
             tig_window_hide(intgame_maintain_fs_windows[index]);
@@ -1104,7 +1285,9 @@ void intgame_resize(GameResizeInfo* resize_info)
         }
     }
 
-    if (tig_window_is_hidden(dword_64C52C)) {
+    // CE: a resize while the main menu hides the interface keeps it hidden
+    // (see mainmenu_ui.c's intgame_hide call); the original has no hide.
+    if (tig_window_is_hidden(intgame_iso_window_handle)) {
         intgame_hide();
     }
 }
@@ -1128,7 +1311,7 @@ bool intgame_save(TigFile* stream)
 {
     if (stream == NULL) return false;
     if (tig_file_fwrite(&intgame_iso_window_type, sizeof(intgame_iso_window_type), 1, stream) != 1) return false;
-    if (tig_file_fwrite(&dword_64C530, sizeof(dword_64C530), 1, stream) != 1) return false;
+    if (tig_file_fwrite(&intgame_selected_college, sizeof(intgame_selected_college), 1, stream) != 1) return false;
     if (!hotkey_ui_save(stream)) return false;
     if (tig_file_fwrite(intgame_ui_primary_button_icons, sizeof(*intgame_ui_primary_button_icons), UI_PRIMARY_BUTTON_COUNT, stream) != UI_PRIMARY_BUTTON_COUNT) return false;
     if (tig_file_fwrite(&intgame_map_button, sizeof(intgame_map_button), 1, stream) != 1) return false;
@@ -1145,10 +1328,10 @@ bool intgame_load(GameLoadInfo* load_info)
 
     if (load_info->stream == NULL) return false;
     if (tig_file_fread(&v1, sizeof(v1), 1, load_info->stream) != 1) return false;
-    if (tig_file_fread(&dword_64C530, sizeof(dword_64C530), 1, load_info->stream) != 1) return false;
+    if (tig_file_fread(&intgame_selected_college, sizeof(intgame_selected_college), 1, load_info->stream) != 1) return false;
 
     if (intgame_iso_window_type == ROTWIN_TYPE_SPELLS) {
-        tig_button_state_change(intgame_college_buttons[dword_64C530].button_handle, TIG_BUTTON_STATE_PRESSED);
+        tig_button_state_change(intgame_college_buttons[intgame_selected_college].button_handle, TIG_BUTTON_STATE_PRESSED);
     }
 
     if (!hotkey_ui_load(load_info)) return false;
@@ -1161,6 +1344,21 @@ bool intgame_load(GameLoadInfo* load_info)
 
     intgame_counters_refresh();
     intgame_refresh_cursor();
+
+    // UAP (0x54A2EC): force the magic/tech button to be re-evaluated on load.
+    // `intgame_mt_button_enable` only does anything when the button is currently
+    // hidden, so one left showing from before the load stays visible even when
+    // the newly wielded weapon does not qualify for it. The patch retargets this
+    // call five bytes earlier into padding that calls
+    // `intgame_mt_button_disable` and then falls straight through into the
+    // enable, giving a hide-then-reconsider.
+    //
+    // Only this call site is retargeted; the one in
+    // `intgame_notify_item_inserted_or_removed` is left alone.
+    if (uap_fixes_enabled()) {
+        intgame_mt_button_disable();
+    }
+
     intgame_mt_button_enable();
 
     obj = player_get_local_pc_obj();
@@ -1194,8 +1392,8 @@ void iso_interface_create(tig_window_handle_t window_handle)
     intgame_pc_lens_dst_rect.y = (600 - intgame_pc_lens_dst_rect.height) / 2;
     hrp_apply(&intgame_pc_lens_dst_rect, GRAVITY_CENTER_HORIZONTAL | GRAVITY_CENTER_VERTICAL);
 
-    dword_64C52C = window_handle;
-    dword_64C6B0 = 1;
+    intgame_iso_window_handle = window_handle;
+    intgame_iso_interface_exists = 1;
     intgame_iso_interface_created = false;
 
     tig_window_data(window_handle, &window_data);
@@ -1206,7 +1404,7 @@ void iso_interface_create(tig_window_handle_t window_handle)
     vb_create_info.background_color = 0;
     if (tig_video_buffer_create(&vb_create_info, &dword_64C474) != TIG_OK) {
         tig_debug_printf("iso_interface_create: ERROR: couldn't create video buffer!\n");
-        exit(EXIT_SUCCESS); // FIXME: Should be EXIT_FAILURE
+        exit(EXIT_SUCCESS); // NOTE: verified against 0x54A3D1 - original exits with status 0 (EXIT_SUCCESS).
     }
 
     window_data.flags = TIG_WINDOW_MESSAGE_FILTER;
@@ -1225,7 +1423,7 @@ void iso_interface_create(tig_window_handle_t window_handle)
 
         if (tig_art_anim_data(art_id, &art_anim_data) != TIG_OK) {
             tig_debug_printf("iso_interface_create: ERROR: couldn't grab art anim data!\n");
-            exit(EXIT_SUCCESS); // FIXME: Should be EXIT_FAILURE
+            exit(EXIT_SUCCESS); // NOTE: verified against 0x54A528 - original exits 0 (EXIT_SUCCESS).
         }
 
         window_data.background_color = art_anim_data.color_key;
@@ -1241,14 +1439,14 @@ void iso_interface_create(tig_window_handle_t window_handle)
             break;
         }
 
-        if (tig_window_create(&window_data, &(dword_64C4F8[index])) != TIG_OK) {
+        if (tig_window_create(&window_data, &(intgame_interface_window_handles[index])) != TIG_OK) {
             tig_debug_printf("iso_interface_create: ERROR: couldn't create window!\n");
-            exit(EXIT_SUCCESS); // FIXME: Should be EXIT_FAILURE
+            exit(EXIT_SUCCESS); // NOTE: verified against 0x54A53B - original exits 0 (EXIT_SUCCESS).
         }
 
         window_data.rect.x = 0;
         window_data.rect.y = 0;
-        tig_window_blit_art(dword_64C4F8[index], &art_blit_info);
+        tig_window_blit_art(intgame_interface_window_handles[index], &art_blit_info);
     }
 
     for (index = 0; index < 5; index++) {
@@ -1270,36 +1468,36 @@ void iso_interface_create(tig_window_handle_t window_handle)
     }
 
     intgame_button_create(&intgame_sleep_button_info);
-    sub_5501C0();
+    intgame_interface_controls_create();
 
     intgame_iso_interface_created = true;
-    dword_64C530 = 0;
+    intgame_selected_college = 0;
 
     for (index = 0; index < 11; index++) {
         iwid = find_interface_window_index(intgame_rotwin_text_frame[index].rect.x, intgame_rotwin_text_frame[index].rect.y);
         if (iwid == -1) {
             tig_debug_printf("iso_interface_create: ERROR: find iwid match!\n");
-            exit(EXIT_SUCCESS); // FIXME: Should be EXIT_FAILURE
+            exit(EXIT_SUCCESS); // NOTE: verified against 0x54A641 - original exits 0 (EXIT_SUCCESS).
         }
 
         intgame_rotwin_text_frame[index].rect.x -= intgame_interface_window_frames[iwid].x;
         intgame_rotwin_text_frame[index].rect.y -= intgame_interface_window_frames[iwid].y;
-        intgame_rotwin_text_frame[index].window_handle = dword_64C4F8[iwid];
+        intgame_rotwin_text_frame[index].window_handle = intgame_interface_window_handles[iwid];
     }
 
     for (index = 0; index < INTGAME_COUNTER_COUNT; index++) {
         iwid = find_interface_window_index(intgame_number_boxes[index].rect.x, intgame_number_boxes[index].rect.y);
         if (iwid == -1) {
             tig_debug_printf("iso_interface_create: ERROR: find iwid match!\n");
-            exit(EXIT_SUCCESS); // FIXME: Should be EXIT_FAILURE
+            exit(EXIT_SUCCESS); // NOTE: verified against 0x54A654 - original exits 0 (EXIT_SUCCESS).
         }
 
         intgame_number_boxes[index].rect.x -= intgame_interface_window_frames[iwid].x;
         intgame_number_boxes[index].rect.y -= intgame_interface_window_frames[iwid].y;
-        intgame_number_boxes[index].window_handle = dword_64C4F8[iwid];
+        intgame_number_boxes[index].window_handle = intgame_interface_window_handles[iwid];
     }
 
-    hotkey_ui_start(dword_64C4F8[1], &(intgame_interface_window_frames[1]), dword_64C4F8[1], false);
+    hotkey_ui_start(intgame_interface_window_handles[1], &(intgame_interface_window_frames[1]), intgame_interface_window_handles[1], false);
     intgame_button_create(&stru_5C6F30);
     intgame_button_create(&intgame_mt_button_info);
     intgame_mt_button_disable();
@@ -1323,14 +1521,14 @@ void iso_interface_create(tig_window_handle_t window_handle)
         tig_debug_printf("iso_interface_create: ERROR: clock stuff failed!\n");
         exit(EXIT_FAILURE);
     }
-    dword_64C47C[0] = art_frame_data.width;
+    intgame_clock_strip_widths[0] = art_frame_data.width;
 
     if (tig_art_interface_id_create(208, 0, 0, 0, &art_id) != TIG_OK
         || tig_art_frame_data(art_id, &art_frame_data) != TIG_OK) {
         tig_debug_printf("iso_interface_create: ERROR: clock stuff failed!\n");
         exit(EXIT_FAILURE);
     }
-    dword_64C47C[1] = art_frame_data.width;
+    intgame_clock_strip_widths[1] = art_frame_data.width;
 
     intgame_clock_process_callback(NULL);
     intgame_draw_bar(INTGAME_BAR_HEALTH);
@@ -1356,7 +1554,7 @@ void iso_interface_create(tig_window_handle_t window_handle)
 
     if (intgame_is_compact_interface()) {
         for (index = 0; index < 2; index++) {
-            tig_window_hide(dword_64C4F8[index]);
+            tig_window_hide(intgame_interface_window_handles[index]);
         }
     }
 
@@ -1372,7 +1570,7 @@ void iso_interface_create(tig_window_handle_t window_handle)
             return;
         }
 
-        // FIXME: Wrong rect (should be at 0,0).
+        // NOTE: verified against 0x54A85C/0x54A91E - original passes 0x5C6EE0 (intgame_maintain_window_rects), not a zero rect.
         tig_window_fill(intgame_maintain_fs_windows[index],
             &(intgame_maintain_window_rects[index]),
             tig_color_make(0, 0, 0));
@@ -1386,6 +1584,9 @@ void iso_interface_create(tig_window_handle_t window_handle)
         tig_button_hide(intgame_maintain_fs_buttons[index].button_handle);
     }
 
+    // CE: the interface starts hidden until the main menu lets it show
+    // (see mainmenu_ui.c's intgame_hide call); the original returns at
+    // 0x54a97e without it.
     intgame_hide();
 }
 
@@ -1396,7 +1597,7 @@ void iso_interface_destroy(void)
 
     if (intgame_iso_interface_created) {
         for (index = 0; index < 2; index++) {
-            tig_window_destroy(dword_64C4F8[index]);
+            tig_window_destroy(intgame_interface_window_handles[index]);
         }
 
         tig_font_destroy(intgame_cloister18_font);
@@ -1411,13 +1612,23 @@ void iso_interface_destroy(void)
                 intgame_maintain_fs_windows[index] = TIG_WINDOW_HANDLE_INVALID;
             }
         }
+
+        // FIX: the original leaves the flag set once the windows are gone
+        // (0x54A9A0 writes nothing to 0x64C6B4), so every guard on it still
+        // passes and draws into freed windows. The game's own shutdown does
+        // that: `gamelib_exit` runs after `gameuilib_exit`, and clearing the
+        // map interrupts a maintained spell, whose icon is redrawn
+        // (`intgame_spell_maintain_art_set`). Silent on the original's heap;
+        // a use-after-free on Linux, the same shape as the follower bar's.
+        // Found 2026-10-26 by ASan, quitting with Wall of Fire maintained.
+        intgame_iso_interface_created = false;
     }
 
     tig_video_buffer_destroy(dword_64C474);
 }
 
 // 0x54AA30
-void sub_54AA30(void)
+void intgame_mode_stack_reset(void)
 {
     intgame_mode_stack_size = 0;
     intgame_mode_stack[intgame_mode_stack_size] = INTGAME_MODE_MAIN;
@@ -1453,7 +1664,7 @@ bool intgame_button_create(UiButtonInfo* button_info)
         return false;
     }
 
-    return intgame_button_create_ex(dword_64C4F8[index], &(intgame_interface_window_frames[index]), button_info, TIG_BUTTON_MOMENTARY);
+    return intgame_button_create_ex(intgame_interface_window_handles[index], &(intgame_interface_window_frames[index]), button_info, TIG_BUTTON_MOMENTARY);
 }
 
 // 0x54AB20
@@ -1466,7 +1677,7 @@ bool button_create_flags(UiButtonInfo* button_info, unsigned int flags)
         return false;
     }
 
-    return intgame_button_create_ex(dword_64C4F8[index], &(intgame_interface_window_frames[index]), button_info, flags);
+    return intgame_button_create_ex(intgame_interface_window_handles[index], &(intgame_interface_window_frames[index]), button_info, flags);
 }
 
 // 0x54ABD0
@@ -1480,7 +1691,7 @@ bool button_create_no_art(UiButtonInfo* button_info, int width, int height)
         return false;
     }
 
-    button_data.window_handle = dword_64C4F8[index];
+    button_data.window_handle = intgame_interface_window_handles[index];
     button_data.x = button_info->x - intgame_interface_window_frames[index].x;
     button_data.y = button_info->y - intgame_interface_window_frames[index].y;
     button_data.width = width;
@@ -1504,9 +1715,6 @@ void intgame_button_destroy(UiButtonInfo* button_info)
 // 0x54AD00
 void intgame_draw_counter(int counter, int value, int digits)
 {
-    IntgameIsoWindowTypeInfo* info;
-    TigRect rect;
-    TigFont font_desc;
     char format[12];
     char str[80];
     int pos;
@@ -1518,18 +1726,6 @@ void intgame_draw_counter(int counter, int value, int digits)
     if (counter == INTGAME_COUNTER_MANA
         && intgame_iso_window_type != ROTWIN_TYPE_MAGICTECH) {
         return;
-    }
-
-    info = &(intgame_number_boxes[counter]);
-
-    tig_font_push(intgame_cloister18_font);
-
-    if (counter != INTGAME_COUNTER_POISON) {
-        info->rect.height++;
-        tig_window_fill(info->window_handle,
-            &(info->rect),
-            tig_color_make(0, 0, 0));
-        info->rect.height--;
     }
 
     if (value < 0 && (counter == INTGAME_COUNTER_MANA || counter == INTGAME_COUNTER_MONEY)) {
@@ -1547,6 +1743,35 @@ void intgame_draw_counter(int counter, int value, int digits)
     } else {
         snprintf(format, sizeof(format), "%%0%dd", digits);
         snprintf(str, sizeof(str), format, value);
+    }
+
+    intgame_draw_counter_text(counter, str, intgame_cloister18_font);
+}
+
+// CE (the Combat Rebalance displays): the drawing half of
+// `intgame_draw_counter`, split from its number formatting so the ammunition
+// counter can show a loaded gun's text in a smaller font. The stock counters
+// pass Cloister 18 and draw as before.
+static void intgame_draw_counter_text(int counter, const char* str, tig_font_handle_t font)
+{
+    IntgameIsoWindowTypeInfo* info;
+    TigRect rect;
+    TigFont font_desc;
+
+    if (!intgame_iso_interface_created) {
+        return;
+    }
+
+    info = &(intgame_number_boxes[counter]);
+
+    tig_font_push(font);
+
+    if (counter != INTGAME_COUNTER_POISON) {
+        info->rect.height++;
+        tig_window_fill(info->window_handle,
+            &(info->rect),
+            tig_color_make(0, 0, 0));
+        info->rect.height--;
     }
 
     font_desc.str = str;
@@ -1607,7 +1832,7 @@ void intgame_draw_bar_rect(TigRect* rect)
     int filled_height;
     int empty_height;
 
-    if (!dword_64C6B0) {
+    if (!intgame_iso_interface_exists) {
         return;
     }
 
@@ -1633,7 +1858,7 @@ void intgame_draw_bar_rect(TigRect* rect)
             art_blit_info.src_rect = &blit_rect;
             art_blit_info.dst_rect = &blit_rect;
             art_blit_info.flags = 0;
-            tig_window_blit_art(dword_64C4F8[1], &art_blit_info);
+            tig_window_blit_art(intgame_interface_window_handles[1], &art_blit_info);
         }
 
         if (bar == INTGAME_BAR_HEALTH) {
@@ -1675,7 +1900,7 @@ void intgame_draw_bar_rect(TigRect* rect)
                 art_blit_info.flags = 0;
                 art_blit_info.src_rect = &tmp_rect;
                 art_blit_info.dst_rect = &dst_rect;
-                tig_window_blit_art(dword_64C4F8[1], &art_blit_info);
+                tig_window_blit_art(intgame_interface_window_handles[1], &art_blit_info);
             }
         }
 
@@ -1714,7 +1939,7 @@ void intgame_draw_bar_rect(TigRect* rect)
                 art_blit_info.flags = 0;
                 art_blit_info.src_rect = &tmp_rect;
                 art_blit_info.dst_rect = &dst_rect;
-                tig_window_blit_art(dword_64C4F8[1], &art_blit_info);
+                tig_window_blit_art(intgame_interface_window_handles[1], &art_blit_info);
             }
         }
 
@@ -1748,9 +1973,12 @@ void intgame_counters_refresh(void)
     int ammo_type;
     tig_art_id_t art_id;
     int mana;
+    int capacity;
 
     qty = 0;
     art_num = 474;
+    item_obj = OBJ_HANDLE_NULL;
+    capacity = 0;
     pc_obj = player_get_local_pc_obj();
 
     if (pc_obj != OBJ_HANDLE_NULL) {
@@ -1759,7 +1987,8 @@ void intgame_counters_refresh(void)
             ammo_type = item_weapon_ammo_type(item_obj);
             if (ammo_type != 10000) {
                 qty = item_ammo_quantity_get(pc_obj, ammo_type);
-                art_num = dword_5C728C[ammo_type];
+                art_num = intgame_ammo_art_nums[ammo_type];
+                capacity = reload_display_capacity(item_obj);
             } else {
                 qty = obj_field_int32_get(item_obj, OBJ_F_ITEM_MANA_STORE);
                 if (qty > 0) {
@@ -1773,14 +2002,20 @@ void intgame_counters_refresh(void)
         }
     }
 
-    intgame_draw_counter(INTGAME_COUNTER_MONEY, qty, 6);
+    // CE (the Combat Rebalance displays): a gun under `firearm reloading`
+    // shows what it has loaded beside the spare rounds.
+    if (capacity > 0) {
+        intgame_draw_loaded_counter(item_obj, capacity, qty);
+    } else {
+        intgame_draw_counter(INTGAME_COUNTER_MONEY, qty, 6);
+    }
     tig_art_interface_id_create(art_num, 0, 0, 0, &art_id);
     intgame_ammo_icon_refresh(art_id);
 
-    if (qword_64C688 != OBJ_HANDLE_NULL
+    if (intgame_magictech_item != OBJ_HANDLE_NULL
         && intgame_iso_window_type == ROTWIN_TYPE_MAGICTECH) {
-        if ((obj_field_int32_get(qword_64C688, OBJ_F_ITEM_FLAGS) & OIF_IDENTIFIED) != 0) {
-            mana = obj_field_int32_get(qword_64C688, OBJ_F_ITEM_SPELL_MANA_STORE);
+        if ((obj_field_int32_get(intgame_magictech_item, OBJ_F_ITEM_FLAGS) & OIF_IDENTIFIED) != 0) {
+            mana = obj_field_int32_get(intgame_magictech_item, OBJ_F_ITEM_SPELL_MANA_STORE);
             if (mana >= 0) {
                 intgame_draw_counter(INTGAME_COUNTER_MANA, mana, 3);
             } else {
@@ -1790,6 +2025,49 @@ void intgame_counters_refresh(void)
             intgame_draw_counter(INTGAME_COUNTER_MANA, -2, 3);
         }
     }
+}
+
+// CE (the Combat Rebalance displays; zsogg, 2026-10-21): the ammunition
+// counter for a gun under `firearm reloading` - its loaded shots over its
+// capacity, then the spare rounds, "3/7 24", or "JAM 24" while it is jammed.
+// Drawn in Flare 14 when the box holds it, else Flare 12, and the loaded part
+// alone when neither does.
+static void intgame_draw_loaded_counter(int64_t weapon_obj, int capacity, int spare)
+{
+    tig_font_handle_t fonts[2];
+    char loaded[16];
+    char str[48];
+    TigFont font_desc;
+    int font;
+
+    if (!intgame_iso_interface_created) {
+        return;
+    }
+
+    fonts[0] = intgame_flare14_white_font;
+    fonts[1] = intgame_flare12_white_font;
+
+    if (reload_jammed(weapon_obj)) {
+        snprintf(loaded, sizeof(loaded), "JAM");
+    } else {
+        snprintf(loaded, sizeof(loaded), "%d/%d", reload_loaded_get(weapon_obj), capacity);
+    }
+    snprintf(str, sizeof(str), "%s %d", loaded, spare);
+
+    for (font = 0; font < 2; font++) {
+        tig_font_push(fonts[font]);
+        font_desc.str = str;
+        font_desc.width = 0;
+        tig_font_measure(&font_desc);
+        tig_font_pop();
+
+        if (font_desc.width < intgame_number_boxes[INTGAME_COUNTER_MONEY].rect.width) {
+            intgame_draw_counter_text(INTGAME_COUNTER_MONEY, str, fonts[font]);
+            return;
+        }
+    }
+
+    intgame_draw_counter_text(INTGAME_COUNTER_MONEY, loaded, fonts[1]);
 }
 
 // 0x54B500
@@ -1804,7 +2082,7 @@ void intgame_ammo_icon_refresh(tig_art_id_t art_id)
     index = find_interface_window_index(intgame_ammo_button_info.x, intgame_ammo_button_info.y);
     if (index == -1) {
         tig_debug_printf("intgame_ammo_icon_refresh: ERROR: couldn't find iwid match!\n");
-        exit(EXIT_SUCCESS); // FIXME: Should be EXIT_FAILURE.
+        exit(EXIT_SUCCESS); // NOTE: verified against 0x54B52D - original exits 0 (EXIT_SUCCESS).
     }
 
     blt.art_id = art_id;
@@ -1823,11 +2101,11 @@ void intgame_ammo_icon_refresh(tig_art_id_t art_id)
     blt.flags = 0;
     blt.src_rect = &src_rect;
     blt.dst_rect = &dst_rect;
-    tig_window_blit_art(dword_64C4F8[index], &blt);
+    tig_window_blit_art(intgame_interface_window_handles[index], &blt);
 }
 
 // 0x54B5D0
-bool sub_54B5D0(TigMessage* msg)
+bool intgame_process_message(TigMessage* msg)
 {
     MesFileEntry mes_file_entry;
     UiMessage ui_message;
@@ -1867,7 +2145,7 @@ bool sub_54B5D0(TigMessage* msg)
             if (msg->type == TIG_MESSAGE_KEYBOARD
                 && msg->data.keyboard.key == SDLK_SPACE
                 && msg->data.keyboard.pressed) {
-                combat_turn_based_toggle();
+                intgame_turn_based_toggle();
                 return true;
             }
             return false;
@@ -1880,8 +2158,8 @@ bool sub_54B5D0(TigMessage* msg)
         }
 
         if (msg->data.mouse.event == TIG_MESSAGE_MOUSE_IDLE) {
-            if (dword_64C674 != -1) {
-                mes_file_entry.num = dword_64C674;
+            if (intgame_hover_msg_num != -1) {
+                mes_file_entry.num = intgame_hover_msg_num;
                 ui_message.type = UI_MSG_TYPE_FEEDBACK;
                 if (mes_search(intgame_mes_file, &mes_file_entry)) {
                     ui_message.str = mes_file_entry.str;
@@ -1930,7 +2208,7 @@ bool sub_54B5D0(TigMessage* msg)
             case INTGAME_MODE_CHAREDIT:
             case INTGAME_MODE_SCHEMATIC:
             case INTGAME_MODE_WRITTEN:
-                if (tig_window_data(dword_64C52C, &window_data) == TIG_OK) {
+                if (tig_window_data(intgame_iso_window_handle, &window_data) == TIG_OK) {
                     if (msg->data.mouse.x < window_data.rect.x
                         || msg->data.mouse.x - window_data.rect.x > window_data.rect.width) {
                         intgame_mode_set(INTGAME_MODE_MAIN);
@@ -1951,17 +2229,17 @@ bool sub_54B5D0(TigMessage* msg)
             break;
         case TIG_MESSAGE_MOUSE_RIGHT_BUTTON_UP:
             if (inven_ui_drag_item_obj_get() != OBJ_HANDLE_NULL) {
-                sub_57DC20();
+                hotkey_ui_begin_inventory_drag();
             }
-            if (sub_57E8D0(TIG_MESSAGE_MOUSE_RIGHT_BUTTON_UP)) {
+            if (hotkey_ui_drop(TIG_MESSAGE_MOUSE_RIGHT_BUTTON_UP)) {
                 return true;
             }
             break;
         case TIG_MESSAGE_MOUSE_LEFT_BUTTON_UP:
             if (inven_ui_drag_item_obj_get() != OBJ_HANDLE_NULL) {
-                sub_57DC20();
+                hotkey_ui_begin_inventory_drag();
             }
-            if (sub_57E8D0(TIG_MESSAGE_MOUSE_LEFT_BUTTON_UP)) {
+            if (hotkey_ui_drop(TIG_MESSAGE_MOUSE_LEFT_BUTTON_UP)) {
                 return true;
             }
             break;
@@ -2017,13 +2295,15 @@ bool sub_54B5D0(TigMessage* msg)
             }
 
             if (msg->data.button.button_handle == intgame_primary_buttons[INTGAME_PRIMARY_BUTTON_CHAR].button_handle) {
-                sub_552740(player_get_local_pc_obj(), CHAREDIT_MODE_ACTIVE);
+                intgame_open_charedit(player_get_local_pc_obj(), CHAREDIT_MODE_ACTIVE);
                 return true;
             }
 
+            // FIX (porting bug #269): the press is consumed only if the
+            // inventory opened (0x54b9ce call 0x572240 returns its eax); CE
+            // always consumed it.
             if (msg->data.button.button_handle == intgame_primary_buttons[INTGAME_PRIMARY_BUTTON_INVENTORY].button_handle) {
-                inven_ui_open(player_get_local_pc_obj(), OBJ_HANDLE_NULL, INVEN_UI_MODE_INVENTORY);
-                return true;
+                return inven_ui_open(player_get_local_pc_obj(), OBJ_HANDLE_NULL, INVEN_UI_MODE_INVENTORY);
             }
 
             if (msg->data.button.button_handle == intgame_primary_buttons[INTGAME_PRIMARY_BUTTON_MAP].button_handle) {
@@ -2042,38 +2322,38 @@ bool sub_54B5D0(TigMessage* msg)
             }
 
             if (msg->data.button.button_handle == intgame_mt_button_info.button_handle) {
-                sub_556EA0(OBJ_HANDLE_NULL);
+                intgame_magictech_item_set(OBJ_HANDLE_NULL);
                 return true;
             }
 
             switch (intgame_iso_window_type) {
             case ROTWIN_TYPE_MSG:
-                if (msg->data.button.button_handle == stru_5C65F8[1].button_handle) {
+                if (msg->data.button.button_handle == intgame_message_scroll_buttons[1].button_handle) {
                     if (inven_ui_drag_item_obj_get() == OBJ_HANDLE_NULL) {
                         intgame_message_history_scroll_up();
                         return true;
                     }
-                    sub_575770();
+                    inven_ui_drop_dragged_item();
                     intgame_refresh_cursor();
                     return true;
                 }
-                if (msg->data.button.button_handle == stru_5C65F8[0].button_handle) {
+                if (msg->data.button.button_handle == intgame_message_scroll_buttons[0].button_handle) {
                     if (inven_ui_drag_item_obj_get() == OBJ_HANDLE_NULL) {
                         intgame_message_history_scroll_down();
                         return true;
                     }
-                    sub_575770();
+                    inven_ui_drop_dragged_item();
                     intgame_refresh_cursor();
                     return true;
                 }
                 break;
             case ROTWIN_TYPE_SPELLS:
                 for (index = 0; index < 5; index++) {
-                    if (intgame_spell_buttons[5 * dword_64C530 + index].art_num != -1
-                        && msg->data.button.button_handle == intgame_spell_buttons[5 * dword_64C530 + index].button_handle) {
-                        if (spell_is_known(player_get_local_pc_obj(), 5 * dword_64C530 + index)) {
-                            sub_57EFA0(3, 5 * dword_64C530 + index, OBJ_HANDLE_NULL);
-                            spell_ui_activate(player_get_local_pc_obj(), 5 * dword_64C530 + index);
+                    if (intgame_spell_buttons[5 * intgame_selected_college + index].art_num != -1
+                        && msg->data.button.button_handle == intgame_spell_buttons[5 * intgame_selected_college + index].button_handle) {
+                        if (spell_is_known(player_get_local_pc_obj(), 5 * intgame_selected_college + index)) {
+                            hotkey_ui_add_recent_action(3, 5 * intgame_selected_college + index, OBJ_HANDLE_NULL);
+                            spell_ui_activate(player_get_local_pc_obj(), 5 * intgame_selected_college + index);
                             return true;
                         }
                     }
@@ -2081,9 +2361,9 @@ bool sub_54B5D0(TigMessage* msg)
                 break;
             case ROTWIN_TYPE_SKILLS:
                 for (index = 0; index < 4; index++) {
-                    if (msg->data.button.button_handle == stru_5C6C68[index].button_handle) {
-                        sub_57EFA0(2, index, OBJ_HANDLE_NULL);
-                        sub_579FA0(player_get_local_pc_obj(), index);
+                    if (msg->data.button.button_handle == intgame_skill_buttons[index].button_handle) {
+                        hotkey_ui_add_recent_action(2, index, OBJ_HANDLE_NULL);
+                        skill_ui_begin(player_get_local_pc_obj(), index);
                         return true;
                     }
                 }
@@ -2096,23 +2376,23 @@ bool sub_54B5D0(TigMessage* msg)
                 for (index = 0; index < 5; index++) {
                     if (intgame_mt_spell_buttons[index].art_num != -1
                         && msg->data.button.button_handle == intgame_mt_spell_buttons[index].button_handle) {
-                        sub_57C040(qword_64C688, index);
+                        spell_ui_item_spell_activate(intgame_magictech_item, index);
                         return true;
                     }
                 }
                 break;
             case ROTWIN_TYPE_MAP_NOTE:
-                if (msg->data.button.button_handle == stru_5C6CA8[0].button_handle) {
+                if (msg->data.button.button_handle == intgame_map_note_buttons[0].button_handle) {
                     textedit_ui_clear();
                     return true;
                 }
 
-                if (msg->data.button.button_handle == stru_5C6CA8[1].button_handle) {
+                if (msg->data.button.button_handle == intgame_map_note_buttons[1].button_handle) {
                     textedit_ui_restore();
                     return true;
                 }
 
-                if (msg->data.button.button_handle == stru_5C6CA8[2].button_handle) {
+                if (msg->data.button.button_handle == intgame_map_note_buttons[2].button_handle) {
                     textedit_ui_submit();
                     return true;
                 }
@@ -2125,7 +2405,7 @@ bool sub_54B5D0(TigMessage* msg)
                 }
 
                 if (msg->data.button.button_handle == intgame_quantity_buttons[INTGAME_QUANTITY_BUTTON_OK].button_handle) {
-                    sub_578B80(intgame_quantity);
+                    inven_ui_send_transfer_packet(intgame_quantity);
                     intgame_mode_set(INTGAME_MODE_MAIN);
                     return true;
                 }
@@ -2180,9 +2460,9 @@ bool sub_54B5D0(TigMessage* msg)
                 for (index = 0; index < COLLEGE_COUNT; index++) {
                     if (spell_college_small_icon(index) != -1
                         && msg->data.button.button_handle == intgame_college_buttons[index].button_handle) {
-                        intgame_spells_hide_college_spells(dword_64C530);
-                        dword_64C530 = index;
-                        intgame_spells_show_college_spells(dword_64C530);
+                        intgame_spells_hide_college_spells(intgame_selected_college);
+                        intgame_selected_college = index;
+                        intgame_spells_show_college_spells(intgame_selected_college);
                         return true;
                     }
                 }
@@ -2205,8 +2485,8 @@ bool sub_54B5D0(TigMessage* msg)
                 break;
             case ROTWIN_TYPE_MAP_NOTE:
                 for (index = 3; index < 6; index++) {
-                    if (msg->data.button.button_handle == stru_5C6CA8[index].button_handle) {
-                        sub_564000(index - 3);
+                    if (msg->data.button.button_handle == intgame_map_note_buttons[index].button_handle) {
+                        wmap_ui_set_note_type(index - 3);
                         return true;
                     }
                 }
@@ -2220,7 +2500,7 @@ bool sub_54B5D0(TigMessage* msg)
 
         if (msg->data.button.state == TIG_BUTTON_STATE_MOUSE_INSIDE) {
             if (msg->data.button.button_handle == intgame_clock_button_info.button_handle) {
-                datetime = sub_45A7C0();
+                datetime = timeevent_current_datetime();
 
                 mes_file_entry.num = 22; // "Current Time"
                 mes_get_msg(intgame_mes_file, &mes_file_entry);
@@ -2245,52 +2525,56 @@ bool sub_54B5D0(TigMessage* msg)
             }
 
             if (msg->data.button.button_handle == intgame_secondary_buttons[INTGAME_SECONDARY_BUTTON_SPELLS].button_handle) {
-                dword_64C674 = 1000; // "Spells"
+                intgame_hover_msg_num = 1000; // "Spells"
                 return true;
             }
 
             if (msg->data.button.button_handle == intgame_secondary_buttons[INTGAME_SECONDARY_BUTTON_SKILLS].button_handle) {
-                dword_64C674 = 1001; // "Skills"
+                intgame_hover_msg_num = 1001; // "Skills"
                 return true;
             }
 
             if (msg->data.button.button_handle == intgame_secondary_buttons[INTGAME_SECONDARY_BUTTON_COMBAT].button_handle) {
-                dword_64C674 = 1002; // "Combat Toggle"
+                intgame_hover_msg_num = 1002; // "Combat Toggle"
                 return true;
             }
 
             if (msg->data.button.button_handle == intgame_secondary_buttons[INTGAME_SECONDARY_BUTTON_SCHEMATICS].button_handle) {
-                dword_64C674 = 1003; // "Schematics"
+                intgame_hover_msg_num = 1003; // "Schematics"
                 return true;
             }
 
             if (msg->data.button.button_handle == intgame_primary_buttons[INTGAME_PRIMARY_BUTTON_LOGBOOK].button_handle) {
-                dword_64C674 = 1004; // "Log Book"
+                intgame_hover_msg_num = 1004; // "Log Book"
                 return true;
             }
 
             if (msg->data.button.button_handle == intgame_primary_buttons[INTGAME_PRIMARY_BUTTON_CHAR].button_handle) {
-                dword_64C674 = 1005; // "Character Editor"
+                intgame_hover_msg_num = 1005; // "Character Editor"
                 return true;
             }
 
             if (msg->data.button.button_handle == intgame_primary_buttons[INTGAME_PRIMARY_BUTTON_INVENTORY].button_handle) {
-                dword_64C674 = 1006; // "Inventory"
+                intgame_hover_msg_num = 1006; // "Inventory"
                 return true;
             }
 
             if (msg->data.button.button_handle == intgame_primary_buttons[INTGAME_PRIMARY_BUTTON_MAP].button_handle) {
-                dword_64C674 = 1007; // "Maps"
+                intgame_hover_msg_num = 1007; // "Maps"
                 return true;
             }
 
             if (msg->data.button.button_handle == intgame_primary_buttons[INTGAME_PRIMARY_BUTTON_FATE].button_handle) {
-                dword_64C674 = 1008; // "Fate Points"
+                intgame_hover_msg_num = 1008; // "Fate Points"
                 return true;
             }
 
+            // FIX (porting bug #268): the sleep button's hover is consumed
+            // like the others (0x54c172 mov eax,1); CE fell through and
+            // returned false.
             if (msg->data.button.button_handle == intgame_sleep_button_info.button_handle) {
-                dword_64C674 = (tig_net_is_active()) ? 1010 : 1009;
+                intgame_hover_msg_num = (tig_net_is_active()) ? 1010 : 1009;
+                return true;
             }
 
             switch (intgame_iso_window_type) {
@@ -2302,8 +2586,8 @@ bool sub_54B5D0(TigMessage* msg)
                     }
                 }
                 for (index = 0; index < 5; index++) {
-                    if (msg->data.button.button_handle == intgame_spell_buttons[5 * dword_64C530 + index].button_handle) {
-                        intgame_message_window_display_spell(5 * dword_64C530 + index);
+                    if (msg->data.button.button_handle == intgame_spell_buttons[5 * intgame_selected_college + index].button_handle) {
+                        intgame_message_window_display_spell(5 * intgame_selected_college + index);
                         return true;
                     }
                 }
@@ -2311,21 +2595,21 @@ bool sub_54B5D0(TigMessage* msg)
             case ROTWIN_TYPE_MAGICTECH:
                 for (index = 0; index < 5; index++) {
                     if (msg->data.button.button_handle == intgame_mt_spell_buttons[index].button_handle) {
-                        intgame_message_window_display_spell(mt_item_spell(qword_64C688, index));
+                        intgame_message_window_display_spell(mt_item_spell(intgame_magictech_item, index));
                         return true;
                     }
                 }
                 break;
             case ROTWIN_TYPE_SKILLS:
                 for (index = 0; index < 4; index++) {
-                    if (msg->data.button.button_handle == stru_5C6C68[index].button_handle) {
+                    if (msg->data.button.button_handle == intgame_skill_buttons[index].button_handle) {
                         intgame_message_window_display_skill(index);
                         return true;
                     }
                 }
                 break;
             case ROTWIN_TYPE_MSG:
-                if (msg->data.button.button_handle == stru_5C65F8[1].button_handle) {
+                if (msg->data.button.button_handle == intgame_message_scroll_buttons[1].button_handle) {
                     if (inven_ui_drag_item_obj_get() == OBJ_HANDLE_NULL) {
                         art_id = tig_mouse_cursor_get_art_id();
                         switch (tig_art_num_get(art_id)) {
@@ -2340,7 +2624,7 @@ bool sub_54B5D0(TigMessage* msg)
                     }
                     return true;
                 }
-                if (msg->data.button.button_handle == stru_5C65F8[0].button_handle) {
+                if (msg->data.button.button_handle == intgame_message_scroll_buttons[0].button_handle) {
                     if (inven_ui_drag_item_obj_get() == OBJ_HANDLE_NULL) {
                         art_id = tig_mouse_cursor_get_art_id();
                         switch (tig_art_num_get(art_id)) {
@@ -2515,13 +2799,35 @@ bool sub_54B5D0(TigMessage* msg)
         }
 
         if (msg->data.keyboard.pressed) {
+            // FIX (porting bug #267): Enter is handled first, then nothing
+            // else while the main menu is up (0x54c63c call 0x541680,
+            // 0x54c643 jne 0x54b675), and L opens the logbook (jump table
+            // 0x54c85c case 4, 0x54c6a3 call 0x53f020); CE ran the hotkeys
+            // under the main menu and had no L.
+            bool handled = false;
+
+            if (msg->data.keyboard.key == SDLK_RETURN) {
+                if (intgame_iso_window_type == ROTWIN_TYPE_QUANTITY) {
+                    inven_ui_send_transfer_packet(intgame_quantity);
+                    intgame_mode_set(INTGAME_MODE_MAIN);
+                    handled = true;
+                } else if (!mainmenu_ui_is_active()) {
+                    broadcast_ui_open();
+                    handled = true;
+                }
+            }
+
+            if (mainmenu_ui_is_active()) {
+                return false;
+            }
+
             switch (msg->data.keyboard.key) {
             case SDLK_SPACE:
-                combat_turn_based_toggle();
+                intgame_turn_based_toggle();
                 gsound_play_sfx(0, 1);
                 return true;
             case SDLK_C:
-                sub_552740(player_get_local_pc_obj(), CHAREDIT_MODE_ACTIVE);
+                intgame_open_charedit(player_get_local_pc_obj(), CHAREDIT_MODE_ACTIVE);
                 gsound_play_sfx(0, 1);
                 return true;
             case SDLK_F:
@@ -2530,6 +2836,10 @@ bool sub_54B5D0(TigMessage* msg)
                 return true;
             case SDLK_I:
                 inven_ui_open(player_get_local_pc_obj(), OBJ_HANDLE_NULL, INVEN_UI_MODE_INVENTORY);
+                gsound_play_sfx(0, 1);
+                return true;
+            case SDLK_L:
+                logbook_ui_open(player_get_local_pc_obj());
                 gsound_play_sfx(0, 1);
                 return true;
             case SDLK_R:
@@ -2548,15 +2858,19 @@ bool sub_54B5D0(TigMessage* msg)
                 wmap_ui_open();
                 gsound_play_sfx(0, 1);
                 return true;
-            case SDLK_RETURN:
-                if (intgame_iso_window_type == ROTWIN_TYPE_QUANTITY) {
-                    sub_578B80(intgame_quantity);
-                    intgame_mode_set(INTGAME_MODE_MAIN);
-                    gsound_play_sfx(0, 1);
-                } else if (!mainmenu_ui_is_active()) {
-                    broadcast_ui_open();
-                    gsound_play_sfx(0, 1);
+            case SDLK_Q:
+                // CE (reload prototype session 2): Reload, zsogg's choice of key
+                // (2026-09-25) - no handler used Q. Only under `firearm
+                // reloading`; otherwise Q still does nothing.
+                if (feature_enabled(FEATURE_FIREARM_RELOADING)) {
+                    reload_command(player_get_local_pc_obj());
+                    return true;
                 }
+                break;
+            }
+
+            if (handled) {
+                gsound_play_sfx(0, 1);
                 return true;
             }
         }
@@ -2576,7 +2890,12 @@ bool iso_interface_message_filter(TigMessage* msg)
 {
     // NOTE: Strange case - this function is huge but it's binary identical to
     // 0x54B5D0.
-    return sub_54B5D0(msg);
+    //
+    // UAP (0x54C913): this delegate's call is retargeted to the dialog-guard
+    // cave at 0x57DC57 just before `hotkey_ui_process_event`. That guard is
+    // ported inside `hotkey_ui_process_event`, so CE needs no address-level
+    // retarget.
+    return intgame_process_message(msg);
 }
 
 // 0x54DBF0
@@ -2612,7 +2931,7 @@ bool handle_button_unhover(TigMessage* msg)
         return false;
     }
 
-    sub_54ECD0();
+    intgame_examine_refresh();
 
     if (msg->data.button.button_handle == intgame_secondary_buttons[INTGAME_SECONDARY_BUTTON_SPELLS].button_handle
         || msg->data.button.button_handle == intgame_secondary_buttons[INTGAME_SECONDARY_BUTTON_SKILLS].button_handle
@@ -2624,15 +2943,15 @@ bool handle_button_unhover(TigMessage* msg)
         || msg->data.button.button_handle == intgame_primary_buttons[INTGAME_PRIMARY_BUTTON_MAP].button_handle
         || msg->data.button.button_handle == intgame_primary_buttons[INTGAME_PRIMARY_BUTTON_FATE].button_handle
         || msg->data.button.button_handle == intgame_sleep_button_info.button_handle) {
-        dword_64C674 = -1;
+        intgame_hover_msg_num = -1;
         intgame_message_window_clear();
         return true;
     }
 
     switch (intgame_iso_window_type) {
     case ROTWIN_TYPE_MSG:
-        if (msg->data.button.button_handle == stru_5C65F8[1].button_handle
-            || msg->data.button.button_handle == stru_5C65F8[0].button_handle) {
+        if (msg->data.button.button_handle == intgame_message_scroll_buttons[1].button_handle
+            || msg->data.button.button_handle == intgame_message_scroll_buttons[0].button_handle) {
             if (inven_ui_drag_item_obj_get() == OBJ_HANDLE_NULL) {
                 intgame_refresh_cursor();
             }
@@ -2690,7 +3009,15 @@ void intgame_process_event(TigMessage* msg)
         && !msg->data.keyboard.pressed
         && msg->data.keyboard.scancode >= SDL_SCANCODE_1
         && msg->data.keyboard.scancode <= SDL_SCANCODE_0) {
-        sub_57F1D0(msg->data.keyboard.scancode - SDL_SCANCODE_1);
+        // UAP (0x57F155): the number-row hotkeys do nothing while a dialog is
+        // up - the same guard as `hotkey_ui_process_event`, and the reason for
+        // it: the digit keys pick dialog options, so without this they fired a
+        // hotkey at the same time. The patch redirects this call into ten bytes
+        // of padding before `button_create_no_art` that tail-jumps to
+        // `hotkey_ui_activate_slot` only when no dialog handler is installed.
+        if (!uap_fixes_enabled() || !intgame_dialog_is_active()) {
+            hotkey_ui_activate_slot(msg->data.keyboard.scancode - SDL_SCANCODE_1);
+        }
     }
 
     switch (intgame_mode_get()) {
@@ -2699,8 +3026,8 @@ void intgame_process_event(TigMessage* msg)
         case TIG_MESSAGE_MOUSE:
             switch (msg->data.mouse.event) {
             case TIG_MESSAGE_MOUSE_LEFT_BUTTON_DOWN:
-                if (sub_5517A0(msg)
-                    && sub_552050(msg->data.mouse.x, msg->data.mouse.y, &td)) {
+                if (intgame_msg_is_over_iso_window(msg)
+                    && intgame_target_pick(msg->data.mouse.x, msg->data.mouse.y, &td)) {
                     if (td.is_loc) {
                         if (inven_ui_drag_item_obj_get() != OBJ_HANDLE_NULL) {
                             int64_t v2;
@@ -2708,7 +3035,7 @@ void intgame_process_event(TigMessage* msg)
                             v2 = inven_ui_drag_item_obj_get();
                             if (hotkey_ui_is_dragging()) {
                                 hotkey_ui_cancel_drag();
-                                sub_573740(v2, false);
+                                inven_ui_begin_drag_transfer(v2, false);
                                 if (inven_ui_drag_item_obj_get() != OBJ_HANDLE_NULL) {
                                     v2 = inven_ui_drag_item_obj_get();
                                 }
@@ -2716,11 +3043,16 @@ void intgame_process_event(TigMessage* msg)
 
                             if (!hotkey_ui_is_dragging()) {
                                 if (critter_is_active(pc_obj)) {
-                                    sub_573840();
+                                    inven_ui_drag_clear();
                                     intgame_refresh_cursor();
-                                    anim_goal_throw_item(pc_obj, v2, td.loc);
+                                    // CE (`exertion`): a throw that cannot
+                                    // be paid for is refused before it
+                                    // starts; the item stays in the pack.
+                                    if (!combat_throw_refused(pc_obj)) {
+                                        anim_goal_throw_item(pc_obj, v2, td.loc);
+                                    }
                                 } else {
-                                    sub_575770();
+                                    inven_ui_drop_dragged_item();
                                 }
                             }
                         } else if (critter_is_active(pc_obj)
@@ -2733,18 +3065,18 @@ void intgame_process_event(TigMessage* msg)
                                 anim_goal_move_to_tile(pc_obj, td.loc);
                             }
 
-                            if (dword_64C6D8) {
-                                sub_436CF0();
+                            if (intgame_drag_move_active) {
+                                anim_scratch_goal_turn_on_stop_at_blockers();
                             }
-                            dword_64C6D8 = true;
+                            intgame_drag_move_active = true;
                         }
-                    } else if (!dword_64C6D8) {
-                        sub_54ED30(&td);
+                    } else if (!intgame_drag_move_active) {
+                        intgame_perform_action_on_target(&td);
                     }
                 }
                 break;
             case TIG_MESSAGE_MOUSE_LEFT_BUTTON_UP:
-                dword_64C6D8 = false;
+                intgame_drag_move_active = false;
                 break;
             case TIG_MESSAGE_MOUSE_RIGHT_BUTTON_UP:
                 if (pc_obj != OBJ_HANDLE_NULL) {
@@ -2759,22 +3091,22 @@ void intgame_process_event(TigMessage* msg)
                         && !critter_is_prone(pc_obj)) {
                         if (combat_critter_is_combat_mode_active(pc_obj)) {
                             if (anim_is_current_goal_type(pc_obj, AG_ANIM_FIDGET, NULL)
-                                || !sub_423300(pc_obj, 0)) {
+                                || !anim_is_busy(pc_obj, 0)) {
                                 intgame_combat_mode_toggle();
                             }
                         } else {
                             if (critter_is_concealed(pc_obj)
-                                && !sub_423300(pc_obj, NULL)) {
+                                && !anim_is_busy(pc_obj, NULL)) {
                                 critter_set_concealed(pc_obj, false);
                             }
                         }
 
-                        if (sub_424070(pc_obj, 3, 0, 0)) {
-                            sub_4B4320(pc_obj);
+                        if (anim_interrupt_all_goals_of_obj(pc_obj, 3, 0, 0)) {
+                            combat_critter_fidget_restart(pc_obj);
 
                             tig_mouse_get_state(&mouse_state);
                             if (location_at(mouse_state.x, mouse_state.y, &loc)
-                                && sub_5517A0(msg)) {
+                                && intgame_msg_is_over_iso_window(msg)) {
                                 int64_t pc_loc;
                                 tig_art_id_t aid;
                                 int rot;
@@ -2782,7 +3114,7 @@ void intgame_process_event(TigMessage* msg)
                                 pc_loc = obj_field_int64_get(pc_obj, OBJ_F_LOCATION);
                                 aid = obj_field_int32_get(pc_obj, OBJ_F_CURRENT_AID);
                                 rot = location_rot(pc_loc, loc);
-                                if (!sub_423300(pc_obj, 0)) {
+                                if (!anim_is_busy(pc_obj, 0)) {
                                     anim_goal_rotate(pc_obj, rot);
                                 } else if (anim_is_current_goal_type(pc_obj, AG_ANIM_FIDGET, NULL)) {
                                     object_set_current_aid(pc_obj, tig_art_id_rotation_set(aid, rot));
@@ -2792,13 +3124,13 @@ void intgame_process_event(TigMessage* msg)
                     }
 
                     if (inven_ui_drag_item_obj_get() != OBJ_HANDLE_NULL) {
-                        sub_575770();
+                        inven_ui_drop_dragged_item();
                         intgame_refresh_cursor();
                     }
                 }
                 break;
             case TIG_MESSAGE_MOUSE_IDLE:
-                sub_551910(msg);
+                intgame_hover_examine(msg);
             default:
                 break;
             }
@@ -2814,7 +3146,7 @@ void intgame_process_event(TigMessage* msg)
                 case SDL_SCANCODE_F5:
                 case SDL_SCANCODE_F6:
                     intgame_get_location_under_cursor(&loc);
-                    sub_4C3BE0(msg->data.keyboard.scancode - SDL_SCANCODE_F1, loc);
+                    broadcast_send(msg->data.keyboard.scancode - SDL_SCANCODE_F1, loc);
                     break;
                 case SDL_SCANCODE_HOME:
                     intgame_center_on_player();
@@ -2831,7 +3163,7 @@ void intgame_process_event(TigMessage* msg)
                 fake_mouse_move.data.mouse.x = mouse_state.x;
                 fake_mouse_move.data.mouse.y = mouse_state.y;
                 fake_mouse_move.data.mouse.event = TIG_MESSAGE_MOUSE_MOVE;
-                sub_553A70(&fake_mouse_move);
+                intgame_hover_on_mouse_move(&fake_mouse_move);
             }
             break;
         default:
@@ -2855,7 +3187,7 @@ void intgame_process_event(TigMessage* msg)
                 spell_ui_cancel();
                 break;
             case TIG_MESSAGE_MOUSE_IDLE:
-                sub_551910(msg);
+                intgame_hover_examine(msg);
                 break;
             default:
                 break;
@@ -2878,7 +3210,7 @@ void intgame_process_event(TigMessage* msg)
                     case SDL_SCANCODE_F5:
                     case SDL_SCANCODE_F6:
                         intgame_get_location_under_cursor(&loc);
-                        sub_4C3BE0(msg->data.keyboard.scancode - SDL_SCANCODE_F1, loc);
+                        broadcast_send(msg->data.keyboard.scancode - SDL_SCANCODE_F1, loc);
                         break;
                     case SDL_SCANCODE_HOME:
                         intgame_center_on_player();
@@ -2905,7 +3237,7 @@ void intgame_process_event(TigMessage* msg)
                 fake_mouse_move.data.mouse.x = mouse_state.x;
                 fake_mouse_move.data.mouse.y = mouse_state.y;
                 fake_mouse_move.data.mouse.event = TIG_MESSAGE_MOUSE_MOVE;
-                sub_553A70(&fake_mouse_move);
+                intgame_hover_on_mouse_move(&fake_mouse_move);
             }
             break;
         default:
@@ -2925,7 +3257,7 @@ void intgame_process_event(TigMessage* msg)
                 skill_ui_cancel();
                 break;
             case TIG_MESSAGE_MOUSE_IDLE:
-                sub_551910(msg);
+                intgame_hover_examine(msg);
                 break;
             default:
                 break;
@@ -2942,7 +3274,7 @@ void intgame_process_event(TigMessage* msg)
                     case SDL_SCANCODE_F5:
                     case SDL_SCANCODE_F6:
                         intgame_get_location_under_cursor(&loc);
-                        sub_4C3BE0(msg->data.keyboard.scancode - SDL_SCANCODE_F1, loc);
+                        broadcast_send(msg->data.keyboard.scancode - SDL_SCANCODE_F1, loc);
                         break;
                     case SDL_SCANCODE_HOME:
                         intgame_center_on_player();
@@ -2960,7 +3292,7 @@ void intgame_process_event(TigMessage* msg)
                 fake_mouse_move.data.mouse.x = mouse_state.x;
                 fake_mouse_move.data.mouse.y = mouse_state.y;
                 fake_mouse_move.data.mouse.event = TIG_MESSAGE_MOUSE_MOVE;
-                sub_553A70(&fake_mouse_move);
+                intgame_hover_on_mouse_move(&fake_mouse_move);
             }
             break;
         default:
@@ -2972,7 +3304,7 @@ void intgame_process_event(TigMessage* msg)
         case TIG_MESSAGE_MOUSE:
             switch (msg->data.mouse.event) {
             case TIG_MESSAGE_MOUSE_LEFT_BUTTON_DOWN:
-                if (sub_5517A0(msg)
+                if (intgame_msg_is_over_iso_window(msg)
                     && target_pick_at_screen_xy(msg->data.mouse.x, msg->data.mouse.y, &td, intgame_fullscreen)
                     && td.is_loc
                     && !inven_ui_drag_item_obj_get()
@@ -2986,17 +3318,17 @@ void intgame_process_event(TigMessage* msg)
                         anim_goal_move_to_tile(pc_obj, td.loc);
                     }
 
-                    if (dword_64C6D8) {
-                        sub_436CF0();
+                    if (intgame_drag_move_active) {
+                        anim_scratch_goal_turn_on_stop_at_blockers();
                     }
-                    dword_64C6D8 = true;
+                    intgame_drag_move_active = true;
                 }
                 break;
             case TIG_MESSAGE_MOUSE_LEFT_BUTTON_UP:
-                dword_64C6D8 = false;
+                intgame_drag_move_active = false;
                 break;
             case TIG_MESSAGE_MOUSE_IDLE:
-                sub_551910(msg);
+                intgame_hover_examine(msg);
                 break;
             default:
                 break;
@@ -3010,7 +3342,7 @@ void intgame_process_event(TigMessage* msg)
                 fake_mouse_move.data.mouse.x = mouse_state.x;
                 fake_mouse_move.data.mouse.y = mouse_state.y;
                 fake_mouse_move.data.mouse.event = TIG_MESSAGE_MOUSE_MOVE;
-                sub_553A70(&fake_mouse_move);
+                intgame_hover_on_mouse_move(&fake_mouse_move);
             }
             break;
         default:
@@ -3032,7 +3364,7 @@ void intgame_process_event(TigMessage* msg)
                 item_ui_deactivate();
                 break;
             case TIG_MESSAGE_MOUSE_IDLE:
-                sub_551910(msg);
+                intgame_hover_examine(msg);
                 break;
             default:
                 break;
@@ -3045,7 +3377,7 @@ void intgame_process_event(TigMessage* msg)
                 fake_mouse_move.data.mouse.x = mouse_state.x;
                 fake_mouse_move.data.mouse.y = mouse_state.y;
                 fake_mouse_move.data.mouse.event = TIG_MESSAGE_MOUSE_MOVE;
-                sub_553A70(&fake_mouse_move);
+                intgame_hover_on_mouse_move(&fake_mouse_move);
             }
             break;
         default:
@@ -3065,14 +3397,17 @@ void intgame_process_event(TigMessage* msg)
                 follower_ui_end_order_mode();
                 break;
             case TIG_MESSAGE_MOUSE_IDLE:
-                sub_551910(msg);
+                intgame_hover_examine(msg);
                 break;
             default:
                 break;
             }
             break;
         case TIG_MESSAGE_KEYBOARD:
-            if (textedit_ui_is_focused()
+            // FIX (porting bug #270): the broadcast and centre keys work
+            // when nothing is being typed (0x54e8db call 0x566ef0, 0x54e8e2
+            // jne past them); CE inverted the test.
+            if (!textedit_ui_is_focused()
                 && !msg->data.keyboard.pressed) {
                 switch (msg->data.keyboard.scancode) {
                 case SDL_SCANCODE_F1:
@@ -3082,7 +3417,7 @@ void intgame_process_event(TigMessage* msg)
                 case SDL_SCANCODE_F5:
                 case SDL_SCANCODE_F6:
                     intgame_get_location_under_cursor(&loc);
-                    sub_4C3BE0(msg->data.keyboard.scancode - SDL_SCANCODE_F1, loc);
+                    broadcast_send(msg->data.keyboard.scancode - SDL_SCANCODE_F1, loc);
                     break;
                 case SDL_SCANCODE_HOME:
                     intgame_center_on_player();
@@ -3099,7 +3434,7 @@ void intgame_process_event(TigMessage* msg)
                 fake_mouse_move.data.mouse.x = mouse_state.x;
                 fake_mouse_move.data.mouse.y = mouse_state.y;
                 fake_mouse_move.data.mouse.event = TIG_MESSAGE_MOUSE_MOVE;
-                sub_553A70(&fake_mouse_move);
+                intgame_hover_on_mouse_move(&fake_mouse_move);
             }
             break;
         default:
@@ -3112,7 +3447,7 @@ void intgame_process_event(TigMessage* msg)
 }
 
 // 0x54EA80
-void sub_54EA80(TargetDescriptor* td)
+void intgame_apply_mode_to_target(TargetDescriptor* td)
 {
     int64_t pc_obj;
     S4F2680 v1;
@@ -3127,22 +3462,22 @@ void sub_54EA80(TargetDescriptor* td)
 
         switch (intgame_mode_get()) {
         case INTGAME_MODE_SPELL:
-            if (sub_4F2680(&v1)) {
+            if (target_is_valid(&v1)) {
                 spell_ui_apply(td);
             }
             break;
         case INTGAME_MODE_SKILL:
-            if (sub_4F2680(&v1)) {
+            if (target_is_valid(&v1)) {
                 skill_ui_apply(td);
             }
             break;
         case INTGAME_MODE_ITEM:
-            if (sub_4F2680(&v1)) {
+            if (target_is_valid(&v1)) {
                 item_ui_apply(td);
             }
             break;
         default:
-            sub_54ED30(td);
+            intgame_perform_action_on_target(td);
             break;
         }
     }
@@ -3185,8 +3520,199 @@ void intgame_center_on_player(void)
     }
 }
 
-// 0x54EBF0
+// CE (card O2): record the actions that change the interaction mode.
+//
+// Both are keyboard actions, so the command recorder - which only sees target
+// clicks through `intgame_perform_action_on_target` - never saw them. Measured
+// 2026-09-14: combat began in a recorded run with no recorded command, because
+// the keypress that started it was invisible, and a replay driven by that record
+// could never reach the state its own commands were recorded in.
+//
+// Wrapped rather than instrumented in place for the same reason the command
+// dispatch is: `intgame_combat_mode_toggle` refuses on several paths - dead,
+// stoned, paralysed, "you cannot exit combat-mode when under attack" - and
+// returns nothing on any of them. Reading the mode on both sides cannot miss an
+// exit, and cannot go stale when an exit is added.
+static void intgame_mode_read(CombatObserverMode* mode)
+{
+    int64_t pc_obj;
+
+    pc_obj = player_get_local_pc_obj();
+    mode->combat_mode = pc_obj != OBJ_HANDLE_NULL
+        && combat_critter_is_combat_mode_active(pc_obj);
+    mode->turn_based = combat_is_turn_based();
+    mode->turn_based_active = combat_turn_based_is_active();
+}
+
+static void intgame_mode_action_begin(const char* action,
+    char actor[COMBAT_OBSERVER_IDENTITY_SIZE], CombatObserverMode* before)
+{
+    combat_observer_object_id(player_get_local_pc_obj(), actor);
+    intgame_mode_read(before);
+    combat_observer_mode_requested(actor, action, before);
+}
+
+static void intgame_mode_action_end(const char* action,
+    const char* actor, const CombatObserverMode* before)
+{
+    CombatObserverMode after;
+
+    intgame_mode_read(&after);
+    combat_observer_mode_resolved(actor, action,
+        combat_observer_mode_accepted(before, &after), &after);
+}
+
+// CE (card O2): the mode as it stands this frame, so a change no player action
+// claimed is still recorded. Combat mode is activated from eight places besides
+// the two keys - an NPC attacking, dialogue, sleep, teleport, a map transition -
+// and a replay that cannot see those changes cannot tell "I failed to reach this
+// state" from "the game got here without me".
+void intgame_mode_observe(void)
+{
+    CombatObserverMode mode;
+    char actor[COMBAT_OBSERVER_IDENTITY_SIZE];
+
+    if (!combat_observer_is_enabled()) {
+        return;
+    }
+
+    combat_observer_object_id(player_get_local_pc_obj(), actor);
+    intgame_mode_read(&mode);
+    combat_observer_mode_observed(actor, &mode);
+
+    // CE (real-time session A): the weapon slot, watched the same way, because
+    // equipping has three routes and no common function.
+    {
+        char weapon[COMBAT_OBSERVER_IDENTITY_SIZE];
+        combat_observer_object_id(
+            item_wield_get(player_get_local_pc_obj(), ITEM_INV_LOC_WEAPON),
+            weapon);
+        combat_observer_wield_observed(actor, weapon);
+    }
+}
+
+// CE (real-time session A): equip a weapon the way the hotkey bar does, for the
+// replay. That route is the one of the three with a single function behind it,
+// and it already unequips the current weapon and reports refusals as a player
+// would see them. True when the item is wielded afterwards.
+bool intgame_equip_weapon(int64_t item_obj)
+{
+    Hotkey hotkey;
+    int64_t pc_obj;
+
+    pc_obj = player_get_local_pc_obj();
+    if (pc_obj == OBJ_HANDLE_NULL || item_obj == OBJ_HANDLE_NULL) {
+        return false;
+    }
+
+    memset(&hotkey, 0, sizeof(hotkey));
+    object_ref_init(item_obj, &(hotkey.item_obj));
+    intgame_hotkey_equip_item(pc_obj, &hotkey, ITEM_INV_LOC_WEAPON);
+    return item_wield_get(pc_obj, ITEM_INV_LOC_WEAPON) == item_obj;
+}
+
+// CE: the `J` cheat - twenty unspent character points - for the key and for a
+// replay's `key character-points`. Under exactly the key's conditions, cheat
+// level 3 and the `debug character points` setting, so a script cannot do what
+// a player at the keyboard could not. True when points were granted.
+bool intgame_debug_character_points(void)
+{
+    int64_t pc_obj;
+    int points;
+
+    pc_obj = player_get_local_pc_obj();
+    if (pc_obj == OBJ_HANDLE_NULL
+        || gamelib_cheat_level_get() < 3
+        || !feature_enabled(FEATURE_DEBUG_CHARACTER_POINTS)) {
+        return false;
+    }
+
+    points = stat_base_get(pc_obj, STAT_UNSPENT_POINTS);
+    stat_base_set(pc_obj, STAT_UNSPENT_POINTS, points + 20);
+    tig_debug_printf("debug: character points %d -> %d\n",
+        points, stat_base_get(pc_obj, STAT_UNSPENT_POINTS));
+    charedit_refresh();
+    return true;
+}
+
+bool intgame_mode_action(const char* action)
+{
+    if (strcmp(action, "combat-mode") == 0) {
+        intgame_combat_mode_toggle();
+        return true;
+    }
+
+    // Real-time session A: building the test character a script needs, the way
+    // a player at the keyboard with the cheat enabled would.
+    if (strcmp(action, "character-points") == 0) {
+        if (!intgame_debug_character_points()) {
+            tig_debug_printf("Replay: character-points needs -4637 and"
+                             " 'debug character points'\n");
+        }
+        return true;
+    }
+
+    if (strcmp(action, "turn-based") == 0) {
+        intgame_turn_based_toggle();
+        return true;
+    }
+
+    // The skills bar, as K toggles it. A player prowls by opening it and
+    // pressing Prowling, so a scripted prowl needs the bar in the same state.
+    if (strcmp(action, "skills") == 0) {
+        intgame_secondary_button_toggle(INTGAME_SECONDARY_BUTTON_SKILLS, ROTWIN_TYPE_SKILLS);
+        return true;
+    }
+
+    // Reload (Q), for a script.
+    if (strcmp(action, "reload") == 0) {
+        reload_command(player_get_local_pc_obj());
+        return true;
+    }
+
+    // The centre-on-player key, for a script (the demonstration battle,
+    // 2026-10-31): a `run` row moves the player without the view following,
+    // so a film of the fight showed the empty start area.
+    if (strcmp(action, "center") == 0) {
+        intgame_center_on_player();
+        return true;
+    }
+
+    return false;
+}
+
+static void intgame_turn_based_toggle(void)
+{
+    CombatObserverMode before;
+    char actor[COMBAT_OBSERVER_IDENTITY_SIZE];
+
+    if (!combat_observer_is_enabled()) {
+        combat_turn_based_toggle();
+        return;
+    }
+
+    intgame_mode_action_begin("turn-based", actor, &before);
+    combat_turn_based_toggle();
+    intgame_mode_action_end("turn-based", actor, &before);
+}
+
 void intgame_combat_mode_toggle(void)
+{
+    CombatObserverMode before;
+    char actor[COMBAT_OBSERVER_IDENTITY_SIZE];
+
+    if (!combat_observer_is_enabled()) {
+        intgame_combat_mode_toggle_inner();
+        return;
+    }
+
+    intgame_mode_action_begin("combat-mode", actor, &before);
+    intgame_combat_mode_toggle_inner();
+    intgame_mode_action_end("combat-mode", actor, &before);
+}
+
+// 0x54EBF0
+static void intgame_combat_mode_toggle_inner(void)
 {
     int64_t pc_obj;
     MesFileEntry mes_file_entry;
@@ -3201,6 +3727,8 @@ void intgame_combat_mode_toggle(void)
     if (combat_critter_is_combat_mode_active(pc_obj)) {
         if (combat_can_exit_combat_mode(pc_obj)) {
             combat_critter_deactivate_combat_mode(pc_obj);
+            // The aim reset lives on `combat_ui_combat_mode_changed`, which
+            // this reaches and which the automatic end reaches too.
         } else {
             mes_file_entry.num = 24; // "You cannot exit combat-mode when under attack."
             mes_get_msg(intgame_mes_file, &mes_file_entry);
@@ -3213,9 +3741,9 @@ void intgame_combat_mode_toggle(void)
         combat_critter_activate_combat_mode(pc_obj);
     }
 
-    sub_5517F0();
+    intgame_hover_examine_refresh();
 
-    obj = qword_64C690;
+    obj = intgame_examine_obj;
     if (obj == OBJ_HANDLE_NULL) {
         obj = object_hover_obj_get();
     }
@@ -3224,15 +3752,15 @@ void intgame_combat_mode_toggle(void)
         object_hover_obj_set(OBJ_HANDLE_NULL);
         object_hover_obj_set(obj);
         if (obj != OBJ_HANDLE_NULL) {
-            sub_57CCF0(pc_obj, obj);
+            tb_ui_examine_object(pc_obj, obj);
         }
     }
 }
 
 // 0x54ECD0
-void sub_54ECD0(void)
+void intgame_examine_refresh(void)
 {
-    if (qword_64C690 == OBJ_HANDLE_NULL) {
+    if (intgame_examine_obj == OBJ_HANDLE_NULL) {
         return;
     }
 
@@ -3240,15 +3768,68 @@ void sub_54ECD0(void)
         return;
     }
 
-    object_hover_obj_set(qword_64C690);
+    object_hover_obj_set(intgame_examine_obj);
     object_hover_obj_set(OBJ_HANDLE_NULL);
-    sub_57CCF0(player_get_local_pc_obj(), qword_64C690);
+    tb_ui_examine_object(player_get_local_pc_obj(), intgame_examine_obj);
+}
+
+// CE (card O2): record the player's command around the real dispatch.
+//
+// The dispatch below has around twenty early returns - wrong target, polymorph,
+// body of air, a refused goal - so instrumenting each one would be both
+// invasive and easy to get subtly wrong as it changes. Wrapping it costs one
+// function and cannot miss an exit.
+//
+// Acceptance is read from the actor's goal state rather than guessed: if a goal
+// is queued that was not queued before, the engine took the command. That is
+// exactly the distinction a replay needs, because re-submitting a command the
+// engine refused would diverge from the run being reproduced.
+static void intgame_perform_action_on_target_inner(TargetDescriptor* td);
+
+void intgame_perform_action_on_target(TargetDescriptor* td)
+{
+    int64_t pc_obj;
+    AnimID before_id;
+    AnimID after_id;
+    bool busy_before;
+    bool busy_after;
+    bool accepted;
+    char actor[COMBAT_OBSERVER_IDENTITY_SIZE];
+    char target[COMBAT_OBSERVER_IDENTITY_SIZE];
+
+    if (!combat_observer_is_enabled()) {
+        intgame_perform_action_on_target_inner(td);
+        return;
+    }
+
+    pc_obj = player_get_local_pc_obj();
+    combat_observer_object_id(pc_obj, actor);
+    busy_before = pc_obj != OBJ_HANDLE_NULL && anim_is_busy(pc_obj, &before_id);
+
+    if (td->is_loc) {
+        combat_observer_command_requested(actor, "location", "NULL", td->loc,
+            called_shot_aim_now());
+    } else {
+        combat_observer_object_id(td->obj, target);
+        // The aim this command will commit, read before the dispatch runs and
+        // therefore the same value the dispatch is about to write. Reading it
+        // afterwards would read the panel rather than the command.
+        combat_observer_command_requested(actor, "object", target,
+            obj_field_int64_get(td->obj, OBJ_F_LOCATION), called_shot_aim_now());
+    }
+
+    intgame_perform_action_on_target_inner(td);
+
+    busy_after = pc_obj != OBJ_HANDLE_NULL && anim_is_busy(pc_obj, &after_id);
+    accepted = combat_observer_command_accepted(busy_before, busy_after,
+        busy_before && busy_after && anim_id_is_equal(&before_id, &after_id));
+    combat_observer_command_resolved(actor, accepted);
 }
 
 // TODO: Lots of jumps, check.
 //
 // 0x54ED30
-void sub_54ED30(TargetDescriptor* td)
+static void intgame_perform_action_on_target_inner(TargetDescriptor* td)
 {
     int64_t pc_obj;
     int64_t item_obj = OBJ_HANDLE_NULL;
@@ -3278,8 +3859,10 @@ void sub_54ED30(TargetDescriptor* td)
     spell_flags = obj_field_int32_get(pc_obj, OBJ_F_SPELL_FLAGS);
     critter_flags = obj_field_int32_get(pc_obj, OBJ_F_CRITTER_FLAGS);
 
+    // FIX (porting bug #266): either condition stops the action (0x54ede6
+    // and 0x54edf2 each jne out); CE needed both.
     if ((spell_flags & OSF_STONED) != 0
-        && (critter_flags & (OCF_PARALYZED | OCF_STUNNED)) != 0) {
+        || (critter_flags & (OCF_PARALYZED | OCF_STUNNED)) != 0) {
         return;
     }
 
@@ -3291,7 +3874,7 @@ void sub_54ED30(TargetDescriptor* td)
         item_obj = inven_ui_drag_item_obj_get();
         if (hotkey_ui_is_dragging()) {
             hotkey_ui_cancel_drag();
-            sub_573740(item_obj, false);
+            inven_ui_begin_drag_transfer(item_obj, false);
         }
 
         if (hotkey_ui_is_dragging()) {
@@ -3303,7 +3886,7 @@ void sub_54ED30(TargetDescriptor* td)
             item_obj = inven_ui_drag_item_obj_get();
         }
 
-        sub_573840();
+        inven_ui_drag_clear();
         intgame_refresh_cursor();
 
         anim = AG_THROW_ITEM;
@@ -3384,10 +3967,22 @@ void sub_54ED30(TargetDescriptor* td)
             case OBJ_TYPE_PC:
             case OBJ_TYPE_NPC:
                 if (critter_is_dead(td->obj)) {
-                    if (tig_kb_get_modifier(SDL_KMOD_ALT)) {
-                        anim = AG_USE_CONTAINER;
-                        v26 = true;
+                    // FIX (porting bug #47): the original RETURNS here when
+                    // ALT is not held. At 0x54EF60 the dead branch tests
+                    // `tig_kb_is_key_pressed(0x38)` (LALT) then `0xb8` (RALT)
+                    // and returns when neither is down; only past that does it
+                    // load goal 0x51 (`AG_USE_CONTAINER`) and set the direct
+                    // path flag. CE kept the assignment under the ALT test and
+                    // dropped the return, so an ordinary click on a corpse
+                    // fell out of the switch with `anim` never written and
+                    // handed an uninitialised value to
+                    // `anim_goal_data_init_no_interrupt` below.
+                    if (!tig_kb_get_modifier(SDL_KMOD_ALT)) {
+                        return;
                     }
+
+                    anim = AG_USE_CONTAINER;
+                    v26 = true;
                 } else {
                     if (tig_kb_get_modifier(SDL_KMOD_SHIFT)) {
                         anim = AG_ATTEMPT_ATTACK;
@@ -3395,9 +3990,17 @@ void sub_54ED30(TargetDescriptor* td)
                         anim = AG_ATTACK;
                     }
 
+                    // FIX (porting bug #48): the `&&` was inside the call.
+                    // `player_is_local_pc_obj(critter_pc_leader_get(obj) && !k)`
+                    // passes a 0-or-1 bool where an object handle belongs, so
+                    // the guard tested whether handle 1 is the local PC and
+                    // never fired. The original keeps them separate: at
+                    // 0x54EFD0 `critter_pc_leader_get` feeds
+                    // `player_is_local_pc_obj`, and only if that is nonzero
+                    // does it test LALT and return.
                     if (!td->is_loc
-                        && player_is_local_pc_obj(critter_pc_leader_get(td->obj)
-                            && !tig_kb_is_key_pressed(SDL_SCANCODE_LALT))) {
+                        && player_is_local_pc_obj(critter_pc_leader_get(td->obj))
+                        && !tig_kb_is_key_pressed(SDL_SCANCODE_LALT)) {
                         return;
                     }
                 }
@@ -3460,7 +4063,7 @@ void sub_54ED30(TargetDescriptor* td)
                 }
 
                 if (tig_kb_get_modifier(SDL_KMOD_ALT)) {
-                    sub_4445A0(pc_obj, td->obj);
+                    object_pull_to_actor(pc_obj, td->obj);
                     return;
                 }
 
@@ -3470,7 +4073,7 @@ void sub_54ED30(TargetDescriptor* td)
             case OBJ_TYPE_NPC:
                 if (!critter_is_dead(td->obj)
                     || (obj_field_int32_get(td->obj, OBJ_F_SPELL_FLAGS) & OSF_SPOKEN_WITH_DEAD) != 0) {
-                    // FIXME: Useless.
+                    // NOTE: verified against 0x54F1AC - original calls obj_field_int32_get(CURRENT_AID) and discards the result.
                     obj_field_int32_get(td->obj, OBJ_F_CURRENT_AID);
 
                     if (player_is_pc_obj(td->obj)) {
@@ -3484,7 +4087,7 @@ void sub_54ED30(TargetDescriptor* td)
                     }
 
                     if (tig_kb_get_modifier(SDL_KMOD_ALT)) {
-                        sub_4445A0(pc_obj, td->obj);
+                        object_pull_to_actor(pc_obj, td->obj);
                         return;
                     }
 
@@ -3503,7 +4106,7 @@ void sub_54ED30(TargetDescriptor* td)
     }
 
     // 0x54F25B
-    if (!sub_44D500(&goal_data, pc_obj, anim)) {
+    if (!anim_goal_data_init_no_interrupt(&goal_data, pc_obj, anim)) {
         return;
     }
 
@@ -3517,22 +4120,74 @@ void sub_54ED30(TargetDescriptor* td)
         goal_data.params[AGDATA_SCRATCH_OBJ].obj = item_obj;
     }
 
+    // CE (card S2): the *other* throw route, and the only one that can injure
+    // anybody.
+    //
+    // Dragging a throwable onto a critter sets `anim = AG_THROW_ITEM` and
+    // falls through to this shared goal-add, so the goal keeps
+    // `AGDATA_TARGET_OBJ` above. The wielded-weapon branch below does not: it
+    // abandons this goal and calls `anim_goal_throw_item`, which takes only a
+    // location, and `combat_projectile_arrive` ends a projectile with no
+    // damage when its target object is null. Measured 2026-09-20 — zsogg could
+    // not hurt a guard with a thrown dagger, and the stream recorded every
+    // throw with `target: NULL`.
+    //
+    // So the aim goes on this path too, or the feature would only ever aim the
+    // throw that cannot land. Same flag, same snapshot-at-creation rule.
+    if (anim == AG_THROW_ITEM) {
+        goal_data.params[AGDATA_SCRATCH_VAL3].data = called_shot_throw_aim(called_shot_aim_now());
+    }
+
     if (anim == AG_ATTACK || anim == AG_ATTEMPT_ATTACK) {
-        if (tig_kb_is_key_pressed(SDL_SCANCODE_COMMA)) {
-            goal_data.params[AGDATA_SCRATCH_VAL3].data = 1;
-        } else if (tig_kb_is_key_pressed(SDL_SCANCODE_PERIOD)) {
-            goal_data.params[AGDATA_SCRATCH_VAL3].data = 2;
-        } else if (tig_kb_is_key_pressed(SDL_SCANCODE_SLASH)) {
-            goal_data.params[AGDATA_SCRATCH_VAL3].data = 3;
-        } else {
-            goal_data.params[AGDATA_SCRATCH_VAL3].data = 0;
-        }
+        // CE (card S1): the aim is committed here, at the one place the
+        // original writes it, so a selector-chosen limb and a held-key one
+        // reach execution by the same route. Snapshotted into the goal rather
+        // than read again later: once this command is accepted the swing owns
+        // its aim, and changing the selection afterwards must not retarget a
+        // blow already thrown or a missile already in flight.
+        //
+        // With `called shot ui` off, `called_shot_aim_now` reads the same
+        // three keys in the same order and the selection half is always
+        // `HIT_LOC_TORSO`, so this is the shipped behaviour exactly.
+        goal_data.params[AGDATA_SCRATCH_VAL3].data = called_shot_aim_now();
 
         int64_t weapon_obj = item_wield_get(pc_obj, ITEM_INV_LOC_WEAPON);
         if (weapon_obj != OBJ_HANDLE_NULL
             && obj_field_int32_get(weapon_obj, OBJ_F_TYPE) == OBJ_TYPE_WEAPON
             && (obj_field_int32_get(weapon_obj, OBJ_F_WEAPON_FLAGS) & OWF_DEFAULT_THROWS) != 0
             && !item_check_remove(weapon_obj)) {
+            // CE (card X8, `thrown weapon target`; zsogg's playtests,
+            // 2026-10-13): this route behaves as the attack it stands in for.
+            // The original builds the throw at once, with another dagger, so
+            // each click interrupted the throw under way: in real time it
+            // restarted the wind-up, and in turn-based it cut the
+            // follow-through short before the last node, which is where a
+            // throw pays - a free throw - and a throw began with any AP left.
+            // Here a throw under way plays out, as a second click on an attack
+            // under way is ignored; in turn-based any click while the player is
+            // still animating is ignored, as the shared route below ignores
+            // one, and a throw that cannot be paid for is refused.
+            if (feature_enabled(FEATURE_THROWN_WEAPON_TARGET)) {
+                AnimID throw_anim_id;
+
+                if (anim_is_current_goal_type(pc_obj, AG_THROW_ITEM, &throw_anim_id)) {
+                    return;
+                }
+            }
+            if (feature_enabled(FEATURE_THROWN_WEAPON_TARGET)
+                && combat_turn_based_is_active()) {
+                AnimID busy_anim_id;
+
+                if (anim_is_busy(pc_obj, &busy_anim_id)
+                    && !anim_busy_goal_is_fidget(pc_obj, &busy_anim_id)) {
+                    return;
+                }
+                if (!combat_can_pay_action_points(pc_obj, combat_throw_cost_for(true))) {
+                    tf_add(pc_obj, TF_TYPE_WHITE, "Not enough action points");
+                    return;
+                }
+            }
+
             int64_t throwable_instance_obj = item_find_first_matching_prototype(pc_obj, weapon_obj);
             if (throwable_instance_obj == OBJ_HANDLE_NULL) {
                 throwable_instance_obj = weapon_obj;
@@ -3543,14 +4198,37 @@ void sub_54ED30(TargetDescriptor* td)
             goal_data.params[AGDATA_TARGET_TILE].loc = obj_field_int64_get(td->obj, OBJ_F_LOCATION);
             goal_data.params[AGDATA_SCRATCH_OBJ].obj = throwable_instance_obj;
 
-            anim_goal_throw_item(pc_obj, throwable_instance_obj, obj_field_int64_get(td->obj, OBJ_F_LOCATION));
+            // CE (card S2): carry the aim committed above into the throw.
+            //
+            // This branch abandons `goal_data` - the throw builds its own goal
+            // - so the aim written a few lines up was dropped here, and a
+            // player holding a called-shot key while attacking with a throwing
+            // weapon got an ordinary throw. `combat_throw` always honoured a
+            // limb; nothing ever handed it one.
+            //
+            // Behind its own flag because this is a mechanic the original does
+            // not have. With `called shot throws` off the aim is `HIT_LOC_TORSO`
+            // whatever the panel shows or the keyboard holds, which is the
+            // shipped behaviour exactly.
+            //
+            // CE (card X8, `thrown weapon target`): the critter clicked stays
+            // the target, so the throw can injure it. Off, its tile alone, as
+            // shipped (MODDING-NOTES quirk 50).
+            if (feature_enabled(FEATURE_THROWN_WEAPON_TARGET)) {
+                anim_goal_throw_item_at_obj(pc_obj, throwable_instance_obj, td->obj,
+                    called_shot_throw_aim(goal_data.params[AGDATA_SCRATCH_VAL3].data));
+            } else {
+                anim_goal_throw_item_aimed(pc_obj, throwable_instance_obj,
+                    obj_field_int64_get(td->obj, OBJ_F_LOCATION),
+                    called_shot_throw_aim(goal_data.params[AGDATA_SCRATCH_VAL3].data));
+            }
             return;
         }
     }
 
     if (combat_auto_attack_get(pc_obj)) {
-        if (sub_44E6F0(pc_obj, &goal_data)
-            || !sub_424070(pc_obj, 3, 0, 0)) {
+        if (anim_is_current_goal(pc_obj, &goal_data)
+            || !anim_interrupt_all_goals_of_obj(pc_obj, 3, 0, 0)) {
             return;
         }
 
@@ -3576,15 +4254,14 @@ void sub_54ED30(TargetDescriptor* td)
         if (tig_net_is_active()) {
             return;
         }
-    } else if (sub_423300(pc_obj, &anim_id)) {
+    } else if (anim_is_busy(pc_obj, &anim_id)) {
         // 0x54F68E
         if (combat_turn_based_is_active()) {
-            AnimID fidget_anim_id;
-            if (anim_is_current_goal_type(pc_obj, AG_ANIM_FIDGET, &fidget_anim_id)
-                && anim_id_is_equal(&anim_id, &fidget_anim_id)
+            // CE: quirk 75, `anim_busy_goal_is_fidget`.
+            if (anim_busy_goal_is_fidget(pc_obj, &anim_id)
                 && num_goal_subslots_in_use(&anim_id) < 4) {
                 if (is_anim_forever(&anim_id)) {
-                    if (sub_424070(pc_obj, 3, false, false)) {
+                    if (anim_interrupt_all_goals_of_obj(pc_obj, 3, false, false)) {
                         if (!anim_goal_add(&goal_data, &anim_id)) {
                             return;
                         }
@@ -3597,11 +4274,11 @@ void sub_54ED30(TargetDescriptor* td)
                     }
                 }
             }
-        } else if (sub_44E6F0(pc_obj, &goal_data)) {
+        } else if (anim_is_current_goal(pc_obj, &goal_data)) {
             if (anim == AG_ATTACK || anim == AG_ATTEMPT_ATTACK) {
                 if (num_goal_subslots_in_use(&anim_id) < 4) {
                     if (is_anim_forever(&anim_id)) {
-                        if (sub_424070(pc_obj, 3, 0, 0)
+                        if (anim_interrupt_all_goals_of_obj(pc_obj, 3, 0, 0)
                             && !anim_goal_add(&goal_data, &anim_id)) {
                             return;
                         }
@@ -3614,10 +4291,10 @@ void sub_54ED30(TargetDescriptor* td)
                     }
                 }
             } else {
-                if (sub_424070(pc_obj, 3, false, false)
+                if (anim_interrupt_all_goals_of_obj(pc_obj, 3, false, false)
                     && anim_goal_add(&goal_data, &anim_id)) {
                     if (tig_kb_get_modifier(SDL_KMOD_SHIFT)) {
-                        sub_436C50(anim_id);
+                        anim_goal_turn_on_stand_in_place(anim_id);
                     } else if (tig_kb_get_modifier(SDL_KMOD_CTRL)) {
                         turn_on_running(anim_id);
                     } else {
@@ -3634,11 +4311,11 @@ void sub_54ED30(TargetDescriptor* td)
                     }
 
                     if (v26) {
-                        sub_436ED0(anim_id);
+                        anim_goal_turn_on_direct_path(anim_id);
                     }
                 }
             }
-        } else if (sub_424070(pc_obj, 3, false, false)) {
+        } else if (anim_interrupt_all_goals_of_obj(pc_obj, 3, false, false)) {
             if (tig_net_is_active()
                 && !tig_kb_get_modifier(SDL_KMOD_SHIFT)
                 && !tig_kb_get_modifier(SDL_KMOD_CTRL)) {
@@ -3648,7 +4325,7 @@ void sub_54ED30(TargetDescriptor* td)
             if (anim_goal_add(&goal_data, &anim_id)
                 && !tig_net_is_active()) {
                 if (tig_kb_get_modifier(SDL_KMOD_SHIFT)) {
-                    sub_436C50(anim_id);
+                    anim_goal_turn_on_stand_in_place(anim_id);
                 } else if (tig_kb_get_modifier(SDL_KMOD_CTRL)) {
                     turn_on_running(anim_id);
                 } else {
@@ -3665,7 +4342,7 @@ void sub_54ED30(TargetDescriptor* td)
                 }
 
                 if (v26) {
-                    sub_436ED0(anim_id);
+                    anim_goal_turn_on_direct_path(anim_id);
                 }
             }
         }
@@ -3677,7 +4354,7 @@ void sub_54ED30(TargetDescriptor* td)
 
     // 0x54FB19
     if (tig_kb_get_modifier(SDL_KMOD_SHIFT)) {
-        sub_436C50(anim_id);
+        anim_goal_turn_on_stand_in_place(anim_id);
     } else {
         if (tig_kb_get_modifier(SDL_KMOD_CTRL)) {
             turn_on_running(anim_id);
@@ -3696,7 +4373,7 @@ void sub_54ED30(TargetDescriptor* td)
     }
 
     if (v26) {
-        sub_436ED0(anim_id);
+        anim_goal_turn_on_direct_path(anim_id);
     }
 }
 
@@ -3735,11 +4412,11 @@ void intgame_hotkey_activate(Hotkey* hotkey)
         break;
     case HOTKEY_ITEM:
         intgame_mode_set(INTGAME_MODE_MAIN);
-        sub_444130(&(hotkey->item_obj));
+        object_ref_validate(&(hotkey->item_obj));
         if (obj_field_handle_get(hotkey->item_obj.obj, OBJ_F_ITEM_PARENT) == pc_obj) {
             v2 = hotkey->item_obj.obj;
             if (obj_field_int32_get(v2, OBJ_F_TYPE) != OBJ_TYPE_WRITTEN
-                || (sub_462C30(pc_obj, v2)
+                || (item_check_usable(pc_obj, v2)
                     && (obj_field_int32_get(v2, OBJ_F_ITEM_FLAGS) & OIF_USE_IS_THROW) == 0)) {
                 v1 = item_find_first_matching_prototype(pc_obj, v2);
                 if (v1 != OBJ_HANDLE_NULL) {
@@ -3747,26 +4424,30 @@ void intgame_hotkey_activate(Hotkey* hotkey)
                 }
             }
 
-            if (sub_462C30(pc_obj, v2)
-                || (obj_field_int32_get(v2, OBJ_F_ITEM_FLAGS) & OIF_USE_IS_THROW) != 0) {
+            // FIX (porting bug #272): the throw flag and the drag
+            // comparison read the hotkey's own item even after a matching
+            // item replaced it (0x54fe3f-0x54fe54, 0x54ff01-0x54ff0c); CE
+            // read the replacement.
+            if (item_check_usable(pc_obj, v2)
+                || (obj_field_int32_get(hotkey->item_obj.obj, OBJ_F_ITEM_FLAGS) & OIF_USE_IS_THROW) != 0) {
                 switch (obj_field_int32_get(v2, OBJ_F_TYPE)) {
                 case OBJ_TYPE_WEAPON:
-                    sub_550000(pc_obj, hotkey, ITEM_INV_LOC_WEAPON);
+                    intgame_hotkey_equip_item(pc_obj, hotkey, ITEM_INV_LOC_WEAPON);
                     break;
                 case OBJ_TYPE_AMMO:
                 case OBJ_TYPE_GOLD:
                     break;
                 case OBJ_TYPE_ARMOR:
-                    sub_550000(pc_obj, hotkey, item_location_get(v2));
+                    intgame_hotkey_equip_item(pc_obj, hotkey, item_location_get(v2));
                     break;
                 default:
                     v1 = inven_ui_drag_item_obj_get();
-                    if (v1 != v2) {
+                    if (v1 != hotkey->item_obj.obj) {
                         if (v1 != OBJ_HANDLE_NULL) {
-                            sub_575770();
+                            inven_ui_drop_dragged_item();
                         }
                         inven_ui_destroy();
-                        sub_573740(v2, true);
+                        inven_ui_begin_drag_transfer(v2, true);
                     }
                     break;
                 }
@@ -3778,21 +4459,21 @@ void intgame_hotkey_activate(Hotkey* hotkey)
         }
         break;
     case HOTKEY_SKILL:
-        sub_579FA0(pc_obj, hotkey->data);
+        skill_ui_begin(pc_obj, hotkey->data);
         break;
     case HOTKEY_SPELL:
         spell_ui_activate(pc_obj, hotkey->data);
         break;
     case HOTKEY_ITEM_SPELL:
-        sub_444130(&(hotkey->item_obj));
+        object_ref_validate(&(hotkey->item_obj));
 
         weapon_obj = item_wield_get(pc_obj, ITEM_INV_LOC_WEAPON);
         if (obj_field_handle_get(hotkey->item_obj.obj, OBJ_F_ITEM_PARENT) == pc_obj) {
             if (weapon_obj == hotkey->item_obj.obj) {
-                sub_57C080(hotkey->item_obj.obj, hotkey->data);
-            } else if (weapon_obj == OBJ_HANDLE_NULL || sub_464C80(weapon_obj)) {
+                spell_ui_item_spell_activate_by_spl(hotkey->item_obj.obj, hotkey->data);
+            } else if (weapon_obj == OBJ_HANDLE_NULL || item_unequip(weapon_obj)) {
                 if (item_wield_set(hotkey->item_obj.obj, ITEM_INV_LOC_WEAPON)) {
-                    sub_57C080(hotkey->item_obj.obj, hotkey->data);
+                    spell_ui_item_spell_activate_by_spl(hotkey->item_obj.obj, hotkey->data);
                 }
             }
         }
@@ -3801,7 +4482,7 @@ void intgame_hotkey_activate(Hotkey* hotkey)
 }
 
 // 0x550000
-void sub_550000(int64_t critter_obj, Hotkey* hotkey, int inventory_location)
+void intgame_hotkey_equip_item(int64_t critter_obj, Hotkey* hotkey, int inventory_location)
 {
     int64_t item_obj;
     int v1;
@@ -3813,18 +4494,18 @@ void sub_550000(int64_t critter_obj, Hotkey* hotkey, int inventory_location)
     }
 
     if (item_obj != OBJ_HANDLE_NULL) {
-        v1 = sub_464D20(hotkey->item_obj.obj, inventory_location, critter_obj);
+        v1 = item_check_wield(hotkey->item_obj.obj, inventory_location, critter_obj);
         if (v1 != 0 && v1 != 4) {
             item_error_msg(critter_obj, v1);
             return;
         }
 
-        if (!sub_464C80(item_obj)) {
+        if (!item_unequip(item_obj)) {
             return;
         }
     }
 
-    v1 = sub_464D20(hotkey->item_obj.obj, inventory_location, critter_obj);
+    v1 = item_check_wield(hotkey->item_obj.obj, inventory_location, critter_obj);
     if (v1 != 0) {
         item_error_msg(critter_obj, v1);
         if (item_obj != OBJ_HANDLE_NULL) {
@@ -3844,7 +4525,21 @@ void sub_550000(int64_t critter_obj, Hotkey* hotkey, int inventory_location)
     if (item_obj != OBJ_HANDLE_NULL) {
         sound_id = sfx_item_sound(item_obj, critter_obj, OBJ_HANDLE_NULL, ITEM_SOUND_DROP);
     } else {
-        // FIXME: Looks wrong.
+        // NOTE: Faithful, and Troika's. The original takes the same branch at
+        // 0x5500FE:
+        //
+        //     mov eax, esi / or eax, ebp   ; item_obj != NULL?
+        //     je  0x5500FE
+        //     ...                          ; sfx_item_sound(..., ITEM_SOUND_DROP)
+        //     jmp 0x550102
+        //     mov eax, [esp+0x20]          ; 0x5500FE: inventory_location
+        //     cmp eax, 0xFFFFFFFF          ; 0x550102: the shared `!= -1` test
+        //
+        // `[esp+0x20]` is the third argument - the same slot read at 0x5500A6 and
+        // passed to `item_wield_set` - so the sound id really is the inventory
+        // location. That is one of ITEM_INV_LOC_HELMET..BOOTS (1000..1008), and
+        // no `snd_*.mes` defines an entry in that range, so nothing plays. The
+        // effect is a missing sound when the slot was empty, not a wrong one.
         sound_id = inventory_location;
     }
 
@@ -3852,7 +4547,7 @@ void sub_550000(int64_t critter_obj, Hotkey* hotkey, int inventory_location)
         gsound_play_sfx(sound_id, 1);
     }
 
-    sub_57E5A0(hotkey);
+    hotkey_ui_clear_slot(hotkey);
 }
 
 // 0x550150
@@ -3867,7 +4562,7 @@ void intgame_hotkey_highlight(Hotkey* hotkey)
         // Should be unreachable.
         break;
     case HOTKEY_ITEM:
-        sub_57CCF0(player_get_local_pc_obj(), hotkey->item_obj.obj);
+        tb_ui_examine_object(player_get_local_pc_obj(), hotkey->item_obj.obj);
         break;
     case HOTKEY_SKILL:
         intgame_message_window_display_skill(hotkey->data);
@@ -3880,7 +4575,7 @@ void intgame_hotkey_highlight(Hotkey* hotkey)
 }
 
 // 0x5501C0
-bool sub_5501C0(void)
+bool intgame_interface_controls_create(void)
 {
     int index;
     tig_button_handle_t college_radio_group[COLLEGE_COUNT];
@@ -3889,7 +4584,7 @@ bool sub_5501C0(void)
     tig_button_handle_t group[3];
 
     for (index = 0; index < 2; index++) {
-        button_create_no_art(&(stru_5C65F8[index]), 382, 41);
+        button_create_no_art(&(intgame_message_scroll_buttons[index]), 382, 41);
     }
 
     for (index = 0; index < COLLEGE_COUNT; index++) {
@@ -3898,7 +4593,7 @@ bool sub_5501C0(void)
             intgame_button_create(&(intgame_college_buttons[index]));
             college_radio_group[college_radio_group_size] = intgame_college_buttons[index].button_handle;
 
-            if (index == dword_64C530) {
+            if (index == intgame_selected_college) {
                 selected_college_index = college_radio_group_size;
             }
 
@@ -3907,29 +4602,53 @@ bool sub_5501C0(void)
     }
 
     for (index = 0; index < 4; index++) {
-        stru_5C6C68[index].art_num = sub_579F50(index);
-        if (stru_5C6C68[index].art_num != -1) {
-            intgame_button_create(&(stru_5C6C68[index]));
+        intgame_skill_buttons[index].art_num = skill_ui_button_art_num(index);
+        if (intgame_skill_buttons[index].art_num != -1) {
+            intgame_button_create(&(intgame_skill_buttons[index]));
         }
     }
 
     intgame_spells_init();
     intgame_mt_spells_init();
 
-    for (index = 0; index < 5; index++) {
-        stru_64C4A8[index].x = intgame_rotwin_text_frame[5].rect.x;
-        stru_64C4A8[index].y = intgame_rotwin_text_frame[5].rect.y + intgame_rotwin_text_frame[5].rect.y / 5;
-        stru_64C4A8[index].art_num = -1;
-        stru_64C4A8[index].button_handle = TIG_BUTTON_HANDLE_INVALID;
-        button_create_no_art(&(stru_64C4A8[index]), intgame_rotwin_text_frame[5].rect.width, intgame_rotwin_text_frame[5].rect.y / 5);
+    // FIX (porting bug #9): Both expressions below read `rect.y` where the
+    // original reads `rect.height`, and the y was missing its per-row term -
+    // every button got the same one. The original walks the rows with an
+    // accumulator:
+    //
+    //     iVar8 = DAT_005c6dd0 / 5;        // rect.height / 5
+    //     iVar3 = 0;
+    //     do { puVar7[-1] = iVar3 + DAT_005c6dc8;   // rect.y + accumulator
+    //          button_create_no_art(puVar7 - 2, DAT_005c6dcc, iVar8);
+    //          iVar3 = iVar3 + iVar8; } while (...);
+    //
+    // at 0x5501C0, where 0x5C6DC4 is this rect and 0x5C6DD0 its height.
+    //
+    // The consequence was not five misplaced buttons but *no* buttons. This
+    // runs before `iso_interface_create` makes the rect window-relative, so
+    // rect.y is still 507; the old expression gave 507 + 507/5 = 608, which is
+    // past the bottom of the lower interface window (441 + 159 = 600), so
+    // `button_create_no_art` failed `find_interface_window_index` and returned
+    // false for all five. Every handle stayed TIG_BUTTON_HANDLE_INVALID, and
+    // the show/hide loops below have been passing that ever since. Correct is
+    // 507, 523, 539, 555, 571 - five 383x16 rows filling the panel.
+    for (index = 0; index < DIALOG_ROW_COUNT; index++) {
+        intgame_dialog_row_buttons[index].x = intgame_rotwin_text_frame[ROTWIN_TYPE_DIALOGUE].rect.x;
+        intgame_dialog_row_buttons[index].y = intgame_rotwin_text_frame[ROTWIN_TYPE_DIALOGUE].rect.y
+            + index * (intgame_rotwin_text_frame[ROTWIN_TYPE_DIALOGUE].rect.height / DIALOG_ROW_COUNT);
+        intgame_dialog_row_buttons[index].art_num = -1;
+        intgame_dialog_row_buttons[index].button_handle = TIG_BUTTON_HANDLE_INVALID;
+        button_create_no_art(&(intgame_dialog_row_buttons[index]),
+            intgame_rotwin_text_frame[ROTWIN_TYPE_DIALOGUE].rect.width,
+            intgame_rotwin_text_frame[ROTWIN_TYPE_DIALOGUE].rect.height / DIALOG_ROW_COUNT);
     }
 
     for (index = 0; index < 6; index++) {
-        intgame_button_create(&(stru_5C6CA8[index]));
+        intgame_button_create(&(intgame_map_note_buttons[index]));
     }
 
     for (index = 3; index < 6; index++) {
-        group[index - 3] = stru_5C6CA8[index].button_handle;
+        group[index - 3] = intgame_map_note_buttons[index].button_handle;
     }
     tig_button_radio_group_create(3, group, 0);
 
@@ -3941,7 +4660,7 @@ bool sub_5501C0(void)
         iso_interface_window_disable(index);
     }
 
-    sub_5503F0(ROTWIN_TYPE_MSG, 100);
+    intgame_rotwin_button_draw_progress(ROTWIN_TYPE_MSG, 100);
 
     tig_button_radio_group_create(college_radio_group_size,
         college_radio_group,
@@ -3955,7 +4674,7 @@ bool sub_5501C0(void)
 }
 
 // 0x5503F0
-bool sub_5503F0(RotatingWindowType window_type, int progress)
+bool intgame_rotwin_button_draw_progress(RotatingWindowType window_type, int progress)
 {
     int iwid;
     TigArtFrameData art_frame_data;
@@ -3985,7 +4704,10 @@ bool sub_5503F0(RotatingWindowType window_type, int progress)
     art_blit_info.src_rect = &src_rect;
     art_blit_info.dst_rect = &dst_rect;
 
-    return tig_window_blit_art(dword_64C4F8[iwid], &art_blit_info);
+    // FIX (porting bug #205): true on a successful blit (0x5503F0 returns
+    // `result == 0`); CE returned the error code, true on failure. Every
+    // caller discards it today.
+    return tig_window_blit_art(intgame_interface_window_handles[iwid], &art_blit_info) == TIG_OK;
 }
 
 // 0x5504F0
@@ -3996,7 +4718,7 @@ void iso_interface_window_disable(RotatingWindowType window_type)
     switch (window_type) {
     case ROTWIN_TYPE_MSG:
         for (index = 0; index < 2; index++) {
-            tig_button_hide(stru_5C65F8[index].button_handle);
+            tig_button_hide(intgame_message_scroll_buttons[index].button_handle);
         }
         break;
     case ROTWIN_TYPE_SPELLS:
@@ -4005,12 +4727,12 @@ void iso_interface_window_disable(RotatingWindowType window_type)
                 tig_button_hide(intgame_college_buttons[index].button_handle);
             }
         }
-        intgame_spells_hide_college_spells(dword_64C530);
+        intgame_spells_hide_college_spells(intgame_selected_college);
         break;
     case ROTWIN_TYPE_SKILLS:
         for (index = 0; index < 4; index++) {
-            if (sub_579F50(index) != -1) {
-                tig_button_hide(stru_5C6C68[index].button_handle);
+            if (skill_ui_button_art_num(index) != -1) {
+                tig_button_hide(intgame_skill_buttons[index].button_handle);
             }
         }
         break;
@@ -4019,13 +4741,13 @@ void iso_interface_window_disable(RotatingWindowType window_type)
     case ROTWIN_TYPE_TRAPS:
         break;
     case ROTWIN_TYPE_DIALOGUE:
-        for (index = 0; index < 5; index++) {
-            tig_button_hide(stru_64C4A8[index].button_handle);
+        for (index = 0; index < DIALOG_ROW_COUNT; index++) {
+            tig_button_hide(intgame_dialog_row_buttons[index].button_handle);
         }
         break;
     case ROTWIN_TYPE_MAP_NOTE:
         for (index = 0; index < 6; index++) {
-            tig_button_hide(stru_5C6CA8[index].button_handle);
+            tig_button_hide(intgame_map_note_buttons[index].button_handle);
         }
         break;
     case ROTWIN_TYPE_BROADCAST:
@@ -4045,7 +4767,7 @@ void iso_interface_window_disable(RotatingWindowType window_type)
         break;
     }
 
-    dword_64C6E0 = false;
+    intgame_iso_window_enabled = false;
 }
 
 // 0x5506C0
@@ -4078,8 +4800,8 @@ void intgame_message_window_clear(void)
         return;
     }
 
-    if (dword_64C6D4 != NULL) {
-        dword_64C6D4(0);
+    if (intgame_message_window_display_func != NULL) {
+        intgame_message_window_display_func(0);
     } else {
         intgame_message_window_clear_internal();
     }
@@ -4088,9 +4810,9 @@ void intgame_message_window_clear(void)
 // 0x550750
 void intgame_message_window_display_msg(UiMessage* ui_message)
 {
-    sub_552770(ui_message);
-    if (dword_64C6D4 != NULL) {
-        dword_64C6D4(ui_message);
+    intgame_message_history_add(ui_message);
+    if (intgame_message_window_display_func != NULL) {
+        intgame_message_window_display_func(ui_message);
     }
 }
 
@@ -4101,19 +4823,19 @@ void intgame_message_window_display_str(int a1, char* str)
 
     (void)a1;
 
-    if (dword_64C6D4 != NULL) {
+    if (intgame_message_window_display_func != NULL) {
         ui_message.type = UI_MSG_TYPE_FEEDBACK;
         ui_message.str = str;
-        dword_64C6D4(&ui_message);
+        intgame_message_window_display_func(&ui_message);
     } else if (intgame_iso_interface_created) {
         intgame_message_window_write_text_centered(str, &(intgame_rotwin_text_frame[intgame_iso_window_type].rect));
     }
 }
 
 // 0x5507D0
-void sub_5507D0(void (*func)(UiMessage* ui_message))
+void intgame_message_window_set_display_func(void (*func)(UiMessage* ui_message))
 {
-    dword_64C6D4 = func;
+    intgame_message_window_display_func = func;
 }
 
 // 0x5507E0
@@ -4129,7 +4851,7 @@ void intgame_message_window_display_spell(int spl)
         ui_message.field_C = 0;
         ui_message.field_10 = player_get_local_pc_obj();
         intgame_message_window_display_msg(&ui_message);
-        sub_552770(&ui_message);
+        intgame_message_history_add(&ui_message);
     }
 }
 
@@ -4144,7 +4866,7 @@ void intgame_message_window_display_college(int college)
         ui_message.type = UI_MSG_TYPE_COLLEGE;
         ui_message.field_8 = college;
         intgame_message_window_display_msg(&ui_message);
-        sub_552770(&ui_message);
+        intgame_message_history_add(&ui_message);
     }
 }
 
@@ -4154,10 +4876,10 @@ void intgame_message_window_display_skill(int value)
     UiMessage ui_message;
 
     if (intgame_iso_window_type != ROTWIN_TYPE_MSG) {
-        intgame_message_window_write_text_centered(sub_57A700(value), &(intgame_rotwin_text_frame[intgame_iso_window_type].rect));
+        intgame_message_window_write_text_centered(skill_ui_name(value), &(intgame_rotwin_text_frame[intgame_iso_window_type].rect));
     } else {
         ui_message.type = UI_MSG_TYPE_SKILL;
-        ui_message.field_8 = sub_57A6A0(value);
+        ui_message.field_8 = skill_ui_skill(value);
         ui_message.field_C = 0;
         intgame_message_window_display_msg(&ui_message);
     }
@@ -4258,7 +4980,7 @@ bool intgame_message_window_write_text(tig_window_handle_t window_handle, char* 
 
     if (intgame_is_compact_interface()) {
         if (str[0] == '\0') {
-            // FIXME: Leaking font!
+            // NOTE: verified against 0x550B3E - original returns true before 0x550BB3 (tig_font_pop), so the leak matches the binary.
             return true;
         }
 
@@ -4271,8 +4993,11 @@ bool intgame_message_window_write_text(tig_window_handle_t window_handle, char* 
             size_t pos;
             char ch;
 
+            // FIX (porting bug #279): truncation keeps at least one
+            // character (0x550b7f-0x550b85 start at len-1, stop at 0); CE
+            // went on to the empty string.
             pos = strlen(str);
-            while (rc != TIG_OK && pos > 0) {
+            while (rc != TIG_OK && pos > 1) {
                 ch = str[pos - 1];
                 str[pos - 1] = '\0';
                 rc = tig_window_text_write(window_handle, str, &text_rect);
@@ -4345,7 +5070,7 @@ void intgame_spells_hide_college_spells(int clg)
         }
     }
 
-    sub_5503F0(intgame_iso_window_type, 100);
+    intgame_rotwin_button_draw_progress(intgame_iso_window_type, 100);
 }
 
 // 0x550D20
@@ -4378,7 +5103,7 @@ void intgame_mt_spells_disable(void)
         }
     }
 
-    sub_5503F0(intgame_iso_window_type, 100);
+    intgame_rotwin_button_draw_progress(intgame_iso_window_type, 100);
 }
 
 // 0x550DA0
@@ -4409,16 +5134,16 @@ void intgame_pc_lens_do(PcLensMode mode, PcLens* pc_lens)
     switch (mode) {
     case PC_LENS_MODE_NONE:
         intgame_pc_lens.window_handle = TIG_WINDOW_HANDLE_INVALID;
-        sub_558130(NULL);
+        iso_content_rect_cache_set(NULL);
         iso_redraw();
 
-        if (dword_5C72B0 < 1) {
+        if (intgame_pc_lens_renderlock_balance < 1) {
             gamelib_renderlock_release();
-            dword_5C72B0++;
+            intgame_pc_lens_renderlock_balance++;
         }
         break;
     case PC_LENS_MODE_PASSTHROUGH:
-        sub_551A10(player_get_local_pc_obj());
+        intgame_center_on_obj(player_get_local_pc_obj());
 
         intgame_pc_lens.window_handle = pc_lens->window_handle;
         intgame_pc_lens.art_id = pc_lens->art_id;
@@ -4434,11 +5159,11 @@ void intgame_pc_lens_do(PcLensMode mode, PcLens* pc_lens)
             intgame_pc_lens_redraw();
         }
 
-        sub_558130(&intgame_pc_lens_dst_rect);
+        iso_content_rect_cache_set(&intgame_pc_lens_dst_rect);
 
-        if (dword_5C72B0 < 1) {
+        if (intgame_pc_lens_renderlock_balance < 1) {
             gamelib_renderlock_release();
-            dword_5C72B0++;
+            intgame_pc_lens_renderlock_balance++;
         }
         break;
     case PC_LENS_MODE_BLACKOUT:
@@ -4469,10 +5194,10 @@ void intgame_pc_lens_do(PcLensMode mode, PcLens* pc_lens)
         blit_info.dst_rect = &dst_rect;
         tig_window_blit_art(intgame_pc_lens.window_handle, &blit_info);
 
-        sub_558130(&stru_64C698);
+        iso_content_rect_cache_set(&stru_64C698);
 
         gamelib_renderlock_acquire();
-        dword_5C72B0--;
+        intgame_pc_lens_renderlock_balance--;
         break;
     }
 
@@ -4521,7 +5246,7 @@ void intgame_pc_lens_redraw(void)
     if (intgame_pc_lens_video_buffer != NULL) {
         tig_window_copy(intgame_pc_lens.window_handle,
             intgame_pc_lens.rect,
-            dword_64C52C,
+            intgame_iso_window_handle,
             &intgame_pc_lens_dst_rect);
 
         src_rect.x = 0;
@@ -4529,7 +5254,7 @@ void intgame_pc_lens_redraw(void)
         src_rect.width = intgame_pc_lens.rect->width;
         src_rect.height = intgame_pc_lens.rect->height;
 
-        if (tig_window_copy_to_vbuffer(dword_64C52C, &intgame_pc_lens_dst_rect, intgame_pc_lens_video_buffer, &src_rect) == TIG_OK) {
+        if (tig_window_copy_to_vbuffer(intgame_iso_window_handle, &intgame_pc_lens_dst_rect, intgame_pc_lens_video_buffer, &src_rect) == TIG_OK) {
             dst_rect = src_rect;
             dst_rect.x = intgame_pc_lens.rect->x;
             dst_rect.y = intgame_pc_lens.rect->y;
@@ -4560,10 +5285,10 @@ void iso_interface_refresh(void)
 
     if (intgame_iso_window_type == ROTWIN_TYPE_MSG) {
         if (pc_obj != OBJ_HANDLE_NULL) {
-            if (qword_64C690 != OBJ_HANDLE_NULL) {
-                sub_57CCF0(pc_obj, qword_64C690);
+            if (intgame_examine_obj != OBJ_HANDLE_NULL) {
+                tb_ui_examine_object(pc_obj, intgame_examine_obj);
             } else if ((obj = object_hover_obj_get()) != OBJ_HANDLE_NULL) {
-                sub_57CCF0(pc_obj, obj);
+                tb_ui_examine_object(pc_obj, obj);
             } else {
                 intgame_message_refresh(false);
             }
@@ -4593,11 +5318,11 @@ void iso_interface_window_enable(RotatingWindowType window_type)
     TigRect src_rect;
     TigRect dst_rect;
 
-    if (dword_64C6E0) {
+    if (intgame_iso_window_enabled) {
         iso_interface_window_disable(intgame_iso_window_type);
     }
 
-    sub_5503F0(window_type, 100);
+    intgame_rotwin_button_draw_progress(window_type, 100);
     intgame_iso_window_type = window_type;
 
     pc_obj = player_get_local_pc_obj();
@@ -4605,7 +5330,7 @@ void iso_interface_window_enable(RotatingWindowType window_type)
     switch (window_type) {
     case ROTWIN_TYPE_MSG:
         for (index = 0; index < 2; index++) {
-            tig_button_show(stru_5C65F8[index].button_handle);
+            tig_button_show(intgame_message_scroll_buttons[index].button_handle);
         }
         break;
     case ROTWIN_TYPE_SPELLS:
@@ -4615,13 +5340,13 @@ void iso_interface_window_enable(RotatingWindowType window_type)
                 tig_button_show(intgame_college_buttons[index].button_handle);
             }
         }
-        tig_button_state_change(intgame_college_buttons[dword_64C530].button_handle, TIG_BUTTON_STATE_PRESSED);
-        intgame_spells_show_college_spells(dword_64C530);
+        tig_button_state_change(intgame_college_buttons[intgame_selected_college].button_handle, TIG_BUTTON_STATE_PRESSED);
+        intgame_spells_show_college_spells(intgame_selected_college);
         break;
     case ROTWIN_TYPE_SKILLS:
         for (index = 0; index < 4; index++) {
-            if (sub_579F50(index) != -1) {
-                tig_button_show(stru_5C6C68[index].button_handle);
+            if (skill_ui_button_art_num(index) != -1) {
+                tig_button_show(intgame_skill_buttons[index].button_handle);
             }
         }
         break;
@@ -4630,13 +5355,13 @@ void iso_interface_window_enable(RotatingWindowType window_type)
     case ROTWIN_TYPE_TRAPS:
         break;
     case ROTWIN_TYPE_DIALOGUE:
-        for (index = 0; index < 5; index++) {
-            tig_button_show(stru_64C4A8[index].button_handle);
+        for (index = 0; index < DIALOG_ROW_COUNT; index++) {
+            tig_button_show(intgame_dialog_row_buttons[index].button_handle);
         }
         break;
     case ROTWIN_TYPE_MAP_NOTE:
         for (index = 0; index < 6; index++) {
-            tig_button_show(stru_5C6CA8[index].button_handle);
+            tig_button_show(intgame_map_note_buttons[index].button_handle);
         }
         break;
     case ROTWIN_TYPE_BROADCAST:
@@ -4651,8 +5376,8 @@ void iso_interface_window_enable(RotatingWindowType window_type)
 
         intgame_quantity = 0;
 
-        obj = sub_579760();
-        fld = sub_462410(obj, &qty_fld);
+        obj = inven_ui_pending_item_obj_get();
+        fld = item_stack_fields_get(obj, &qty_fld);
         if (fld != -1) {
             intgame_max_quantity = obj_field_int32_get(obj, qty_fld);
             switch (fld) {
@@ -4688,7 +5413,7 @@ void iso_interface_window_enable(RotatingWindowType window_type)
             blit_info.flags = 0;
             blit_info.src_rect = &src_rect;
             blit_info.dst_rect = &dst_rect;
-            tig_window_blit_art(dword_64C4F8[1], &blit_info);
+            tig_window_blit_art(intgame_interface_window_handles[1], &blit_info);
         } else {
             intgame_max_quantity = 1;
         }
@@ -4701,7 +5426,7 @@ void iso_interface_window_enable(RotatingWindowType window_type)
         break;
     }
 
-    dword_64C6E0 = true;
+    intgame_iso_window_enabled = true;
 }
 
 // 0x551660
@@ -4712,14 +5437,14 @@ void intgame_mt_spells_enable(void)
     tig_art_id_t art_id;
 
     if (player_get_local_pc_obj() == OBJ_HANDLE_NULL
-        || qword_64C688 == OBJ_HANDLE_NULL) {
+        || intgame_magictech_item == OBJ_HANDLE_NULL) {
         return;
     }
 
-    if ((obj_field_int32_get(qword_64C688, OBJ_F_ITEM_FLAGS) & OIF_IDENTIFIED) != 0
-        && obj_field_int32_get(qword_64C688, OBJ_F_ITEM_MAGIC_TECH_COMPLEXITY) > 0) {
+    if ((obj_field_int32_get(intgame_magictech_item, OBJ_F_ITEM_FLAGS) & OIF_IDENTIFIED) != 0
+        && obj_field_int32_get(intgame_magictech_item, OBJ_F_ITEM_MAGIC_TECH_COMPLEXITY) > 0) {
         for (index = 0; index < 5; index++) {
-            spl = mt_item_spell(qword_64C688, index);
+            spl = mt_item_spell(intgame_magictech_item, index);
             if (spl != -1
                 && !magictech_is_tech(spl)
                 && intgame_mt_spell_buttons[index].art_num != -1) {
@@ -4752,7 +5477,7 @@ int find_interface_window_index(int x, int y)
 }
 
 // 0x5517A0
-bool sub_5517A0(TigMessage* msg)
+bool intgame_msg_is_over_iso_window(TigMessage* msg)
 {
     tig_window_handle_t window_handle;
     TigWindowData window_data;
@@ -4761,8 +5486,10 @@ bool sub_5517A0(TigMessage* msg)
         return false;
     }
 
-    if (window_handle != dword_64C52C) {
-        // FIXME: Meaningless.
+    if (window_handle != intgame_iso_window_handle) {
+        // NOTE: Meaningless, and Troika's - 0x5517A0 in the exe makes the same
+        // call and drops the result. The twin below does it too. Faithful, so
+        // left alone.
         tig_window_data(window_handle, &window_data);
         return false;
     }
@@ -4771,7 +5498,7 @@ bool sub_5517A0(TigMessage* msg)
 }
 
 // 0x5517F0
-void sub_5517F0(void)
+void intgame_hover_examine_refresh(void)
 {
     TigMouseState mouse_state;
     TigMessage msg;
@@ -4781,7 +5508,7 @@ void sub_5517F0(void)
         // is only interested in mouse coordinates.
         msg.data.mouse.x = mouse_state.x;
         msg.data.mouse.y = mouse_state.y;
-        sub_551910(&msg);
+        intgame_hover_examine(&msg);
     }
 }
 
@@ -4792,7 +5519,7 @@ bool intgame_get_location_under_cursor(int64_t* loc_ptr)
     TargetDescriptor td;
 
     if (tig_mouse_get_state(&mouse_state) == TIG_OK
-        && sub_5518C0(mouse_state.x, mouse_state.y)
+        && intgame_xy_is_over_iso_window(mouse_state.x, mouse_state.y)
         && target_pick_at_screen_xy_ex(mouse_state.x, mouse_state.y, &td, TGT_TILE, intgame_fullscreen)
         && td.is_loc) {
         *loc_ptr = td.loc;
@@ -4804,7 +5531,7 @@ bool intgame_get_location_under_cursor(int64_t* loc_ptr)
 }
 
 // 0x5518C0
-bool sub_5518C0(int x, int y)
+bool intgame_xy_is_over_iso_window(int x, int y)
 {
     tig_window_handle_t window_handle;
     TigWindowData window_data;
@@ -4813,8 +5540,10 @@ bool sub_5518C0(int x, int y)
         return false;
     }
 
-    if (window_handle != dword_64C52C) {
-        // FIXME: Meaningless.
+    if (window_handle != intgame_iso_window_handle) {
+        // NOTE: Meaningless, and Troika's - 0x5517A0 in the exe makes the same
+        // call and drops the result. The twin below does it too. Faithful, so
+        // left alone.
         tig_window_data(window_handle, &window_data);
         return false;
     }
@@ -4823,17 +5552,17 @@ bool sub_5518C0(int x, int y)
 }
 
 // 0x551910
-void sub_551910(TigMessage* msg)
+void intgame_hover_examine(TigMessage* msg)
 {
     TargetDescriptor td;
 
-    if (sub_5517A0(msg)) {
-        sub_551F80();
+    if (intgame_msg_is_over_iso_window(msg)) {
+        intgame_update_target_flags();
 
         if (!map_is_clearing_objects()) {
-            if (target_pick_at_screen_xy_ex(msg->data.mouse.x, msg->data.mouse.y, &td, qword_5C7280, intgame_fullscreen)) {
+            if (target_pick_at_screen_xy_ex(msg->data.mouse.x, msg->data.mouse.y, &td, intgame_target_pick_flags, intgame_fullscreen)) {
                 if (!td.is_loc) {
-                    sub_57CCF0(player_get_local_pc_obj(), td.obj);
+                    tb_ui_examine_object(player_get_local_pc_obj(), td.obj);
                     object_hover_obj_set(td.obj);
                 }
             } else if (combat_turn_based_is_active()
@@ -4853,7 +5582,7 @@ IntgameMode intgame_mode_get(void)
 }
 
 // 0x551A10
-void sub_551A10(int64_t obj)
+void intgame_center_on_obj(int64_t obj)
 {
     int64_t location;
     int64_t x;
@@ -4880,12 +5609,12 @@ bool intgame_mode_set(IntgameMode mode)
     bool v17 = false;
     bool v18 = false;
 
-    if (dword_64C6E8) {
+    if (intgame_mode_set_in_progress) {
         return true;
     }
 
     while (1) {
-        dword_64C6E8 = true;
+        intgame_mode_set_in_progress = true;
         pc_obj = player_get_local_pc_obj();
         prev_mode = intgame_mode_stack[intgame_mode_stack_size];
 
@@ -4912,7 +5641,9 @@ bool intgame_mode_set(IntgameMode mode)
             v1 = true;
             v17 = true;
             spell_ui_cancel();
-            combat_check_cast_spell(player_get_local_pc_obj());
+            // CE (magic, milestone MG-1): the selected spell's own cost.
+            combat_check_cast_spell_for(player_get_local_pc_obj(), spell_ui_selected_spell(),
+                spell_ui_selected_source() != player_get_local_pc_obj() ? spell_ui_selected_source() : OBJ_HANDLE_NULL);
             break;
         case INTGAME_MODE_SKILL:
             v1 = true;
@@ -4921,7 +5652,7 @@ bool intgame_mode_set(IntgameMode mode)
             combat_check_use_skill(player_get_local_pc_obj());
             break;
         case INTGAME_MODE_DIALOG:
-            sub_551A10(pc_obj);
+            intgame_center_on_obj(pc_obj);
             v1 = 1;
             if (v2) {
                 dialog_ui_end_dialog(player_get_local_pc_obj(), 0);
@@ -4980,15 +5711,23 @@ bool intgame_mode_set(IntgameMode mode)
             intgame_unforce_fullscreen();
             break;
         case INTGAME_MODE_LOOT:
-            if (mode == INTGAME_MODE_SPELL || mode == INTGAME_MODE_SKILL) {
-                if (mode != INTGAME_MODE_QUANTITY) {
-                    intgame_unforce_fullscreen();
-                }
-            } else if (mode != INTGAME_MODE_QUANTITY) {
+            // FIX (porting bug #271): leaving loot or steal drops the dragged
+            // item, and loot unforces the full interface whenever it is not
+            // going to the quantity box (0x551c84 and 0x551cb9 set esi, 0x551ca0
+            // reaches 0x551cab past the destroy); CE kept the drag and left
+            // the interface forced after a plain close.
+            v1 = true;
+            if (mode != INTGAME_MODE_SPELL
+                && mode != INTGAME_MODE_SKILL
+                && mode != INTGAME_MODE_QUANTITY) {
                 inven_ui_destroy();
+            }
+            if (mode != INTGAME_MODE_QUANTITY) {
+                intgame_unforce_fullscreen();
             }
             break;
         case INTGAME_MODE_STEAL:
+            v1 = true;
             if (mode != INTGAME_MODE_QUANTITY) {
                 inven_ui_destroy();
                 intgame_unforce_fullscreen();
@@ -4996,7 +5735,7 @@ bool intgame_mode_set(IntgameMode mode)
             break;
         case INTGAME_MODE_QUANTITY:
             iso_interface_window_set(ROTWIN_TYPE_MSG);
-            obj = sub_579760();
+            obj = inven_ui_pending_item_obj_get();
             item_flags_unset(obj, OIF_NO_DISPLAY);
 
             inven_ui_update(OBJ_HANDLE_NULL);
@@ -5014,7 +5753,7 @@ bool intgame_mode_set(IntgameMode mode)
         case INTGAME_MODE_ITEM:
             item_ui_deactivate();
             if (inven_ui_drag_item_obj_get() != OBJ_HANDLE_NULL) {
-                sub_575770();
+                inven_ui_drop_dragged_item();
                 intgame_refresh_cursor();
             }
             break;
@@ -5034,7 +5773,7 @@ bool intgame_mode_set(IntgameMode mode)
         case INTGAME_MODE_MAIN:
         case INTGAME_MODE_SPELL:
         case INTGAME_MODE_SKILL:
-            sub_5517F0();
+            intgame_hover_examine_refresh();
             break;
         case INTGAME_MODE_DIALOG:
             compact_ui_message_window_hide();
@@ -5059,7 +5798,7 @@ bool intgame_mode_set(IntgameMode mode)
             scroll_set_scroll_func(wmap_ui_scroll);
             break;
         case INTGAME_MODE_QUANTITY:
-            obj = sub_579760();
+            obj = inven_ui_pending_item_obj_get();
             item_flags_set(obj, OIF_NO_DISPLAY);
             inven_ui_update(OBJ_HANDLE_NULL);
             break;
@@ -5069,7 +5808,7 @@ bool intgame_mode_set(IntgameMode mode)
 
         if (v1) {
             if (inven_ui_drag_item_obj_get() != OBJ_HANDLE_NULL) {
-                sub_575770();
+                inven_ui_drop_dragged_item();
             }
         }
 
@@ -5077,7 +5816,7 @@ bool intgame_mode_set(IntgameMode mode)
         intgame_refresh_cursor();
 
         v1 = false;
-        dword_64C6E8 = false;
+        intgame_mode_set_in_progress = false;
 
         if (!v17) {
             return true;
@@ -5117,37 +5856,37 @@ bool intgame_mode_supports_scrolling(IntgameMode mode)
 }
 
 // 0x551F80
-void sub_551F80(void)
+void intgame_update_target_flags(void)
 {
     int64_t pc_obj;
 
     pc_obj = player_get_local_pc_obj();
     if (pc_obj != OBJ_HANDLE_NULL) {
         if (intgame_mode_get() != INTGAME_MODE_MAIN) {
-            qword_5C7280 = TGT_OBJECT;
+            intgame_target_pick_flags = TGT_OBJECT;
             return;
         }
 
         if (combat_critter_is_combat_mode_active(pc_obj)) {
             if (tig_kb_get_modifier(SDL_KMOD_ALT)) {
                 target_flags_set(TGT_OBJECT | TGT_OBJ_NO_SELF | TGT_OBJ_NO_T_WALL | TGT_TILE);
-                qword_5C7280 = TGT_OBJECT | TGT_OBJ_NO_SELF | TGT_OBJ_NO_T_WALL;
+                intgame_target_pick_flags = TGT_OBJECT | TGT_OBJ_NO_SELF | TGT_OBJ_NO_T_WALL;
             } else {
                 target_flags_set(TGT_OBJECT | TGT_OBJ_NO_SELF | TGT_OBJ_NO_ST_CRITTER_DEAD | TGT_OBJ_NO_T_WALL | TGT_TILE | TGT_NON_PARTY_CRITTERS);
-                qword_5C7280 = TGT_OBJECT | TGT_OBJ_NO_SELF | TGT_OBJ_NO_ST_CRITTER_DEAD | TGT_OBJ_NO_T_WALL | TGT_NON_PARTY_CRITTERS;
+                intgame_target_pick_flags = TGT_OBJECT | TGT_OBJ_NO_SELF | TGT_OBJ_NO_ST_CRITTER_DEAD | TGT_OBJ_NO_T_WALL | TGT_NON_PARTY_CRITTERS;
             }
             return;
         }
     }
 
     target_flags_set(TGT_OBJECT | TGT_OBJ_NO_T_WALL | TGT_TILE);
-    qword_5C7280 = TGT_OBJECT;
+    intgame_target_pick_flags = TGT_OBJECT;
 }
 
 // 0x552050
-bool sub_552050(int x, int y, TargetDescriptor* td)
+bool intgame_target_pick(int x, int y, TargetDescriptor* td)
 {
-    sub_551F80();
+    intgame_update_target_flags();
     return target_pick_at_screen_xy(x, y, td, intgame_fullscreen);
 }
 
@@ -5161,7 +5900,7 @@ RotatingWindowType iso_interface_window_get(void)
 void iso_interface_window_set_animated(RotatingWindowType window_type)
 {
     if (window_type != ROTWIN_TYPE_INVALID) {
-        sub_5520D0(window_type, intgame_rotwin_step);
+        iso_interface_window_rotate_step(window_type, intgame_rotwin_step);
 
         if (intgame_rotwin_step < MAX_INTERFACE_WINDOW_ROTATION_STEPS) {
             intgame_rotwin_step++;
@@ -5173,7 +5912,7 @@ void iso_interface_window_set_animated(RotatingWindowType window_type)
 }
 
 // 0x5520D0
-void sub_5520D0(RotatingWindowType window_type, int step)
+void iso_interface_window_rotate_step(RotatingWindowType window_type, int step)
 {
     if (intgame_iso_window_type != window_type) {
         if (step == 0) {
@@ -5181,7 +5920,7 @@ void sub_5520D0(RotatingWindowType window_type, int step)
         } else if (step == MAX_INTERFACE_WINDOW_ROTATION_STEPS) {
             iso_interface_window_enable(window_type);
         } else {
-            sub_5503F0(window_type, 100 * step / MAX_INTERFACE_WINDOW_ROTATION_STEPS);
+            intgame_rotwin_button_draw_progress(window_type, 100 * step / MAX_INTERFACE_WINDOW_ROTATION_STEPS);
         }
     }
 }
@@ -5236,7 +5975,13 @@ void intgame_text_edit_refresh_color(const char* str, tig_font_handle_t font, ti
             }
         }
 
-        rect.width = font_desc.width;
+        // FIX (porting bug #202): text wider than the frame that is not
+        // scrolled (`a4 == 0`) is written into the frame's width (0x5521B0
+        // keeps the frame width when the measure reaches it); CE wrote the
+        // measured width, so the text and its cursor ran past the frame.
+        if (font_desc.width < rect.width || a4) {
+            rect.width = font_desc.width;
+        }
 
         tig_window_text_write(window_handle, str, &rect);
         tig_font_pop();
@@ -5289,23 +6034,23 @@ void intgame_clock_refresh(void)
         font_desc.width = 0;
         tig_font_measure(&font_desc);
 
-        if (tig_window_fill(dword_64C4F8[0], &rect, tig_color_make(0, 0, 0)) == TIG_OK) {
-            tig_window_text_write(dword_64C4F8[0], str, &rect);
+        if (tig_window_fill(intgame_interface_window_handles[0], &rect, tig_color_make(0, 0, 0)) == TIG_OK) {
+            tig_window_text_write(intgame_interface_window_handles[0], str, &rect);
         }
         return;
     }
 
-    datetime = sub_45A7C0();
-    v1 = (dword_64C47C[1] + dword_64C47C[0]
-             + (datetime_seconds_since_reference_date(&datetime) + 73800) % 86400 * (dword_64C47C[1] + dword_64C47C[0]) / 86400
+    datetime = timeevent_current_datetime();
+    v1 = (intgame_clock_strip_widths[1] + intgame_clock_strip_widths[0]
+             + (datetime_seconds_since_reference_date(&datetime) + 73800) % 86400 * (intgame_clock_strip_widths[1] + intgame_clock_strip_widths[0]) / 86400
              - intgame_clock_frame.width / 2)
-        % (dword_64C47C[1] + dword_64C47C[0]);
-    if (dword_5C7308 == v1) {
+        % (intgame_clock_strip_widths[1] + intgame_clock_strip_widths[0]);
+    if (intgame_clock_scroll_offset == v1) {
         return;
     }
 
-    dword_5C7308 = v1;
-    tig_window_fill(dword_64C4F8[0], &intgame_clock_frame, tig_color_make(0, 0, 0));
+    intgame_clock_scroll_offset = v1;
+    tig_window_fill(intgame_interface_window_handles[0], &intgame_clock_frame, tig_color_make(0, 0, 0));
 
     dst_x = intgame_clock_frame.x;
     dst_width = intgame_clock_frame.width;
@@ -5313,7 +6058,7 @@ void intgame_clock_refresh(void)
     cycle = 0;
     num_cycles = 0;
     while (dst_width > 0 && num_cycles < 3) {
-        width = dword_64C47C[cycle];
+        width = intgame_clock_strip_widths[cycle];
         if (cycle == 0) {
             // 207: "clk_timestrip.art"
             if (tig_art_interface_id_create(207, 0, 0, 0, &(art_blit_info.art_id)) != TIG_OK) {
@@ -5324,10 +6069,13 @@ void intgame_clock_refresh(void)
             int v2;
             int idx;
 
-            v2 = ((datetime_seconds_since_reference_date(&datetime) + 43200) / 84600) % 28;
+            // FIX (porting bug #273): days are 86400 seconds (0x552433 the
+            // /86400 reciprocal 0xc22e4507); CE divided by 84600, so the
+            // moon ran about fourteen hours ahead each lunar month.
+            v2 = ((datetime_seconds_since_reference_date(&datetime) + 43200) / 86400) % 28;
 
             for (idx = 0; idx < 8; idx++) {
-                if (v2 <= dword_5C730C[idx]) {
+                if (v2 <= intgame_moon_phase_days[idx]) {
                     break;
                 }
             }
@@ -5353,7 +6101,7 @@ void intgame_clock_refresh(void)
             art_blit_info.flags = 0;
             art_blit_info.src_rect = &src_rect;
             art_blit_info.dst_rect = &dst_rect;
-            tig_window_blit_art(dword_64C4F8[0], &art_blit_info);
+            tig_window_blit_art(intgame_interface_window_handles[0], &art_blit_info);
 
             dst_x += src_rect.width;
             dst_width -= src_rect.width;
@@ -5386,7 +6134,7 @@ void intgame_clock_refresh(void)
     art_blit_info.flags = 0;
     art_blit_info.src_rect = &src_rect;
     art_blit_info.dst_rect = &dst_rect;
-    tig_window_blit_art(dword_64C4F8[0], &art_blit_info);
+    tig_window_blit_art(intgame_interface_window_handles[0], &art_blit_info);
 }
 
 // 0x5526F0
@@ -5400,7 +6148,7 @@ bool intgame_clock_process_callback(TimeEvent* timeevent)
     if (intgame_iso_interface_created) {
         intgame_clock_refresh();
         next_timeevent.type = TIMEEVENT_TYPE_CLOCK;
-        sub_45A950(&datetime, 3600000);
+        datetime_from_milliseconds(&datetime, 3600000);
         timeevent_clear_one_typed(TIMEEVENT_TYPE_CLOCK);
         timeevent_add_delay(&next_timeevent, &datetime);
     }
@@ -5409,7 +6157,7 @@ bool intgame_clock_process_callback(TimeEvent* timeevent)
 }
 
 // 0x552740
-void sub_552740(int64_t obj, ChareditMode mode)
+void intgame_open_charedit(int64_t obj, ChareditMode mode)
 {
     if (!intgame_iso_interface_created) {
         return;
@@ -5423,15 +6171,19 @@ void sub_552740(int64_t obj, ChareditMode mode)
 }
 
 // 0x552770
-void sub_552770(UiMessage* ui_message)
+void intgame_message_history_add(UiMessage* ui_message)
 {
+    // When a message last went into the history. Transient types (6-12) are
+    // only redrawn once the window has been quiet for three seconds, so a
+    // burst of feedback cannot trample a message the player is still reading.
+    //
     // 0x64C6EC
-    static tig_timestamp_t dword_64C6EC;
+    static tig_timestamp_t last_history_message_timestamp;
 
     int prev_idx;
 
     if (ui_message->type >= 6 && ui_message->type <= 12) {
-        if (tig_timer_elapsed(dword_64C6EC) > 3000
+        if (tig_timer_elapsed(last_history_message_timestamp) > 3000
             && intgame_iso_window_type == ROTWIN_TYPE_MSG) {
             intgame_message_window_clear_internal();
             intgame_message_draw(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
@@ -5439,7 +6191,7 @@ void sub_552770(UiMessage* ui_message)
                 true);
         }
     } else {
-        tig_timer_now(&dword_64C6EC);
+        tig_timer_now(&last_history_message_timestamp);
 
         prev_idx = intgame_message_history_end;
         if (intgame_message_history_size < MAX_MESSAGE_HISTORY_ITEMS) {
@@ -5451,7 +6203,7 @@ void sub_552770(UiMessage* ui_message)
         if (intgame_message_history_size != 0
             && (ui_message->type == UI_MSG_TYPE_EXCLAMATION
                 || ui_message->type == UI_MSG_TYPE_QUESTION)
-            && SDL_strcasecmp(ui_message->str, intgame_message_history[prev_idx].str) == 0) {
+            && tig_strcasecmp(ui_message->str, intgame_message_history[prev_idx].str) == 0) {
             intgame_message_history_end = prev_idx;
             intgame_message_history_curr = prev_idx;
             intgame_message_refresh(true);
@@ -5519,6 +6271,33 @@ void intgame_message_refresh(bool play_sound)
     }
 }
 
+/**
+ * Picks the message-window icon for a skill message by the skill's group.
+ *
+ * UAP (0x5581B6): the patch has no room inside `intgame_message_draw`, so it
+ * repoints the `UI_MSG_TYPE_SKILL` entry of the switch table at 0x5532FC into
+ * the padding behind `wmap_rnd_init` and rejoins the original code at
+ * 0x552DC3. The bracket boundaries there are the raw skill numbers 3, 7 and
+ * 11, which are exactly the ends of the three basic-skill groups; anything
+ * from `BASIC_SKILL_COUNT` up is a tech skill.
+ */
+static int intgame_uap_skill_icon(int skill)
+{
+    if (skill <= BASIC_SKILL_THROWING) {
+        return 799; // Combat
+    }
+
+    if (skill <= BASIC_SKILL_SPOT_TRAP) {
+        return 800; // Thieving
+    }
+
+    if (skill <= BASIC_SKILL_PERSUATION) {
+        return 801; // Social
+    }
+
+    return 802; // Technological
+}
+
 // 0x5529C0
 void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_message, bool play_sound)
 {
@@ -5538,7 +6317,7 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
         mes_get_msg(intgame_mes_file, &mes_file_entry1);
         intgame_message_window_write_text(window_handle,
             mes_file_entry1.str,
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             intgame_morph15_white_font,
             MSG_TEXT_HALIGN_LEFT);
 
@@ -5547,7 +6326,7 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
         snprintf(str, sizeof(str), mes_file_entry1.str, ui_message->field_8);
         intgame_message_window_write_text(window_handle,
             str,
-            &stru_5C70D8,
+            &intgame_message_row1_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_LEFT);
 
@@ -5557,13 +6336,13 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
             snprintf(str, sizeof(str), mes_file_entry1.str, ui_message->field_C);
             intgame_message_window_write_text(window_handle,
                 str,
-                &stru_5C70E8,
+                &intgame_message_row2_rect,
                 intgame_flare12_white_font,
                 MSG_TEXT_HALIGN_LEFT);
         } else {
             intgame_message_window_write_text(window_handle,
                 ui_message->str,
-                &stru_5C7128,
+                &intgame_message_rows2to3_rect,
                 intgame_flare12_white_font,
                 MSG_TEXT_HALIGN_LEFT);
         }
@@ -5576,7 +6355,7 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
         intgame_message_window_draw_image(window_handle, intgame_message_icons[ui_message->type]);
         intgame_message_window_write_text(window_handle,
             ui_message->str,
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             intgame_morph15_white_font,
             MSG_TEXT_HALIGN_LEFT);
 
@@ -5585,7 +6364,7 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
         snprintf(str, sizeof(str), mes_file_entry1.str, ui_message->field_8);
         intgame_message_window_write_text(window_handle,
             str,
-            &stru_5C70D8,
+            &intgame_message_row1_rect,
             intgame_flare12_red_font,
             MSG_TEXT_HALIGN_LEFT);
 
@@ -5597,14 +6376,14 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
         intgame_message_window_draw_image(window_handle, intgame_message_icons[ui_message->type]);
         intgame_message_window_write_text(window_handle,
             ui_message->str,
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             intgame_morph15_white_font,
             MSG_TEXT_HALIGN_LEFT);
 
         curse_copy_description(ui_message->field_8, str, sizeof(str));
         intgame_message_window_write_text(window_handle,
             str,
-            &stru_5C7138,
+            &intgame_message_rows1to3_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_LEFT);
 
@@ -5616,14 +6395,14 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
         intgame_message_window_draw_image(window_handle, intgame_message_icons[ui_message->type]);
         intgame_message_window_write_text(window_handle,
             ui_message->str,
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             intgame_morph15_white_font,
             MSG_TEXT_HALIGN_LEFT);
 
         bless_copy_description(ui_message->field_8, str, sizeof(str));
         intgame_message_window_write_text(window_handle,
             str,
-            &stru_5C7138,
+            &intgame_message_rows1to3_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_LEFT);
 
@@ -5651,17 +6430,17 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
             ui_message->str[pos] = '\0';
             intgame_message_window_write_text(window_handle,
                 ui_message->str,
-                &stru_5C70C8,
+                &intgame_message_title_rect,
                 intgame_morph15_white_font,
                 MSG_TEXT_HALIGN_LEFT);
             rc = intgame_message_window_write_text(window_handle,
                 ui_message->str + pos + 1,
-                &stru_5C7138,
+                &intgame_message_rows1to3_rect,
                 intgame_flare12_white_font,
                 MSG_TEXT_HALIGN_LEFT);
             ui_message->str[pos] = '\n';
         } else {
-            rc = intgame_message_window_write_text(window_handle, ui_message->str, &stru_5C7108, intgame_flare12_white_font, 1);
+            rc = intgame_message_window_write_text(window_handle, ui_message->str, &intgame_message_all_rows_rect, intgame_flare12_white_font, 1);
         }
 
         if (!rc) {
@@ -5669,19 +6448,19 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
             if (ui_message->str[pos] == '\n') {
                 ui_message->str[pos] = '\0';
                 intgame_message_window_write_text(window_handle, ui_message->str,
-                    &stru_5C7148,
+                    &intgame_message_wide_title_rect,
                     intgame_morph15_white_font,
                     MSG_TEXT_HALIGN_LEFT | MSG_TEXT_TRUNCATE);
                 intgame_message_window_write_text(window_handle,
                     ui_message->str + pos + 1,
-                    &stru_5C7168,
+                    &intgame_message_wide_rows1to3_rect,
                     intgame_flare12_white_font,
                     MSG_TEXT_HALIGN_LEFT | MSG_TEXT_TRUNCATE);
                 ui_message->str[pos] = '\n';
             } else {
                 intgame_message_window_write_text(window_handle,
                     ui_message->str,
-                    &stru_5C7158,
+                    &intgame_message_wide_all_rows_rect,
                     intgame_flare12_white_font,
                     MSG_TEXT_HALIGN_LEFT | MSG_TEXT_TRUNCATE);
             }
@@ -5689,19 +6468,26 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
         break;
     }
     case UI_MSG_TYPE_SKILL:
-        intgame_message_window_draw_image(window_handle, intgame_message_icons[UI_MSG_TYPE_FEEDBACK]);
+        // UAP (0x552DBD): "Restored original skill icons (Combat, Thieving,
+        // Social and Technological)." Instead of the one generic Arcanum icon
+        // every skill message shares, the patch picks a per-group icon; the
+        // four art ids ride in UAP's own archives.
+        intgame_message_window_draw_image(window_handle,
+            uap_fixes_enabled()
+                ? intgame_uap_skill_icon(ui_message->field_8)
+                : intgame_message_icons[UI_MSG_TYPE_FEEDBACK]);
         intgame_message_window_write_text(window_handle,
             IS_TECH_SKILL(ui_message->field_8)
                 ? tech_skill_name(GET_TECH_SKILL(ui_message->field_8))
                 : basic_skill_name(GET_BASIC_SKILL(ui_message->field_8)),
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             intgame_morph15_white_font,
             MSG_TEXT_HALIGN_LEFT);
         intgame_message_window_write_text(window_handle,
             IS_TECH_SKILL(ui_message->field_8)
                 ? tech_skill_description(GET_TECH_SKILL(ui_message->field_8))
                 : basic_skill_description(GET_BASIC_SKILL(ui_message->field_8)),
-            &stru_5C7138,
+            &intgame_message_rows1to3_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_LEFT);
 
@@ -5714,7 +6500,7 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
                 ui_message->field_C);
             intgame_message_window_write_text(window_handle,
                 str,
-                &stru_5C70C8,
+                &intgame_message_title_rect,
                 intgame_flare12_red_font,
                 MSG_TEXT_HALIGN_RIGHT);
         }
@@ -5723,11 +6509,11 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
         intgame_message_window_draw_image(window_handle, spell_college_large_icon(ui_message->field_8 / 5));
         intgame_message_window_write_text(window_handle,
             spell_name(ui_message->field_8),
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             intgame_morph15_white_font,
             MSG_TEXT_HALIGN_LEFT);
 
-        mes_file_entry1.num = 73; // "Bonus to Heal skill"
+        mes_file_entry1.num = 73; // "Minimum WP"
         mes_get_msg(intgame_mes_file, &mes_file_entry1);
         snprintf(str, sizeof(str),
             "%s: %d",
@@ -5735,11 +6521,11 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
             spell_min_willpower(ui_message->field_8));
         intgame_message_window_write_text(window_handle,
             str,
-            &stru_5C70D8,
+            &intgame_message_row1_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_LEFT);
 
-        mes_file_entry1.num = 59; // "Damage"
+        mes_file_entry1.num = 59; // "Fatigue"
         mes_get_msg(intgame_mes_file, &mes_file_entry1);
 
         int cast_cost;
@@ -5775,13 +6561,13 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
         }
         intgame_message_window_write_text(window_handle,
             str,
-            &stru_5C70D8,
+            &intgame_message_row1_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_RIGHT);
 
         intgame_message_window_write_text(window_handle,
             spell_description(ui_message->field_8),
-            &stru_5C7128,
+            &intgame_message_rows2to3_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_LEFT);
         break;
@@ -5790,12 +6576,12 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
         intgame_message_window_draw_image(window_handle, spell_college_large_icon(ui_message->field_8));
         intgame_message_window_write_text(window_handle,
             spell_college_name(ui_message->field_8),
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             intgame_morph15_white_font,
             MSG_TEXT_HALIGN_LEFT);
         intgame_message_window_write_text(window_handle,
             spell_college_description(ui_message->field_8),
-            &stru_5C7138,
+            &intgame_message_rows1to3_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_LEFT);
         break;
@@ -5803,12 +6589,12 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
         intgame_message_window_draw_image(window_handle, intgame_message_icons[UI_MSG_TYPE_FEEDBACK]);
         intgame_message_window_write_text(window_handle,
             tech_discipline_name_get(ui_message->field_8),
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             intgame_morph15_white_font,
             MSG_TEXT_HALIGN_LEFT);
         intgame_message_window_write_text(window_handle,
             tech_discipline_description_get(ui_message->field_8),
-            &stru_5C7138,
+            &intgame_message_rows1to3_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_LEFT);
         break;
@@ -5816,7 +6602,7 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
         intgame_message_window_draw_image(window_handle, intgame_message_icons[UI_MSG_TYPE_FEEDBACK]);
         intgame_message_window_write_text(window_handle,
             tech_degree_name_get(ui_message->field_8 % 8),
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             intgame_morph15_white_font,
             MSG_TEXT_HALIGN_LEFT);
 
@@ -5828,13 +6614,13 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
             tech_degree_min_intelligence_get(ui_message->field_8 % 8));
         intgame_message_window_write_text(window_handle,
             str,
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_RIGHT);
 
         intgame_message_window_write_text(window_handle,
             tech_degree_description_get(ui_message->field_8 % 8, ui_message->field_8 / 8),
-            &stru_5C7138,
+            &intgame_message_rows1to3_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_LEFT);
         break;
@@ -5851,19 +6637,19 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
             ui_message->str[pos] = '\0';
             intgame_message_window_write_text(window_handle,
                 ui_message->str,
-                &stru_5C70C8,
+                &intgame_message_title_rect,
                 intgame_morph15_white_font,
                 MSG_TEXT_HALIGN_LEFT);
             intgame_message_window_write_text(window_handle,
                 ui_message->str + pos + 1,
-                &stru_5C7138,
+                &intgame_message_rows1to3_rect,
                 intgame_flare12_white_font,
                 MSG_TEXT_HALIGN_LEFT);
             ui_message->str[pos] = '\n';
         } else {
             intgame_message_window_write_text(window_handle,
                 ui_message->str,
-                &stru_5C7108,
+                &intgame_message_all_rows_rect,
                 intgame_flare12_white_font,
                 MSG_TEXT_HALIGN_LEFT);
         }
@@ -5873,12 +6659,12 @@ void intgame_message_draw(tig_window_handle_t window_handle, UiMessage* ui_messa
         intgame_message_window_draw_image(window_handle, intgame_message_icons[UI_MSG_TYPE_FEEDBACK]);
         intgame_message_window_write_text(window_handle,
             schematic_ui_product_name(ui_message->field_8),
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             intgame_morph15_white_font,
             MSG_TEXT_HALIGN_LEFT);
         intgame_message_window_write_text(window_handle,
             ui_message->str,
-            &stru_5C7138,
+            &intgame_message_rows1to3_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_LEFT);
         break;
@@ -5894,6 +6680,18 @@ bool intgame_dialog_begin(bool (*func)(TigMessage* msg))
     intgame_mode_set(INTGAME_MODE_DIALOG);
 
     return true;
+}
+
+/**
+ * Whether a dialog-style modal event handler is currently installed.
+ *
+ * CE: exposed for the two UAP hotkey guards, which test
+ * `intgame_dialog_process_event_func` (0x64C6CC) directly from inside caves.
+ * One of those guards lives in `hotkey_ui.c`, which cannot see this static.
+ */
+bool intgame_dialog_is_active(void)
+{
+    return intgame_dialog_process_event_func != NULL;
 }
 
 // 0x553350
@@ -5974,7 +6772,7 @@ void intgame_spell_maintain_art_set_func(UiButtonInfo* button, int slot, tig_art
                 art_blit_info.src_rect = &src_rect;
                 art_blit_info.dst_rect = &dst_rect;
 
-                if (window_handle == dword_64C4F8[0]) {
+                if (window_handle == intgame_interface_window_handles[0]) {
                     dst_rect.x = button->x;
                     dst_rect.y = button->y;
                 } else {
@@ -6006,11 +6804,11 @@ void intgame_spell_maintain_art_set_func(UiButtonInfo* button, int slot, tig_art
             }
         }
 
-        if (window_handle != dword_64C4F8[0]) {
+        if (window_handle != intgame_interface_window_handles[0]) {
             tig_window_hide(intgame_maintain_fs_windows[slot]);
         }
     } else {
-        if (window_handle != dword_64C4F8[0]) {
+        if (window_handle != intgame_interface_window_handles[0]) {
             tig_window_show(intgame_maintain_fs_windows[slot]);
         }
         tig_button_set_art(button->button_handle, art_id);
@@ -6028,7 +6826,7 @@ void intgame_spell_maintain_art_set(int slot, tig_art_id_t art_id)
     intgame_spell_maintain_art_set_func(&(intgame_maintain_buttons[slot]),
         slot,
         art_id,
-        dword_64C4F8[0]);
+        intgame_interface_window_handles[0]);
     intgame_spell_maintain_art_set_func(&(intgame_maintain_fs_buttons[slot]),
         slot,
         art_id,
@@ -6091,7 +6889,10 @@ void intgame_spell_maintain_refresh_func(tig_button_handle_t button_handle, UiBu
         }
     } else if (current_num != slot + 628) {
         if (current_num == slot + 188) {
-            if (tig_art_interface_id_create(slot + 188, 0, 0, 0, &art_id)) {
+            // FIX (porting bug #206): the button takes the slot art and hides
+            // when the art is FOUND (0x553670 `if (iVar1 == 0)`); CE tested the
+            // error code, so a spell ending never re-arted or hid its button.
+            if (tig_art_interface_id_create(slot + 188, 0, 0, 0, &art_id) == TIG_OK) {
                 tig_button_set_art(button_handle, art_id);
                 tig_button_hide(button_handle);
             }
@@ -6132,7 +6933,7 @@ void intgame_spell_maintain_refresh(int slot, bool active)
         &(intgame_maintain_buttons[slot]),
         slot,
         active,
-        dword_64C4F8[0]);
+        intgame_interface_window_handles[0]);
     intgame_spell_maintain_refresh_func(intgame_maintain_fs_buttons[slot].button_handle,
         &(intgame_maintain_fs_buttons[slot]),
         slot,
@@ -6143,7 +6944,7 @@ void intgame_spell_maintain_refresh(int slot, bool active)
 // 0x553960
 void intgame_refresh_quantity(void)
 {
-    roller_ui_draw(intgame_quantity, dword_64C4F8[1], 404, 104, 6, 0);
+    roller_ui_draw(intgame_quantity, intgame_interface_window_handles[1], 404, 104, 6, 0);
 }
 
 // 0x553990
@@ -6163,7 +6964,7 @@ void intgame_refresh_cursor(void)
     }
 
     if (!hotkey_ui_is_dragging()) {
-        // FIXME: Meaningless.
+        // NOTE: verified against 0x5539CB - original calls tig_mouse_cursor_get_art_id() and discards the result.
         tig_mouse_cursor_get_art_id();
 
         art_num = intgame_mode_cursors[intgame_mode_get()];
@@ -6186,7 +6987,7 @@ void intgame_refresh_cursor(void)
         tig_art_interface_id_create(art_num, 0, 0, 0, &art_id);
         tig_mouse_cursor_set_art_id(art_id);
 
-        sub_5736E0();
+        inven_ui_drag_cursor_refresh();
     }
 }
 
@@ -6197,12 +6998,12 @@ void intgame_item_mode_cursor_set(int art_num)
 }
 
 // 0x553A70
-void sub_553A70(TigMessage* msg)
+void intgame_hover_on_mouse_move(TigMessage* msg)
 {
     int64_t obj;
     TargetDescriptor td;
 
-    if (!sub_5517A0(msg)) {
+    if (!intgame_msg_is_over_iso_window(msg)) {
         return;
     }
 
@@ -6211,20 +7012,26 @@ void sub_553A70(TigMessage* msg)
         return;
     }
 
-    if (target_pick_at_screen_xy_ex(msg->data.mouse.x, msg->data.mouse.y, &td, qword_5C7280, intgame_fullscreen)) {
+    if (target_pick_at_screen_xy_ex(msg->data.mouse.x, msg->data.mouse.y, &td, intgame_target_pick_flags, intgame_fullscreen)) {
         if (obj != td.obj) {
-            sub_57CCF0(player_get_local_pc_obj(), td.obj);
+            tb_ui_examine_object(player_get_local_pc_obj(), td.obj);
             object_hover_obj_set(td.obj);
         }
     } else {
-        if (qword_64C690 != OBJ_HANDLE_NULL || object_hover_obj_get() == OBJ_HANDLE_NULL) {
+        if (intgame_examine_obj != OBJ_HANDLE_NULL || object_hover_obj_get() == OBJ_HANDLE_NULL) {
+            // FIX (porting bug #274): a valid examined object is kept, and
+            // clearing an invalid one also clears the hover (0x553bb3
+            // returns; 0x553bb4-0x553bcc); CE cleared the valid one and kept
+            // the hover.
             if (intgame_iso_window_type != ROTWIN_TYPE_CHAT) {
-                if (obj_handle_is_valid(qword_64C690)) {
-                    object_hover_obj_set(qword_64C690);
+                if (obj_handle_is_valid(intgame_examine_obj)) {
+                    object_hover_obj_set(intgame_examine_obj);
                     object_hover_obj_set(OBJ_HANDLE_NULL);
-                    sub_57CCF0(player_get_local_pc_obj(), qword_64C690);
+                    tb_ui_examine_object(player_get_local_pc_obj(), intgame_examine_obj);
+                } else {
+                    intgame_examine_obj = OBJ_HANDLE_NULL;
+                    object_hover_obj_set(OBJ_HANDLE_NULL);
                 }
-                qword_64C690 = OBJ_HANDLE_NULL;
             }
         } else {
             if (intgame_iso_window_type != ROTWIN_TYPE_CHAT) {
@@ -6298,7 +7105,7 @@ bool intgame_examine_portrait(int64_t pc_obj, int64_t target_obj, int* portrait_
             : 436; // door_icon.art
         return false;
     case OBJ_TYPE_CONTAINER:
-        switch (sub_49B290(target_obj)) {
+        switch (proto_get_description(target_obj)) {
         case BP_JUNK_PILE:
             *portrait_ptr = 832; // cont_junk.art
             break;
@@ -6378,7 +7185,7 @@ bool intgame_examine_portrait(int64_t pc_obj, int64_t target_obj, int* portrait_
         }
 
         // Generic race-specific icon.
-        *portrait_ptr = intgame_race_icons[stat_level_get(target_obj, STAT_RACE)];
+        *portrait_ptr = intgame_race_icon(stat_level_get(target_obj, STAT_RACE));
         return false;
     default:
         return false;
@@ -6408,7 +7215,7 @@ void intgame_examine_critter(int64_t pc_obj, int64_t critter_obj, char* str)
     if (pc_obj != critter_obj
         && combat_critter_is_combat_mode_active(pc_obj)
         && !critter_is_dead(critter_obj)) {
-        sub_554830(pc_obj, critter_obj);
+        intgame_examine_combat_target(pc_obj, critter_obj);
     } else {
         if (is_detecting_alignment) {
             int step = (stat_level_max(critter_obj, STAT_ALIGNMENT) - stat_level_min(critter_obj, STAT_ALIGNMENT)) / 6;
@@ -6430,7 +7237,7 @@ void intgame_examine_critter(int64_t pc_obj, int64_t critter_obj, char* str)
 
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         str,
-        &stru_5C70C8,
+        &intgame_message_title_rect,
         intgame_morph15_white_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -6439,7 +7246,7 @@ void intgame_examine_critter(int64_t pc_obj, int64_t critter_obj, char* str)
         mes_get_msg(intgame_mes_file, &mes_file_entry);
         intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
             mes_file_entry.str,
-            &stru_5C70D8,
+            &intgame_message_row1_rect,
             intgame_flare12_red_font,
             MSG_TEXT_HALIGN_LEFT);
         return;
@@ -6497,6 +7304,13 @@ void intgame_examine_critter(int64_t pc_obj, int64_t critter_obj, char* str)
                     "%s: %d",
                     mes_file_entry.str,
                     alignment / 10);
+            } else if (creature_profile_examine_hint(creature_rules_profile(critter_obj)) != NULL) {
+                // CE (creature profiles; zsogg, 2026-10-22): a phantom's line
+                // says what hurts it, in place of its reaction - the one
+                // thing a player needs to know before fighting it.
+                snprintf(buffer, sizeof(buffer),
+                    "%s",
+                    creature_profile_examine_hint(creature_rules_profile(critter_obj)));
             } else {
                 int reaction_value = reaction_get(critter_obj, pc_obj);
                 int reaction_level = reaction_translate(reaction_value);
@@ -6515,7 +7329,7 @@ void intgame_examine_critter(int64_t pc_obj, int64_t critter_obj, char* str)
 
         intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
             buffer,
-            &stru_5C70D8,
+            &intgame_message_row1_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_LEFT);
     }
@@ -6529,7 +7343,7 @@ void intgame_examine_critter(int64_t pc_obj, int64_t critter_obj, char* str)
         stat_level_get(critter_obj, STAT_LEVEL));
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         buffer,
-        &stru_5C70D8,
+        &intgame_message_row1_rect,
         intgame_flare12_white_font,
         MSG_TEXT_HALIGN_RIGHT);
 
@@ -6537,9 +7351,9 @@ void intgame_examine_critter(int64_t pc_obj, int64_t critter_obj, char* str)
     int max_hp = object_hp_max(critter_obj);
     int hp_ratio = 100 * cur_hp / max_hp;
     if (stat_level_get(critter_obj, STAT_POISON_LEVEL) > 0) {
-        sub_554640(665, 666, &stru_5C70E8, hp_ratio);
+        intgame_draw_progress_bar(665, 666, &intgame_message_row2_rect, hp_ratio);
     } else {
-        sub_554640(463, 464, &stru_5C70E8, hp_ratio);
+        intgame_draw_progress_bar(463, 464, &intgame_message_row2_rect, hp_ratio);
     }
 
     if (pc_obj == critter_obj || leader_obj == pc_obj) {
@@ -6549,14 +7363,14 @@ void intgame_examine_critter(int64_t pc_obj, int64_t critter_obj, char* str)
     }
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         buffer,
-        &stru_5C70E8,
+        &intgame_message_row2_rect,
         intgame_flare12_red_font,
         MSG_TEXT_HALIGN_RIGHT);
 
     int cur_fatigue = critter_fatigue_current(critter_obj);
     int max_fatigue = critter_fatigue_max(critter_obj);
     int fatigue_ratio = 100 * cur_fatigue / max_fatigue;
-    sub_554640(465, 466, &stru_5C70F8, fatigue_ratio);
+    intgame_draw_progress_bar(465, 466, &intgame_message_row3_rect, fatigue_ratio);
 
     if (pc_obj == critter_obj || leader_obj == pc_obj) {
         snprintf(buffer, sizeof(buffer), "%d/%d", cur_fatigue, max_fatigue);
@@ -6565,7 +7379,7 @@ void intgame_examine_critter(int64_t pc_obj, int64_t critter_obj, char* str)
     }
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         buffer,
-        &stru_5C70F8,
+        &intgame_message_row3_rect,
         intgame_flare12_blue_font,
         MSG_TEXT_HALIGN_RIGHT);
 }
@@ -6609,7 +7423,7 @@ void intgame_message_window_draw_image(tig_window_handle_t window_handle, int nu
 }
 
 // 0x554640
-void sub_554640(int a1, int a2, TigRect* rect, int value)
+void intgame_draw_progress_bar(int a1, int a2, TigRect* rect, int value)
 {
     tig_window_handle_t window_handle;
     tig_art_id_t art_id;
@@ -6688,7 +7502,15 @@ void sub_554640(int a1, int a2, TigRect* rect, int value)
 }
 
 // 0x554830
-void sub_554830(int64_t a1, int64_t a2)
+// The combat branch of examining a critter: instead of a description, the
+// message window gets the chance to hit it. Effectiveness is the wielded
+// weapon's skill less the invocation's difficulty and any magic/tech penalty,
+// floored at zero when the shot is blocked or out of range, and drawn as a
+// percentage with an icon for each penalty that applies.
+//
+// Reached from `intgame_examine_critter` only when the PC is in combat mode and
+// the target is someone else and still alive.
+void intgame_examine_combat_target(int64_t pc_obj, int64_t target_obj)
 {
     tig_window_handle_t window_handle;
     int64_t weapon_obj;
@@ -6707,32 +7529,37 @@ void sub_554830(int64_t a1, int64_t a2)
         window_handle = compact_ui_message_window_acquire();
     }
 
-    sub_554B00(window_handle, 582, 207, 57);
+    // UAP (0x554863): the icon drops two pixels, from y 57 to 59.
+    intgame_message_window_draw_art(window_handle, 582, 207, uap_fixes_enabled() ? 59 : 57);
 
-    weapon_obj = item_wield_get(a1, ITEM_INV_LOC_WEAPON);
+    weapon_obj = item_wield_get(pc_obj, ITEM_INV_LOC_WEAPON);
     skill = item_weapon_skill(weapon_obj);
     if (IS_TECH_SKILL(skill)) {
-        effectiveness = tech_skill_effectiveness(a1, GET_TECH_SKILL(skill), a2);
+        effectiveness = tech_skill_effectiveness(pc_obj, GET_TECH_SKILL(skill), target_obj);
     } else {
-        effectiveness = basic_skill_effectiveness(a1, GET_BASIC_SKILL(skill), a2);
+        effectiveness = basic_skill_effectiveness(pc_obj, GET_BASIC_SKILL(skill), target_obj);
     }
 
     skill_invocation_init(&skill_invocation);
-    sub_4440E0(a1, &(skill_invocation.source));
-    sub_4440E0(a2, &(skill_invocation.target));
-    sub_4440E0(weapon_obj, &(skill_invocation.item));
+    object_ref_init(pc_obj, &(skill_invocation.source));
+    object_ref_init(target_obj, &(skill_invocation.target));
+    object_ref_init(weapon_obj, &(skill_invocation.item));
     skill_invocation.skill = skill;
 
     effectiveness -= skill_invocation_difficulty(&skill_invocation);
 
     if (weapon_obj != OBJ_HANDLE_NULL
         && skill != SKILL_THROWING) {
-        v3 = sub_461620(weapon_obj, a1, a2);
+        v3 = item_adjust_magic_target(weapon_obj, pc_obj, target_obj);
         if (v3 > 0) {
             if (v3 > 20) {
                 skill_invocation.flags |= SKILL_INVOCATION_MAGIC_TECH_PENALTY;
             }
-            effectiveness -= effectiveness * v3 / 100;
+            // CE (`aptitude balance`, card AP1): the attack no longer fails
+            // for it, so the chance shown keeps it; the icon still warns.
+            if (!feature_enabled(FEATURE_APTITUDE_BALANCE)) {
+                effectiveness -= effectiveness * v3 / 100;
+            }
         }
     }
 
@@ -6760,7 +7587,7 @@ void sub_554830(int64_t a1, int64_t a2)
             }
 
             if ((intgame_penalty_flags[penalty] & skill_invocation.flags) != 0) {
-                sub_554B00(window_handle,
+                intgame_message_window_draw_art(window_handle,
                     intgame_penalty_icons[penalty],
                     intgame_penalty_slot_x[slot],
                     intgame_penalty_slot_y[slot]);
@@ -6793,7 +7620,7 @@ void sub_554830(int64_t a1, int64_t a2)
 }
 
 // 0x554B00
-void sub_554B00(tig_window_handle_t window_handle, int art_num, int x, int y)
+void intgame_message_window_draw_art(tig_window_handle_t window_handle, int art_num, int x, int y)
 {
     tig_art_id_t art_id;
     TigArtFrameData art_frame_data;
@@ -6830,7 +7657,7 @@ void sub_554B00(tig_window_handle_t window_handle, int art_num, int x, int y)
 }
 
 // 0x554BE0
-tig_art_id_t sub_554BE0(int64_t obj)
+tig_art_id_t intgame_item_icon_art_id_get(int64_t obj)
 {
     tig_art_id_t art_id = TIG_ART_ID_INVALID;
     int art_num;
@@ -7020,13 +7847,13 @@ void intgame_examine_item(int64_t pc_obj, int64_t item_obj, char* str)
         && is_identified) {
         intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
             str,
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             intgame_morph15_orange_font,
             MSG_TEXT_HALIGN_LEFT);
     } else {
         intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
             str,
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             complexity > 0 ? intgame_morph15_blue_font : intgame_morph15_white_font,
             MSG_TEXT_HALIGN_LEFT);
     }
@@ -7043,7 +7870,7 @@ void intgame_examine_item(int64_t pc_obj, int64_t item_obj, char* str)
             value);
         intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
             buffer,
-            &stru_5C70C8,
+            &intgame_message_title_rect,
             intgame_flare12_red_font,
             MSG_TEXT_HALIGN_RIGHT);
     }
@@ -7062,7 +7889,7 @@ void intgame_examine_item(int64_t pc_obj, int64_t item_obj, char* str)
         break;
     case OBJ_TYPE_AMMO:
     case OBJ_TYPE_GOLD:
-        sub_462410(item_obj, &quantity_fld);
+        item_stack_fields_get(item_obj, &quantity_fld);
         value = obj_field_int32_get(item_obj, quantity_fld);
 
         mes_file_entry.num = 6; // "Quantity"
@@ -7096,7 +7923,10 @@ void intgame_examine_item(int64_t pc_obj, int64_t item_obj, char* str)
                 strcpy(buffer, mes_file_entry.str);
             }
         }
-        if (obj_type == OBJ_TYPE_GENERIC) {
+        // FIX (porting bug #276): the skill-bonus line only fills an empty
+        // effect description (0x55522f-0x555235 jne past it); CE overwrote
+        // the description.
+        if (obj_type == OBJ_TYPE_GENERIC && buffer[0] == '\0') {
             unsigned int flags = obj_field_int32_get(item_obj, OBJ_F_GENERIC_FLAGS);
             if ((flags & OGF_IS_LOCKPICK) != 0) {
                 mes_file_entry.num = 71; // "Bonus to Pick Locks skill"
@@ -7134,7 +7964,7 @@ void intgame_examine_item(int64_t pc_obj, int64_t item_obj, char* str)
     if (buffer[0] != '\0' || !intgame_is_compact_interface()) {
         intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
             buffer,
-            &stru_5C70D8,
+            &intgame_message_row1_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_LEFT);
     }
@@ -7155,7 +7985,7 @@ void intgame_examine_item(int64_t pc_obj, int64_t item_obj, char* str)
                 100 * value / complexity);
             intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
                 buffer,
-                &stru_5C70E8,
+                &intgame_message_row2_rect,
                 intgame_flare12_white_font,
                 MSG_TEXT_HALIGN_LEFT);
         } else if (complexity < 0) {
@@ -7170,7 +8000,7 @@ void intgame_examine_item(int64_t pc_obj, int64_t item_obj, char* str)
                 value);
             intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
                 buffer,
-                &stru_5C70E8,
+                &intgame_message_row2_rect,
                 intgame_flare12_white_font,
                 MSG_TEXT_HALIGN_LEFT);
         }
@@ -7183,11 +8013,14 @@ void intgame_examine_item(int64_t pc_obj, int64_t item_obj, char* str)
         mes_file_entry.num = 19; // "Uses"
         mes_get_msg(intgame_mes_file, &mes_file_entry);
 
+        // FIX (porting bug #277): a positive store prints its count and the
+        // rest print "+" (0x555501 test esi,esi; jle to "%s: +"); CE had the
+        // two swapped.
         if (is_identified) {
             if (value > 0) {
-                snprintf(buffer, sizeof(buffer), "%s: +", mes_file_entry.str);
-            } else {
                 snprintf(buffer, sizeof(buffer), "%s: %d", mes_file_entry.str, value);
+            } else {
+                snprintf(buffer, sizeof(buffer), "%s: +", mes_file_entry.str);
             }
         } else {
             snprintf(buffer, sizeof(buffer), "%s: ??", mes_file_entry.str);
@@ -7199,16 +8032,19 @@ void intgame_examine_item(int64_t pc_obj, int64_t item_obj, char* str)
                 mes_file_entry.num = 19; // "Uses"
                 mes_get_msg(intgame_mes_file, &mes_file_entry);
 
+                // FIX (porting bug #278): uses are the remaining count
+                // (0x55557f push 0xd5); CE printed the skill bonus.
                 snprintf(buffer, sizeof(buffer),
                     "%s: %d",
                     mes_file_entry.str,
-                    obj_field_int32_get(item_obj, OBJ_F_GENERIC_USAGE_BONUS));
+                    obj_field_int32_get(item_obj, OBJ_F_GENERIC_USAGE_COUNT_REMAINING));
             }
             break;
         case OBJ_TYPE_WEAPON: {
             int ammo_type = item_weapon_ammo_type(item_obj);
             if (ammo_type != 10000) {
-                int consumption = obj_field_int32_get(item_obj, OBJ_F_WEAPON_AMMO_CONSUMPTION);
+                // CE (turn-based rebalance): `rules/weapons.mes` AmmoPerShot.
+                int consumption = weapon_rules_ammo_per_shot(item_obj);
                 if (consumption > 0) {
                     snprintf(buffer, sizeof(buffer),
                         "%s: %d",
@@ -7224,7 +8060,7 @@ void intgame_examine_item(int64_t pc_obj, int64_t item_obj, char* str)
     if (buffer[0] != '\0' || !intgame_is_compact_interface()) {
         intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
             buffer,
-            &stru_5C70E8,
+            &intgame_message_row2_rect,
             intgame_flare12_white_font,
             MSG_TEXT_HALIGN_RIGHT);
     }
@@ -7241,7 +8077,7 @@ void intgame_examine_item(int64_t pc_obj, int64_t item_obj, char* str)
         suffix.str);
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         buffer,
-        &stru_5C70F8,
+        &intgame_message_row3_rect,
         intgame_flare12_red_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -7256,7 +8092,7 @@ void intgame_examine_item(int64_t pc_obj, int64_t item_obj, char* str)
                 object_hp_max(item_obj));
             intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
                 buffer,
-                &stru_5C70F8,
+                &intgame_message_row3_rect,
                 intgame_flare12_red_font,
                 MSG_TEXT_HALIGN_RIGHT);
         }
@@ -7311,9 +8147,10 @@ void format_weapon_stats(int64_t weapon_obj, char* buffer, size_t maxlen)
         && item_is_identified(weapon_obj);
     buffer[0] = '\0';
 
-    // D
-    min = obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_DAMAGE_LOWER_IDX, 0);
-    max = obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_DAMAGE_UPPER_IDX, 0);
+    // D. CE (turn-based rebalance): `rules/weapons.mes` overrides show here as
+    // they apply in combat.
+    min = weapon_rules_damage(weapon_obj, 0, false, obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_DAMAGE_LOWER_IDX, 0));
+    max = weapon_rules_damage(weapon_obj, 0, true, obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_DAMAGE_UPPER_IDX, 0));
     if (identified) {
         adj = obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_MAGIC_DAMAGE_ADJ_IDX, 0);
     } else {
@@ -7322,8 +8159,8 @@ void format_weapon_stats(int64_t weapon_obj, char* buffer, size_t maxlen)
     append_stat(buffer, maxlen, 43, min, max, adj, false);
 
     // FT
-    min = obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_DAMAGE_LOWER_IDX, 4);
-    max = obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_DAMAGE_UPPER_IDX, 4);
+    min = weapon_rules_damage(weapon_obj, 4, false, obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_DAMAGE_LOWER_IDX, 4));
+    max = weapon_rules_damage(weapon_obj, 4, true, obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_DAMAGE_UPPER_IDX, 4));
     if (identified) {
         adj = obj_arrayfield_int32_get(weapon_obj, OBJ_F_WEAPON_MAGIC_DAMAGE_ADJ_IDX, 4);
     } else {
@@ -7341,7 +8178,7 @@ void format_weapon_stats(int64_t weapon_obj, char* buffer, size_t maxlen)
     append_stat(buffer, maxlen, 45, min, 0, adj, true);
 
     // RNG
-    min = obj_field_int32_get(weapon_obj, OBJ_F_WEAPON_RANGE);
+    min = weapon_rules_range(weapon_obj, obj_field_int32_get(weapon_obj, OBJ_F_WEAPON_RANGE));
     if (min == 1) {
         min = 0;
     }
@@ -7486,7 +8323,7 @@ void intgame_examine_scenery(int64_t pc_obj, int64_t scenery_obj, char* str)
 
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         str,
-        &stru_5C7118,
+        &intgame_message_tall_title_rect,
         intgame_morph15_white_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -7497,7 +8334,7 @@ void intgame_examine_scenery(int64_t pc_obj, int64_t scenery_obj, char* str)
             object_hp_max(scenery_obj));
         intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
             buffer,
-            &stru_5C70F8,
+            &intgame_message_row3_rect,
             intgame_flare12_red_font,
             MSG_TEXT_HALIGN_RIGHT);
     }
@@ -7525,7 +8362,7 @@ void intgame_examine_portal(int64_t pc_obj, int64_t portal_obj, char* str)
 
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         str,
-        &stru_5C70C8,
+        &intgame_message_title_rect,
         intgame_morph15_white_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -7542,7 +8379,7 @@ void intgame_examine_portal(int64_t pc_obj, int64_t portal_obj, char* str)
     mes_get_msg(intgame_mes_file, &mes_file_entry);
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         mes_file_entry.str,
-        &stru_5C70F8,
+        &intgame_message_row3_rect,
         intgame_flare12_red_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -7552,7 +8389,7 @@ void intgame_examine_portal(int64_t pc_obj, int64_t portal_obj, char* str)
         object_hp_max(portal_obj));
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         buffer,
-        &stru_5C70F8,
+        &intgame_message_row3_rect,
         intgame_flare12_red_font,
         MSG_TEXT_HALIGN_RIGHT);
 }
@@ -7575,7 +8412,7 @@ void intgame_examine_container(int64_t pc_obj, int64_t container_obj, char* str)
 
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         str,
-        &stru_5C70C8,
+        &intgame_message_title_rect,
         intgame_morph15_white_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -7592,7 +8429,7 @@ void intgame_examine_container(int64_t pc_obj, int64_t container_obj, char* str)
     mes_get_msg(intgame_mes_file, &mes_file_entry);
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         mes_file_entry.str,
-        &stru_5C70F8,
+        &intgame_message_row3_rect,
         intgame_flare12_red_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -7603,7 +8440,7 @@ void intgame_examine_container(int64_t pc_obj, int64_t container_obj, char* str)
             object_hp_max(container_obj));
         intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
             buffer,
-            &stru_5C70F8,
+            &intgame_message_row3_rect,
             intgame_flare12_red_font,
             MSG_TEXT_HALIGN_RIGHT);
     }
@@ -7650,7 +8487,7 @@ void intgame_message_window_display_attack(int64_t obj)
     intgame_message_window_draw_image(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle, 675);
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         str,
-        &stru_5C70C8,
+        &intgame_message_title_rect,
         intgame_morph15_white_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -7669,15 +8506,18 @@ void intgame_message_window_display_attack(int64_t obj)
     snprintf(str, sizeof(str), "%s: %d%%", mes_file_entry.str, effectiveness);
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         str,
-        &stru_5C70D8,
+        &intgame_message_row1_rect,
         intgame_flare12_white_font,
         MSG_TEXT_HALIGN_LEFT);
 
     mes_file_entry.num = 59; // "Fatigue"
     mes_get_msg(intgame_mes_file, &mes_file_entry);
 
+    // FIX (porting bug #275): each damage line shows "0" only when both ends
+    // are 0 (0x5563af and 0x5563b3 each jne to the range); CE tested the
+    // maximum alone.
     item_weapon_damage(weapon_obj, obj, DAMAGE_TYPE_FATIGUE, skill, 0, &min_dam, &max_dam);
-    if (max_dam != 0) {
+    if (min_dam != 0 || max_dam != 0) {
         snprintf(str, sizeof(str),
             "%s: %d-%d",
             mes_file_entry.str,
@@ -7688,7 +8528,7 @@ void intgame_message_window_display_attack(int64_t obj)
     }
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         str,
-        &stru_5C70E8,
+        &intgame_message_row2_rect,
         intgame_flare12_white_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -7696,7 +8536,7 @@ void intgame_message_window_display_attack(int64_t obj)
     mes_get_msg(intgame_mes_file, &mes_file_entry);
 
     item_weapon_damage(weapon_obj, obj, DAMAGE_TYPE_FIRE, skill, 0, &min_dam, &max_dam);
-    if (max_dam != 0) {
+    if (min_dam != 0 || max_dam != 0) {
         snprintf(str, sizeof(str),
             "%s: %d-%d",
             mes_file_entry.str,
@@ -7707,7 +8547,7 @@ void intgame_message_window_display_attack(int64_t obj)
     }
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         str,
-        &stru_5C70F8,
+        &intgame_message_row3_rect,
         intgame_flare12_white_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -7715,7 +8555,7 @@ void intgame_message_window_display_attack(int64_t obj)
     mes_get_msg(intgame_mes_file, &mes_file_entry);
 
     item_weapon_damage(weapon_obj, obj, DAMAGE_TYPE_NORMAL, skill, 0, &min_dam, &max_dam);
-    if (max_dam != 0) {
+    if (min_dam != 0 || max_dam != 0) {
         snprintf(str, sizeof(str),
             "%s: %d-%d",
             mes_file_entry.str,
@@ -7726,7 +8566,7 @@ void intgame_message_window_display_attack(int64_t obj)
     }
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         str,
-        &stru_5C70D8,
+        &intgame_message_row1_rect,
         intgame_flare12_white_font,
         MSG_TEXT_HALIGN_LEFT | MSG_TEXT_SECONDARY);
 
@@ -7734,7 +8574,7 @@ void intgame_message_window_display_attack(int64_t obj)
     mes_get_msg(intgame_mes_file, &mes_file_entry);
 
     item_weapon_damage(weapon_obj, obj, DAMAGE_TYPE_ELECTRICAL, skill, 0, &min_dam, &max_dam);
-    if (max_dam != 0) {
+    if (min_dam != 0 || max_dam != 0) {
         snprintf(str, sizeof(str),
             "%s: %d-%d",
             mes_file_entry.str,
@@ -7745,7 +8585,7 @@ void intgame_message_window_display_attack(int64_t obj)
     }
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         str,
-        &stru_5C70E8,
+        &intgame_message_row2_rect,
         intgame_flare12_white_font,
         MSG_TEXT_HALIGN_LEFT | MSG_TEXT_SECONDARY);
 
@@ -7753,7 +8593,7 @@ void intgame_message_window_display_attack(int64_t obj)
     mes_get_msg(intgame_mes_file, &mes_file_entry);
 
     item_weapon_damage(weapon_obj, obj, DAMAGE_TYPE_POISON, skill, 0, &min_dam, &max_dam);
-    if (max_dam != 0) {
+    if (min_dam != 0 || max_dam != 0) {
         snprintf(str, sizeof(str),
             "%s: %d-%d",
             mes_file_entry.str,
@@ -7764,7 +8604,7 @@ void intgame_message_window_display_attack(int64_t obj)
     }
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         str,
-        &stru_5C70F8,
+        &intgame_message_row3_rect,
         intgame_flare12_white_font,
         MSG_TEXT_HALIGN_LEFT | MSG_TEXT_SECONDARY);
 }
@@ -7794,7 +8634,7 @@ void intgame_message_window_display_defense(int64_t obj)
     intgame_message_window_draw_image(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle, 674);
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         buffer,
-        &stru_5C70C8,
+        &intgame_message_title_rect,
         intgame_morph15_white_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -7813,7 +8653,7 @@ void intgame_message_window_display_defense(int64_t obj)
     }
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         buffer,
-        &stru_5C70D8,
+        &intgame_message_row1_rect,
         intgame_flare12_white_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -7832,7 +8672,7 @@ void intgame_message_window_display_defense(int64_t obj)
     }
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         buffer,
-        &stru_5C70E8,
+        &intgame_message_row2_rect,
         intgame_flare12_white_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -7851,7 +8691,7 @@ void intgame_message_window_display_defense(int64_t obj)
     }
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         buffer,
-        &stru_5C70F8,
+        &intgame_message_row3_rect,
         intgame_flare12_white_font,
         MSG_TEXT_HALIGN_LEFT);
 
@@ -7870,7 +8710,7 @@ void intgame_message_window_display_defense(int64_t obj)
     }
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         buffer,
-        &stru_5C70D8,
+        &intgame_message_row1_rect,
         intgame_flare12_white_font,
         MSG_TEXT_HALIGN_LEFT | MSG_TEXT_SECONDARY);
 
@@ -7889,7 +8729,7 @@ void intgame_message_window_display_defense(int64_t obj)
     }
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         buffer,
-        &stru_5C70E8,
+        &intgame_message_row2_rect,
         intgame_flare12_white_font,
         MSG_TEXT_HALIGN_LEFT | MSG_TEXT_SECONDARY);
 
@@ -7908,7 +8748,7 @@ void intgame_message_window_display_defense(int64_t obj)
     }
     intgame_message_window_write_text(intgame_rotwin_text_frame[intgame_iso_window_type].window_handle,
         buffer,
-        &stru_5C70F8,
+        &intgame_message_row3_rect,
         intgame_flare12_white_font,
         MSG_TEXT_HALIGN_LEFT | MSG_TEXT_SECONDARY);
 }
@@ -8019,20 +8859,20 @@ void intgame_refresh_experience_gauges(int64_t obj)
         art_blit_info.art_id = art_id;
         art_blit_info.src_rect = &src_rect;
         art_blit_info.dst_rect = &src_rect;
-        tig_window_blit_art(dword_64C4F8[1], &art_blit_info);
+        tig_window_blit_art(intgame_interface_window_handles[1], &art_blit_info);
     }
 
     cnt = 11 * level_progress_towards_next_level(obj) / 10;
     for (index = 0; index < cnt / 100; index++) {
-        if (tig_art_interface_id_create(stru_5C71D0[index].art_num, 0, 0, 0, &art_id) == TIG_OK
+        if (tig_art_interface_id_create(intgame_level_progress_pips[index].art_num, 0, 0, 0, &art_id) == TIG_OK
             && tig_art_frame_data(art_id, &art_frame_data) == TIG_OK) {
             src_rect.x = 0;
             src_rect.y = 0;
             src_rect.width = art_frame_data.width;
             src_rect.height = art_frame_data.height;
 
-            dst_rect.x = stru_5C71D0[index].x;
-            dst_rect.y = stru_5C71D0[index].y;
+            dst_rect.x = intgame_level_progress_pips[index].x;
+            dst_rect.y = intgame_level_progress_pips[index].y;
             dst_rect.width = src_rect.width;
             dst_rect.height = src_rect.height;
 
@@ -8040,20 +8880,20 @@ void intgame_refresh_experience_gauges(int64_t obj)
             art_blit_info.art_id = art_id;
             art_blit_info.src_rect = &src_rect;
             art_blit_info.dst_rect = &dst_rect;
-            tig_window_blit_art(dword_64C4F8[1], &art_blit_info);
+            tig_window_blit_art(intgame_interface_window_handles[1], &art_blit_info);
         }
     }
 
     if (cnt % 100 != 0) {
-        if (tig_art_interface_id_create(stru_5C7270.art_num, 0, 0, 0, &art_id) == TIG_OK
+        if (tig_art_interface_id_create(intgame_level_progress_partial_pip.art_num, 0, 0, 0, &art_id) == TIG_OK
             && tig_art_frame_data(art_id, &art_frame_data) == TIG_OK) {
             src_rect.x = 0;
             src_rect.y = 0;
             src_rect.width = art_frame_data.width * (cnt % 100) / 100;
             src_rect.height = art_frame_data.height;
 
-            dst_rect.x = stru_5C7270.x;
-            dst_rect.y = stru_5C7270.y;
+            dst_rect.x = intgame_level_progress_partial_pip.x;
+            dst_rect.y = intgame_level_progress_partial_pip.y;
             dst_rect.width = src_rect.width;
             dst_rect.height = src_rect.height;
 
@@ -8061,31 +8901,39 @@ void intgame_refresh_experience_gauges(int64_t obj)
             art_blit_info.art_id = art_id;
             art_blit_info.src_rect = &src_rect;
             art_blit_info.dst_rect = &dst_rect;
-            tig_window_blit_art(dword_64C4F8[1], &art_blit_info);
+            tig_window_blit_art(intgame_interface_window_handles[1], &art_blit_info);
         }
     }
 }
 
+// Drops `intgame_magictech_item` if it is no longer held by the local PC.
+// Called whenever that inventory changes, since the MT buttons would otherwise
+// keep offering the spells of an item that has been dropped, sold or destroyed.
+//
 // 0x556E60
-void sub_556E60(void)
+void intgame_magictech_item_validate(void)
 {
     int64_t parent_obj;
 
-    if (qword_64C688 != OBJ_HANDLE_NULL) {
-        parent_obj = obj_field_handle_get(qword_64C688, OBJ_F_ITEM_PARENT);
+    if (intgame_magictech_item != OBJ_HANDLE_NULL) {
+        parent_obj = obj_field_handle_get(intgame_magictech_item, OBJ_F_ITEM_PARENT);
         if (parent_obj == OBJ_HANDLE_NULL || !player_is_local_pc_obj(parent_obj)) {
-            qword_64C688 = OBJ_HANDLE_NULL;
+            intgame_magictech_item = OBJ_HANDLE_NULL;
         }
     }
 }
 
+// OBJ_HANDLE_NULL means "the wielded weapon", which is what the MT button
+// passes. Also rotates the panel to ROTWIN_TYPE_MAGICTECH, so this is the whole
+// act of opening the magick/tech view on an item, not just a field write.
+//
 // 0x556EA0
-void sub_556EA0(int64_t item_obj)
+void intgame_magictech_item_set(int64_t item_obj)
 {
     if (item_obj != OBJ_HANDLE_NULL) {
-        qword_64C688 = item_obj;
+        intgame_magictech_item = item_obj;
     } else {
-        qword_64C688 = item_wield_get(player_get_local_pc_obj(), ITEM_INV_LOC_WEAPON);
+        intgame_magictech_item = item_wield_get(player_get_local_pc_obj(), ITEM_INV_LOC_WEAPON);
     }
     iso_interface_window_set(ROTWIN_TYPE_MAGICTECH);
 }
@@ -8134,6 +8982,10 @@ void intgame_mt_button_disable(void)
 
         if (tig_art_interface_id_create(184, 0, 0, 0, &art_id) != TIG_OK) {
             tig_debug_printf("Intgame: intgame_mt_button_disable: ERROR: Can't find Interface Art: %d!\n", 184);
+            // FIX (porting bug #203): nothing is blitted without the art
+            // (0x556F80 returns after the print); CE went on and blitted the
+            // button's own art over the slot.
+            return;
         }
 
         rect.x = intgame_mt_button_info.x - intgame_interface_window_frames[1].x;
@@ -8145,16 +8997,16 @@ void intgame_mt_button_disable(void)
         art_blit_info.art_id = art_id;
         art_blit_info.src_rect = &rect;
         art_blit_info.dst_rect = &rect;
-        tig_window_blit_art(dword_64C4F8[1], &art_blit_info);
+        tig_window_blit_art(intgame_interface_window_handles[1], &art_blit_info);
     }
 }
 
 // 0x5570A0
-void sub_5570A0(int64_t obj)
+void intgame_set_examine_obj(int64_t obj)
 {
-    qword_64C690 = obj;
-    if (qword_64C690 != OBJ_HANDLE_NULL) {
-        sub_57CCF0(player_get_local_pc_obj(), qword_64C690);
+    intgame_examine_obj = obj;
+    if (intgame_examine_obj != OBJ_HANDLE_NULL) {
+        tb_ui_examine_object(player_get_local_pc_obj(), intgame_examine_obj);
     }
 }
 
@@ -8165,9 +9017,9 @@ void intgame_notify_item_inserted_or_removed(int64_t item_obj, bool removed, int
     Hotkey* hotkey;
 
     for (index = 0; index < 10; index++) {
-        hotkey = sub_57F240(index);
+        hotkey = hotkey_ui_slot_get(index);
         if (removed && hotkey->item_obj.obj == item_obj) {
-            sub_57EF90(index);
+            hotkey_ui_clear(index);
         }
 
         if (hotkey->type == HOTKEY_ITEM
@@ -8179,10 +9031,10 @@ void intgame_notify_item_inserted_or_removed(int64_t item_obj, bool removed, int
 
     if (removed) {
         hotkey_ui_notify_item_inserted_or_removed(item_obj, removed);
-        if (qword_64C688 == item_obj
+        if (intgame_magictech_item == item_obj
             && intgame_iso_window_type == ROTWIN_TYPE_MAGICTECH) {
             iso_interface_window_set(ROTWIN_TYPE_MSG);
-            qword_64C688 = OBJ_HANDLE_NULL;
+            intgame_magictech_item = OBJ_HANDLE_NULL;
         }
 
         if (inventory_location == ITEM_INV_LOC_WEAPON) {
@@ -8206,8 +9058,8 @@ void intgame_refresh_health_bar(int64_t obj)
         anim_ui_event_add(ANIM_UI_EVENT_TYPE_UPDATE_HEALTH_BAR, -1);
     }
 
-    if (object_hover_obj_get() == obj || qword_64C690 == obj) {
-        sub_57CCF0(player_get_local_pc_obj(), obj);
+    if (object_hover_obj_get() == obj || intgame_examine_obj == obj) {
+        tb_ui_examine_object(player_get_local_pc_obj(), obj);
     }
 
     follower_ui_update_obj(obj);
@@ -8225,7 +9077,8 @@ bool intgame_big_window_create(void)
     window_data.rect.height = 400;
     window_data.background_color = 0;
     window_data.message_filter = intgame_big_window_message_filter;
-    hrp_apply(&(window_data.rect), GRAVITY_CENTER_HORIZONTAL | GRAVITY_CENTER_VERTICAL);
+    // MenuPosition: intgame_big_window_create places the shared panel.
+    hrp_apply(&(window_data.rect), GRAVITY_CENTER_HORIZONTAL | hrp_menu_gravity());
 
     if (tig_window_create(&window_data, &intgame_big_window_handle) != TIG_OK) {
         return false;
@@ -8259,7 +9112,7 @@ bool intgame_big_window_lock(TigWindowMessageFilterFunc func, tig_window_handle_
     intgame_big_window_locked = true;
     tig_window_message_filter_set(intgame_big_window_handle, func);
     tig_window_show(intgame_big_window_handle);
-    sub_51E850(intgame_big_window_handle);
+    tig_window_raise(intgame_big_window_handle);
     *window_handle_ptr = intgame_big_window_handle;
 
     return true;
@@ -8275,7 +9128,7 @@ void intgame_big_window_unlock(void)
 }
 
 // 0x557370
-void sub_557370(int64_t source_obj, int64_t target_obj)
+void intgame_target_interact(int64_t source_obj, int64_t target_obj)
 {
     unsigned int spell_flags;
     unsigned int critter_flags;
@@ -8362,7 +9215,9 @@ void sub_557370(int64_t source_obj, int64_t target_obj)
         }
         break;
     case INTGAME_MODE_SPELL:
-        combat_check_cast_spell(source_obj);
+        // CE (magic, milestone MG-1): the selected spell's own cost.
+        combat_check_cast_spell_for(source_obj, spell_ui_selected_spell(),
+            spell_ui_selected_source() != source_obj ? spell_ui_selected_source() : OBJ_HANDLE_NULL);
         break;
     case INTGAME_MODE_SKILL:
         combat_check_use_skill(source_obj);
@@ -8387,7 +9242,7 @@ void intgame_there_is_nothing_to_loot(void)
 }
 
 // 0x5576B0
-void sub_5576B0(void)
+void intgame_interface_background_refresh(void)
 {
     TigRect rect;
     TigArtFrameData art_frame_data;
@@ -8404,11 +9259,11 @@ void sub_5576B0(void)
     rect.y = 0;
     rect.width = art_frame_data.width;
     rect.height = art_frame_data.height;
-    tig_window_blit_art(dword_64C4F8[0], &art_blit_info);
+    tig_window_blit_art(intgame_interface_window_handles[0], &art_blit_info);
 }
 
 // 0x557730
-void sub_557730(int index)
+void intgame_feedback_msg(int index)
 {
     MesFileEntry mes_file_entry;
     UiMessage ui_message;
@@ -8424,11 +9279,11 @@ void sub_557730(int index)
 }
 
 // 0x557790
-void sub_557790(int64_t obj)
+void intgame_refresh_examine(int64_t obj)
 {
     if (obj != OBJ_HANDLE_NULL
         && obj == object_hover_obj_get()) {
-        sub_57CCF0(player_get_local_pc_obj(), obj);
+        tb_ui_examine_object(player_get_local_pc_obj(), obj);
     }
 }
 
@@ -8462,6 +9317,11 @@ bool intgame_create_iso_window(tig_window_handle_t* window_handle_ptr)
     TigWindowData window_data;
 
     window_data.flags = intgame_iso_window_flags | TIG_WINDOW_ALWAYS_ON_BOTTOM | TIG_WINDOW_VIDEO_MEMORY;
+    // CE: The iso window always covers the whole screen, under the interface
+    // bars. The original gives the full interface only the strip between them
+    // (y 41, height 400: 0x557838, 0x557840) and the compact one the whole
+    // screen, and intgame_toggle_interface switches the rect (0x55798c,
+    // 0x557a1e); larger resolutions and the compact layout rely on CE's.
     window_data.rect.x = 0;
     window_data.rect.y = 0;
     window_data.rect.width = intgame_iso_window_width;
@@ -8503,11 +9363,11 @@ void intgame_toggle_interface(void)
 
     tig_debug_printf("Resizing Iso View...");
 
-    resize_info.window_handle = dword_64C52C;
+    resize_info.window_handle = intgame_iso_window_handle;
     intgame_compact_interface = !intgame_compact_interface;
 
     if (intgame_iso_window != TIG_WINDOW_HANDLE_INVALID) {
-        if (tig_window_data(dword_64C52C, &window_data) != TIG_OK) {
+        if (tig_window_data(intgame_iso_window_handle, &window_data) != TIG_OK) {
             tig_debug_printf("intgame_toggle_interface: ERROR: tig_window_data failed!\n");
             exit(EXIT_FAILURE);
         }
@@ -8522,7 +9382,7 @@ void intgame_toggle_interface(void)
             hrp_apply(&intgame_pc_lens_dst_rect, GRAVITY_CENTER_HORIZONTAL | GRAVITY_CENTER_VERTICAL);
 
             for (index = 0; index < 2; index++) {
-                tig_window_hide(dword_64C4F8[index]);
+                tig_window_hide(intgame_interface_window_handles[index]);
             }
 
             gamelib_resize(&resize_info);
@@ -8539,14 +9399,16 @@ void intgame_toggle_interface(void)
             gameuilib_resize(&resize_info);
 
             for (index = 0; index < 2; index++) {
-                tig_window_show(dword_64C4F8[index]);
+                tig_window_show(intgame_interface_window_handles[index]);
             }
 
             compact_ui_destroy();
         }
     }
 
-    if (tig_window_is_hidden(dword_64C52C)) {
+    // CE: a toggle while the main menu hides the interface keeps it hidden
+    // (see mainmenu_ui.c's intgame_hide call); the original has no hide.
+    if (tig_window_is_hidden(intgame_iso_window_handle)) {
         intgame_hide();
     }
 
@@ -8562,13 +9424,13 @@ RotatingWindowType iso_interface_window_get_3(void)
 }
 
 // 0x557AB0
-int sub_557AB0(void)
+int intgame_selected_college_get(void)
 {
-    return dword_64C530;
+    return intgame_selected_college;
 }
 
 // 0x557AC0
-void sub_557AC0(int clg, int lvl, UiButtonInfo* button_info)
+void intgame_spell_button_get(int clg, int lvl, UiButtonInfo* button_info)
 {
     if (button_info != NULL) {
         *button_info = intgame_spell_buttons[clg * 5 + lvl];
@@ -8576,9 +9438,9 @@ void sub_557AC0(int clg, int lvl, UiButtonInfo* button_info)
 }
 
 // 0x557B00
-int64_t sub_557B00(void)
+int64_t intgame_magictech_item_get(void)
 {
-    return qword_64C688;
+    return intgame_magictech_item;
 }
 
 // 0x557B10
@@ -8601,13 +9463,13 @@ void intgame_recent_action_button_position_set(int index, int x, int y)
 }
 
 // 0x557B50
-int sub_557B50(int index)
+int intgame_recent_action_default_skill(int index)
 {
-    return dword_5C6F60[index];
+    return intgame_recent_action_default_skills[index];
 }
 
 // 0x557B60
-int sub_557B60(void)
+int intgame_skill_button_at_mouse(void)
 {
     TigMouseState mouse_state;
     TigWindowData window_data;
@@ -8623,10 +9485,22 @@ int sub_557B60(void)
     tig_mouse_get_state(&mouse_state);
 
     // Check if mouse position is within rotating window bounds.
-    if (tig_window_data(dword_64C4F8[1], &window_data) != TIG_OK
+    //
+    // FIX: The right-hand bound tested `mouse_state.y` against
+    // `rect.x + rect.width`, so x was never bounded on the right at all and y
+    // was compared against a horizontal limit. A hover right of the window
+    // could register as a button, and once the window sits low enough that a
+    // legitimate y exceeds `rect.x + rect.width` - which a taller screen makes
+    // easy - every hover inside it is rejected instead.
+    //
+    // This whole test is CE's, not Troika's: 0x557B60 subtracts a fixed origin
+    // from DAT_005C63A0/A4 and does no bounds check, because the original
+    // window could not move. Substituting the live rect is right for a
+    // resizable window; the typo came with it.
+    if (tig_window_data(intgame_interface_window_handles[1], &window_data) != TIG_OK
         || mouse_state.x < window_data.rect.x
         || mouse_state.y < window_data.rect.y
-        || mouse_state.y >= window_data.rect.x + window_data.rect.width
+        || mouse_state.x >= window_data.rect.x + window_data.rect.width
         || mouse_state.y >= window_data.rect.y + window_data.rect.height) {
         return 4;
     }
@@ -8637,7 +9511,7 @@ int sub_557B60(void)
     y = mouse_state.y - window_data.rect.y;
 
     for (index = 0; index < 4; index++) {
-        if (tig_button_data(stru_5C6C68[index].button_handle, &button_data) != TIG_OK) {
+        if (tig_button_data(intgame_skill_buttons[index].button_handle, &button_data) != TIG_OK) {
             break;
         }
 
@@ -8653,7 +9527,7 @@ int sub_557B60(void)
 }
 
 // 0x557C00
-int sub_557C00(void)
+int intgame_mt_spell_button_hit_test(void)
 {
     TigMouseState mouse_state;
     TigWindowData window_data;
@@ -8670,10 +9544,16 @@ int sub_557C00(void)
     tig_mouse_get_state(&mouse_state);
 
     // Check if mouse position is within rotating window bounds.
-    if (tig_window_data(dword_64C4F8[1], &window_data) != TIG_OK
+    // NOTE: The original has no window-level bounds test here - 0x557C00 (and
+    // 0x557CF0) subtract the window origin and go straight to the per-button
+    // tests, which reject out-of-window clicks by themselves. CE's added guard
+    // as transcribed compared mouse_state.y against rect.x + rect.width and
+    // never bounded x above; corrected to the standard four-way test. Either
+    // way it is redundant with the button loop below.
+    if (tig_window_data(intgame_interface_window_handles[1], &window_data) != TIG_OK
         || mouse_state.x < window_data.rect.x
         || mouse_state.y < window_data.rect.y
-        || mouse_state.y >= window_data.rect.x + window_data.rect.width
+        || mouse_state.x >= window_data.rect.x + window_data.rect.width
         || mouse_state.y >= window_data.rect.y + window_data.rect.height) {
         return 5;
     }
@@ -8697,7 +9577,7 @@ int sub_557C00(void)
             && y >= button_data.y
             && x < button_data.x + button_data.width
             && y < button_data.y + button_data.height) {
-            if (!sub_45A030(mt_item_spell(qword_64C688, index))) {
+            if (!magictech_has_item_triggers(mt_item_spell(intgame_magictech_item, index))) {
                 return index;
             } else {
                 return 5;
@@ -8709,7 +9589,7 @@ int sub_557C00(void)
 }
 
 // 0x557CF0
-int sub_557CF0(void)
+int intgame_spell_button_hit_test(void)
 {
     TigMouseState mouse_state;
     TigWindowData window_data;
@@ -8726,10 +9606,16 @@ int sub_557CF0(void)
     tig_mouse_get_state(&mouse_state);
 
     // Check if mouse position is within rotating window bounds.
-    if (tig_window_data(dword_64C4F8[1], &window_data) != TIG_OK
+    // NOTE: The original has no window-level bounds test here - 0x557C00 (and
+    // 0x557CF0) subtract the window origin and go straight to the per-button
+    // tests, which reject out-of-window clicks by themselves. CE's added guard
+    // as transcribed compared mouse_state.y against rect.x + rect.width and
+    // never bounded x above; corrected to the standard four-way test. Either
+    // way it is redundant with the button loop below.
+    if (tig_window_data(intgame_interface_window_handles[1], &window_data) != TIG_OK
         || mouse_state.x < window_data.rect.x
         || mouse_state.y < window_data.rect.y
-        || mouse_state.y >= window_data.rect.x + window_data.rect.width
+        || mouse_state.x >= window_data.rect.x + window_data.rect.width
         || mouse_state.y >= window_data.rect.y + window_data.rect.height) {
         return 5;
     }
@@ -8745,7 +9631,7 @@ int sub_557CF0(void)
     }
 
     for (index = 0; index < 5; index++) {
-        if (tig_button_data(intgame_spell_buttons[5 * dword_64C530 + index].button_handle, &button_data) != TIG_OK) {
+        if (tig_button_data(intgame_spell_buttons[5 * intgame_selected_college + index].button_handle, &button_data) != TIG_OK) {
             return 6;
         }
 
@@ -8753,7 +9639,7 @@ int sub_557CF0(void)
             && y >= button_data.y
             && x < button_data.x + button_data.width
             && y < button_data.y + button_data.height) {
-            if (spell_is_known(pc_obj, 5 * dword_64C530 + index)) {
+            if (spell_is_known(pc_obj, 5 * intgame_selected_college + index)) {
                 return index;
             } else {
                 return 5;
@@ -8773,10 +9659,10 @@ void intgame_hide(void)
         return;
     }
 
-    tig_window_hide(dword_64C52C);
+    tig_window_hide(intgame_iso_window_handle);
 
     for (index = 0; index < 2; index++) {
-        tig_window_hide(dword_64C4F8[index]);
+        tig_window_hide(intgame_interface_window_handles[index]);
     }
 
     if (intgame_fs_hotkey_window != TIG_WINDOW_HANDLE_INVALID) {
@@ -8792,10 +9678,10 @@ void intgame_hide(void)
     // Move bottom bar window up so its aligned with mainmenu covers.
     rect = intgame_interface_window_frames[1];
     hrp_apply(&rect, GRAVITY_CENTER_HORIZONTAL | GRAVITY_CENTER_VERTICAL);
-    tig_window_move(dword_64C4F8[1], rect.x, rect.y);
+    tig_window_move(intgame_interface_window_handles[1], rect.x, rect.y);
 
     if (!intgame_is_compact_interface()) {
-        tig_window_show(dword_64C4F8[1]);
+        tig_window_show(intgame_interface_window_handles[1]);
     }
 }
 
@@ -8808,11 +9694,11 @@ void intgame_show(void)
         return;
     }
 
-    tig_window_show(dword_64C52C);
+    tig_window_show(intgame_iso_window_handle);
 
     if (!intgame_is_compact_interface()) {
         for (index = 0; index < 2; index++) {
-            tig_window_show(dword_64C4F8[index]);
+            tig_window_show(intgame_interface_window_handles[index]);
         }
     }
 
@@ -8829,7 +9715,7 @@ void intgame_show(void)
     // Restore bottom bar position.
     rect = intgame_interface_window_frames[1];
     hrp_apply(&rect, GRAVITY_CENTER_HORIZONTAL | GRAVITY_BOTTOM);
-    tig_window_move(dword_64C4F8[1], rect.x, rect.y);
+    tig_window_move(intgame_interface_window_handles[1], rect.x, rect.y);
 
     follower_ui_show();
 }

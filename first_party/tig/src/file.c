@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <errno.h>
 #include <fpattern/fpattern.h>
 
 #include "tig/compat.h"
@@ -15,12 +16,17 @@
 #include "tig/find_file.h"
 #include "tig/memory.h"
 
+#include "file_memory.h"
+
 #define CACHE_DIR_NAME "TIGCache"
 #define COPY_BUFFER_SIZE 0x8000
 
 #define TIG_FILE_DATABASE 0x01
 #define TIG_FILE_PLAIN 0x02
 #define TIG_FILE_DELETE_ON_CLOSE 0x04
+// CE (`save scratch in memory`, card HW1): a stream into `Save\\Current` held
+// in memory (`file_memory.c`).
+#define TIG_FILE_MEMORY 0x08
 
 typedef struct TigFile {
     /* 0000 */ char* path;
@@ -28,6 +34,7 @@ typedef struct TigFile {
     /* 0008 */ union {
         TigDatabaseFileHandle* database_file_stream;
         FILE* plain_file_stream;
+        TigMemFile* memory_file_stream;
     } impl;
 } TigFile;
 
@@ -56,6 +63,7 @@ static bool tig_file_empty_directory_native(const char* path);
 static bool tig_file_is_empty_directory_native(const char* path);
 static bool tig_file_is_directory_native(const char* path);
 static bool tig_file_archive_native(const char* dst, const char* src);
+static bool tig_file_archive_staged_is_complete(const char* index_path);
 static bool tig_file_unarchive_native(const char* src, const char* dst);
 static bool copy_file_path(const char* dst, const char* src);
 static bool copy_file_stream(TigFile* dst_stream, TigFile* src_stream);
@@ -79,7 +87,7 @@ static bool tig_file_close_internal(TigFile* stream);
 static int tig_file_open_internal_native(const char* path, const char* mode, TigFile* stream);
 static void tig_file_process_attribs(SDL_PathType type, unsigned int* flags);
 static void tig_file_list_add(TigFileList* list, TigFileInfo* info);
-static bool sub_5310C0(const char* filename, const void* owner, size_t size);
+static bool tig_file_locked_by_native(const char* filename, const void* owner, size_t size);
 static unsigned int tig_file_ignored(const char* path);
 static bool tig_file_copy_native(const char* src, const char* dst);
 static bool tig_file_copy_internal(TigFile* dst, TigFile* src);
@@ -90,6 +98,11 @@ static TigFileIgnore* off_62B2A8;
 
 // 0x62B2AC
 static TigFileRepository* tig_file_repositories_head;
+
+// CE: counts every change to what a lookup can find - a repository added,
+// moved to the front, removed, or an ignore rule added - so a cache of
+// answers (`tig_art_exists`) knows when to forget them.
+static unsigned int tig_file_repositories_changes;
 
 // 0x62B2B0
 static TigFileIgnore* tig_file_ignore_head;
@@ -111,11 +124,10 @@ bool tig_file_rmdir_native(const char* path)
         return false;
     }
 
-    if (!tig_file_rmdir_ex(path)) {
-        return false;
-    }
-
-    return true;
+    // FIX (porting bug #327): `tig_file_rmdir_ex` returns 0 on success, and
+    // the original answers `== 0` (0x52e02c-0x52e031); CE answered the
+    // inverse, true for a failed removal.
+    return tig_file_rmdir_ex(path) == 0;
 }
 
 // 0x52E040
@@ -203,7 +215,13 @@ bool tig_file_copy_directory(const char* dst, const char* src)
 
     if (list.count != 0) {
         if (!tig_file_mkdir(dst)) {
-            // FIXME: Leaks `list`.
+            // NOTE: leaks `list`, and that is FAITHFUL - note that the two
+            // failure returns below do not. The original at 0x52E260 has the
+            // same asymmetry: `tig_file_mkdir` (0x52DFE0) fails at 0x52E2B3
+            // into an epilogue at 0x52E2B5 that pops and returns with nothing
+            // in between (eax is still mkdir's zero), while the recursion and
+            // copy failures at 0x52E3F7/0x52E411 both call
+            // `tig_file_list_destroy` (0x52FB20) first. Settled 2026-08-25.
             return false;
         }
 
@@ -232,11 +250,30 @@ bool tig_file_copy_directory(const char* dst, const char* src)
     return true;
 }
 
+// The `.tfai`/`.tfaf` pair is Troika's archive container, and it is what every
+// savegame is: `gamelib.c` archives `Save\\Current` on save and unarchives it
+// back on load, so this pair of functions is the outermost layer of the save
+// format.
+//
+// `.tfai` is the index - a flat record stream, each record an int32 tag:
+//
+//   0  file       int32 name length, that many name bytes (NOT terminated),
+//                 int32 payload size; the payload itself is appended to `.tfaf`
+//   1  push dir   int32 name length, that many name bytes; descend into it
+//   2  pop dir    ascend one level
+//   3  end        written by `tig_file_archive_native` after the worker returns
+//
+// `.tfaf` is the payloads, concatenated in index order and nothing else - it
+// carries no lengths of its own, so the index is the only thing that can parse
+// it. A reader that stops at tag 3 never looks at the trailing bytes, which is
+// what makes an index truncated mid-record fail closed.
 // 0x52E430
 bool tig_file_archive_native(const char* dst, const char* src)
 {
     char index_path[TIG_MAX_PATH];
     char data_path[TIG_MAX_PATH];
+    char index_tmp[TIG_MAX_PATH];
+    char data_tmp[TIG_MAX_PATH];
     TigFile* index_stream;
     TigFile* data_stream;
     bool success;
@@ -247,15 +284,51 @@ bool tig_file_archive_native(const char* dst, const char* src)
     }
 
     SDL_snprintf(index_path, sizeof(index_path), "%s.tfai", dst);
-    index_stream = tig_file_fopen_native(index_path, "wb");
+    SDL_snprintf(data_path, sizeof(data_path), "%s.tfaf", dst);
+
+    // FIX: this wrote both halves directly onto the destination, opened "wb",
+    // and every failure from there on damaged the archive that was already
+    // there - which for `gamelib_save` is the player's previous save. Card R2,
+    // review finding F2. Two failures, both reproduced in `tests/test_file.c`:
+    //
+    //  * The `.tfaf` open failing left the `.tfai` already truncated to zero
+    //    by its own "wb", and the early return did not put it back.
+    //  * Worse, and not the case the review described: the writes are
+    //    buffered, so the worker saw success and the failure only appeared
+    //    when the buffer was flushed at `tig_file_fclose` - whose result both
+    //    call sites discarded. `success` stayed true, the cleanup below never
+    //    ran, and this function **returned true**. `gamelib_save` took that
+    //    and logged "Save Complete." Measured 2026-09-08: over a valid
+    //    97-byte index, 12 bytes on disk and a claimed success.
+    //
+    // So the destination is not touched until there is something complete to
+    // put there. Staging names sit beside it, every write is checked, both
+    // closes are checked because that is where a buffered failure surfaces,
+    // and the end record is read back before either rename.
+    //
+    // This is a departure from the original at 0x52E430, and it is licensed:
+    // `tig_file_archive` has one caller in the tree, `gamelib_save` archiving
+    // `Save\Current`, so everything it writes is save bytes and the save
+    // format is Compatible (card H4). See FIDELITY-CONTRACT.md, *The archive
+    // row is the readers*.
+    //
+    // What this does NOT give: the two renames are atomic individually and
+    // not as a pair, so a crash between them still leaves a new index beside
+    // an old payload. The whole-slot commit point is `gamelib_save`'s, not
+    // this function's. Data is renamed first so that a failure to place it
+    // leaves the previous *pair* intact rather than half-replaced.
+    SDL_snprintf(index_tmp, sizeof(index_tmp), "%s.tfai.tmp", dst);
+    SDL_snprintf(data_tmp, sizeof(data_tmp), "%s.tfaf.tmp", dst);
+
+    index_stream = tig_file_fopen_native(index_tmp, "wb");
     if (index_stream == NULL) {
         return false;
     }
 
-    SDL_snprintf(data_path, sizeof(data_path), "%s.tfaf", dst);
-    data_stream = tig_file_fopen_native(data_path, "wb");
+    data_stream = tig_file_fopen_native(data_tmp, "wb");
     if (data_stream == NULL) {
         tig_file_fclose(index_stream);
+        tig_file_remove_native(index_tmp);
         return false;
     }
 
@@ -267,15 +340,69 @@ bool tig_file_archive_native(const char* dst, const char* src)
         }
     }
 
-    tig_file_fclose(data_stream);
-    tig_file_fclose(index_stream);
-
-    if (!success) {
-        tig_file_remove_native(data_path);
-        tig_file_remove_native(index_path);
+    // Both closes are attempted whatever happened, and both results count: a
+    // buffered write that never reached the file reports here and nowhere
+    // else. `!= 0` rather than `== EOF` because that is the documented
+    // failure return.
+    if (tig_file_fclose(data_stream) != 0) {
+        success = false;
     }
 
-    return success;
+    if (tig_file_fclose(index_stream) != 0) {
+        success = false;
+    }
+
+    // Completeness, not just an absence of errors: the index has to end in
+    // the tag-3 end record, which is the same thing a reader stops at.
+    if (success && !tig_file_archive_staged_is_complete(index_tmp)) {
+        success = false;
+    }
+
+    if (!success) {
+        tig_file_remove_native(data_tmp);
+        tig_file_remove_native(index_tmp);
+        return false;
+    }
+
+    if (tig_file_rename_native(data_tmp, data_path) != 0) {
+        tig_file_remove_native(data_tmp);
+        tig_file_remove_native(index_tmp);
+        return false;
+    }
+
+    if (tig_file_rename_native(index_tmp, index_path) != 0) {
+        tig_file_remove_native(index_tmp);
+        return false;
+    }
+
+    return true;
+}
+
+// Does the staged index end in the end record a reader stops at? Written for
+// card R2: `tig_file_archive_native` verifies its staged bytes before it
+// renames them over a save that currently loads.
+static bool tig_file_archive_staged_is_complete(const char* index_path)
+{
+    TigFile* stream;
+    int size;
+    int type = 0;
+
+    stream = tig_file_fopen_native(index_path, "rb");
+    if (stream == NULL) {
+        return false;
+    }
+
+    size = tig_file_filelength(stream);
+    if (size < (int)sizeof(type)
+        || tig_file_fseek(stream, size - (int)sizeof(type), SEEK_SET) != 0
+        || tig_file_fread(&type, sizeof(type), 1, stream) != 1) {
+        tig_file_fclose(stream);
+        return false;
+    }
+
+    tig_file_fclose(stream);
+
+    return type == 3;
 }
 
 // 0x52E550
@@ -302,7 +429,13 @@ bool tig_file_unarchive_native(const char* src, const char* dst)
     SDL_snprintf(path1, sizeof(path1), "%s.tfaf", src);
     data_stream = tig_file_fopen_native(path1, "rb");
     if (data_stream == NULL) {
-        // FIXME: Leaks `stream1`.
+        // NOTE: leaks `index_stream`, the handle opened above, and that is
+        // FAITHFUL. In the original at 0x52E550 the `.tfaf` open fails at
+        // 0x52E5C7 into `pop edi/esi/ebp/ebx; add esp,0x314; ret` - no
+        // `tig_file_fclose` (0x530330) on the way out, while every later exit
+        // closes both streams. (The name was corrected from a `stream1` that
+        // no longer exists on 2026-08-25 under P5.3; this settles the leak
+        // itself, 2026-08-25 under P5.4.)
         return false;
     }
 
@@ -311,6 +444,23 @@ bool tig_file_unarchive_native(const char* src, const char* dst)
     while (tig_file_fread(&type, sizeof(type), 1, index_stream) == 1) {
         if (type == 0) {
             if (tig_file_fread(&size, sizeof(size), 1, index_stream) != 1) {
+                break;
+            }
+
+            // FIX: `size` came out of the index and is bounded by nothing in
+            // the original before it is used as both a read length into
+            // `path1` and the index of the terminator: at 0x52E677 it passes
+            // the unchecked value to `tig_file_fread` (0x530640) and writes
+            // the terminator with `mov BYTE PTR [esp+ecx*1+0x28],0x0` at
+            // 0x52E695. The writer only ever emits `strlen` of a real path,
+            // so only a hand-edited, copied or corrupt save reaches a name
+            // longer than TIG_MAX_PATH - and it overran the stack. Settled
+            // FAITHFUL on 2026-08-25 (P5.4), two weeks before the fidelity
+            // contract's reader exception; refused since 2026-10-22 under it
+            // (review finding 2, zsogg's decision). The archive pair is the
+            // save format, which is Compatible: nothing the game wrote is
+            // refused.
+            if (size < 0 || size >= TIG_MAX_PATH) {
                 break;
             }
 
@@ -341,6 +491,11 @@ bool tig_file_unarchive_native(const char* src, const char* dst)
                 break;
             }
 
+            // FIX: the directory record's name, bounded like the file's above.
+            if (size < 0 || size >= TIG_MAX_PATH) {
+                break;
+            }
+
             if (tig_file_fread(path1, size, 1, index_stream) != 1) {
                 break;
             }
@@ -358,6 +513,12 @@ bool tig_file_unarchive_native(const char* src, const char* dst)
             tig_file_fclose(data_stream);
             tig_file_fclose(index_stream);
             return true;
+        } else {
+            // FIX (porting bug #328): an unknown record type fails the
+            // unarchive (0x52e7d9 `cmp eax,3; jne` to the failing exit); CE
+            // skipped it and read on, so a corrupt index could still answer
+            // true.
+            break;
         }
     }
 
@@ -438,6 +599,30 @@ bool copy_file_stream_size(TigFile* dst_stream, TigFile* src_stream, size_t size
     return true;
 }
 
+// NOTE: every failure return in this function leaks `list`, and the copy
+// failure also leaks `tmp_stream`. Both are FAITHFUL. The original at 0x52E9C0
+// has two epilogues, and only the success one cleans up:
+//
+//   52ec69: lea  edx,[esp+0x14]     ; &list
+//   52ec6e: call 0x52fb20           ; tig_file_list_destroy - success only
+//   52ec76: mov  eax,0x1
+//   52ec7b: pop edi/esi/ebp/ebx; add esp,0x118; ret
+//
+//   52ec86: pop  edi; pop esi; pop ebp
+//   52ec89: xor  eax,eax            ; return false
+//   52ec8b: pop  ebx; add esp,0x118; ret
+//
+// All eleven `jne`/`jl`/`je 0x52EC86` branches land on that second epilogue,
+// which calls nothing - one per `return false` here.
+// `tig_file_fclose` (0x530330) is likewise reached only from the success side
+// of `copy_file_stream` at 0x52EC45, so the stream opened at 0x52EC22 leaks on
+// a failed copy in the original too.
+//
+// What it costs: one `TigFileList` per directory level being unwound, plus at
+// most one `TigFile`, on a path that is already abandoning a save.
+// `tig_file_archive_native` deletes both output files afterwards, so no partial
+// archive survives - only the memory. Settled 2026-08-25 (roadmap P5.4);
+// evidence in `arcanum-work/audits/tig-file-20260825/archive-family.md`.
 // 0x52E9C0
 bool tig_file_archive_worker_native(const char* path, TigFile* index_stream, TigFile* data_stream)
 {
@@ -457,55 +642,46 @@ bool tig_file_archive_worker_native(const char* path, TigFile* index_stream, Tig
                 && strcmp(list.entries[index].path, "..") != 0) {
                 type = 1;
                 if (tig_file_fwrite(&type, sizeof(type), 1, index_stream) != 1) {
-                    // FIXME: Leaks `list`.
                     return false;
                 }
 
                 size = (int)strlen(list.entries[index].path);
                 if (tig_file_fwrite(&size, sizeof(size), 1, index_stream) != 1) {
-                    // FIXME: Leaks `list`.
                     return false;
                 }
 
                 if (tig_file_fputs(list.entries[index].path, index_stream) < 0) {
-                    // FIXME: Leaks `list`.
                     return false;
                 }
 
                 compat_join_path(pattern, sizeof(pattern), path, list.entries[index].path);
 
                 if (!tig_file_archive_worker_native(pattern, index_stream, data_stream)) {
-                    // FIXME: Leaks `list`.
                     return false;
                 }
 
                 type = 2;
                 if (tig_file_fwrite(&type, sizeof(type), 1, index_stream) != 1) {
-                    // FIXME: Leaks `list`.
                     return false;
                 }
             }
         } else {
             type = 0;
             if (tig_file_fwrite(&type, sizeof(type), 1, index_stream) != 1) {
-                // FIXME: Leaks `list`.
                 return false;
             }
 
             size = (int)strlen(list.entries[index].path);
             if (tig_file_fwrite(&size, sizeof(size), 1, index_stream) != 1) {
-                // FIXME: Leaks `list`.
                 return false;
             }
 
             if (tig_file_fputs(list.entries[index].path, index_stream) < 0) {
-                // FIXME: Leaks `list`.
                 return false;
             }
 
             size = (int)list.entries[index].size;
             if (tig_file_fwrite(&size, sizeof(size), 1, index_stream) != 1) {
-                // FIXME: Leaks `list`.
                 return false;
             }
 
@@ -513,13 +689,10 @@ bool tig_file_archive_worker_native(const char* path, TigFile* index_stream, Tig
 
             tmp_stream = tig_file_fopen(pattern, "rb");
             if (tmp_stream == NULL) {
-                // FIXME: Leaks `list`.
                 return false;
             }
 
             if (!copy_file_stream(data_stream, tmp_stream)) {
-                // FIXME: Leaks `tmp_stream`.
-                // FIXME: Leaks `list`.
                 return false;
             }
 
@@ -567,6 +740,7 @@ void tig_file_exit(void)
     }
 
     tig_file_repository_remove_all();
+    tig_memfs_clear();
 }
 
 // 0x52ED40
@@ -579,6 +753,8 @@ bool tig_file_repository_add_native(const char* path)
     SDL_PathInfo path_info;
     TigDatabase* database;
     char cache_path[TIG_MAX_PATH];
+
+    tig_file_repositories_changes++;
 
     prev = NULL;
     curr = tig_file_repositories_head;
@@ -667,6 +843,8 @@ bool tig_file_repository_remove_native(const char* file_name)
     bool removed = false;
     char path[TIG_MAX_PATH];
 
+    tig_file_repositories_changes++;
+
     prev = NULL;
     repo = tig_file_repositories_head;
     while (repo != NULL) {
@@ -706,6 +884,8 @@ bool tig_file_repository_remove_all(void)
     TigFileRepository* next;
     char path[TIG_MAX_PATH];
 
+    tig_file_repositories_changes++;
+
     curr = tig_file_repositories_head;
     while (curr != NULL) {
         next = curr->next;
@@ -730,10 +910,23 @@ bool tig_file_repository_remove_all(void)
 // 0x52F0A0
 bool tig_file_repository_guid(const char* path, TigGuid* guid)
 {
+    // FIX (porting bug #57): the archives' paths are stored as the engine
+    // opened them, in native form, and the caller's - `gamelib`'s
+    // `modules\Arcanum.dat` - was compared as written. On Windows both are
+    // backslashed and the original (0x52F0A0, a case-insensitive compare of
+    // the two) finds the module's GUID; on Linux they never matched and the
+    // GUID stayed zero, so `map_preprocess_mobile` reused a map's mobile
+    // cache whatever module wrote it. Compared in native form, as every other
+    // public function here takes its path.
+    char native_path[TIG_MAX_PATH];
     TigFileRepository* curr = tig_file_repositories_head;
+
+    SDL_strlcpy(native_path, path, sizeof(native_path));
+    compat_windows_path_to_native(native_path);
+
     while (curr != NULL) {
         if ((curr->type & TIG_FILE_DATABASE) != 0) {
-            if (SDL_strcasecmp(curr->database->path, path) == 0) {
+            if (SDL_strcasecmp(curr->database->path, native_path) == 0) {
                 *guid = curr->database->guid;
                 return true;
             }
@@ -751,6 +944,10 @@ int tig_file_mkdir_ex_native(const char* path)
     size_t temp_path_length;
     TigFileRepository* repo;
 
+    if (tig_memfs_claims(path)) {
+        return tig_memfs_mkdir(path);
+    }
+
     temp_path[0] = '\0';
 
     if (path[0] != '.' && path[0] != '\\' && path[1] != ':' && path[0] != '/') {
@@ -766,11 +963,17 @@ int tig_file_mkdir_ex_native(const char* path)
 
     compat_append_path(temp_path, sizeof(temp_path), path);
 
+    // FIX (porting bug #329): the trailing separator is the last character
+    // (0x52f1c4-0x52f1c5 test `[len-1]`); CE tested the terminator, so the
+    // strip never happened.
     temp_path_length = strlen(temp_path);
-    if (temp_path[temp_path_length] == PATH_SEPARATOR) {
-        temp_path[temp_path_length] = '\0';
+    if (temp_path_length > 0 && temp_path[temp_path_length - 1] == PATH_SEPARATOR) {
+        temp_path[temp_path_length - 1] = '\0';
     }
 
+    // FIX: a failed creation answers -1. The original discards both `_mkdir`
+    // results and always returns 0 (0x52f222), so its callers never see a
+    // failure; CE's save transaction depends on seeing one.
     if (!SDL_CreateDirectory(temp_path)) {
         return -1;
     }
@@ -783,27 +986,37 @@ int tig_file_rmdir_ex_native(const char* path)
 {
     char temp_path[TIG_MAX_PATH];
     TigFileRepository* repo;
+    int rc;
 
-    temp_path[0] = '\0';
+    if (tig_memfs_claims(path)) {
+        return tig_memfs_rmdir(path);
+    }
 
-    if (path[0] != '.' && path[0] != '\\' && path[1] != ':' && path[0] != '/') {
-        repo = tig_file_repositories_head;
-        while (repo != NULL) {
-            if ((repo->type & TIG_FILE_REPOSITORY_DIRECTORY) != 0) {
-                strcpy(temp_path, repo->path);
-                break;
+    if (path[0] == '.' || path[0] == '\\' || path[1] == ':' || path[0] == '/') {
+        temp_path[0] = '\0';
+        compat_append_path(temp_path, sizeof(temp_path), path);
+        return SDL_RemovePath(temp_path) ? 0 : -1;
+    }
+
+    // FIX (porting bug #330): a relative path is removed under every
+    // directory repository, and any success answers 0 (-1 preset at
+    // 0x52f241, 0 stored at 0x52f30e, the loop at 0x52f312-0x52f317); with no
+    // directory repository nothing is removed. CE removed under the first
+    // one only, or relative to the working directory when there was none.
+    rc = -1;
+    repo = tig_file_repositories_head;
+    while (repo != NULL) {
+        if ((repo->type & TIG_FILE_REPOSITORY_DIRECTORY) != 0) {
+            strcpy(temp_path, repo->path);
+            compat_append_path(temp_path, sizeof(temp_path), path);
+            if (SDL_RemovePath(temp_path)) {
+                rc = 0;
             }
-            repo = repo->next;
         }
+        repo = repo->next;
     }
 
-    compat_append_path(temp_path, sizeof(temp_path), path);
-
-    if (!SDL_RemovePath(temp_path)) {
-        return -1;
-    }
-
-    return 0;
+    return rc;
 }
 
 // 0x52F370
@@ -813,6 +1026,8 @@ void tig_file_ignore(const char* path, unsigned int flags)
     size_t path_length;
     char* pch;
 
+    tig_file_repositories_changes++;
+
     if ((flags & (TIG_FILE_DATABASE | TIG_FILE_PLAIN)) != 0) {
         if (fpattern_isvalid(path)) {
             ignore = (TigFileIgnore*)MALLOC(sizeof(*ignore));
@@ -821,12 +1036,16 @@ void tig_file_ignore(const char* path, unsigned int flags)
             ignore->next = tig_file_ignore_head;
             tig_file_ignore_head = ignore;
 
-            // Trim *.* pattern from the end of string.
+            // FIX (porting bug #331): a trailing "*.*" becomes "*" for any
+            // path of three characters or more (0x52f3c5 `cmp ecx,2; jbe`,
+            // the terminator written one past the match at 0x52f408); CE
+            // needed four and cut the whole pattern. Latent: nothing calls
+            // `tig_file_ignore` in either version.
             path_length = strlen(ignore->path);
-            if (path_length > 3) {
+            if (path_length >= 3) {
                 pch = &(ignore->path[path_length - 3]);
                 if (strcmp(pch, "*.*") == 0) {
-                    *pch = '\0';
+                    pch[1] = '\0';
                 }
             }
         }
@@ -957,6 +1176,11 @@ void tig_file_list_create_native(TigFileList* list, const char* pattern)
     list->count = 0;
     list->entries = NULL;
 
+    if (tig_memfs_claims(mutable_pattern)) {
+        tig_memfs_list(mutable_pattern, tig_file_list_add, list);
+        return;
+    }
+
     if (mutable_pattern[0] == '.' || mutable_pattern[0] == '\\' || mutable_pattern[1] == ':' || mutable_pattern[0] == '/') {
         if (tig_find_first_file(mutable_pattern, &directory_ffd)) {
             do {
@@ -1028,6 +1252,10 @@ void tig_file_list_destroy(TigFileList* file_list)
 // 0x52FB40
 int tig_file_filelength(TigFile* stream)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return (int)tig_memfile_length(stream->impl.memory_file_stream);
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_filelength(stream->impl.database_file_stream);
     }
@@ -1070,6 +1298,10 @@ bool tig_file_exists_native(const char* file_name, TigFileInfo* info)
     char path[TIG_MAX_PATH];
     char fname[COMPAT_MAX_FNAME];
     char ext[COMPAT_MAX_EXT];
+
+    if (tig_memfs_claims(file_name)) {
+        return tig_memfs_exists(file_name, info);
+    }
 
     ignored = tig_file_ignored(file_name);
 
@@ -1153,7 +1385,12 @@ bool tig_file_exists_in_path_native(const char* search_path, const char* file_na
     repo = tig_file_repositories_head;
     while (repo != NULL) {
         if ((repo->type & TIG_FILE_REPOSITORY_DIRECTORY) != 0) {
-            if ((ignored & TIG_FILE_IGNORE_DATABASE) != 0
+            // FIX (porting bug #332): a directory repository is searched
+            // unless directories are ignored (0x52febb `test cl,2; jne`); CE
+            // searched it only when databases were ignored, which nothing
+            // sets, so `gamelib`'s module scan never found `mp.txt` in an
+            // unpacked module folder.
+            if ((ignored & TIG_FILE_IGNORE_DIRECTORY) == 0
                 && SDL_strcasecmp(search_path, repo->path) == 0) {
                 compat_join_path(path, sizeof(path), repo->path, file_name);
 
@@ -1202,8 +1439,15 @@ int tig_file_remove_native(const char* file_name)
     char path[TIG_MAX_PATH];
     TigDatabaseEntry* database_entry;
 
+    if (tig_memfs_claims(file_name)) {
+        return tig_memfs_remove(file_name);
+    }
+
+    // FIX (porting bug #333): an absolute path answers the CRT `remove`'s
+    // result, -1 on failure (0x5301d9); CE answered 1, which
+    // `tig_file_unlock`'s `== -1` never sees.
     if (file_name[0] == '.' || file_name[0] == '\\' || file_name[1] == ':' || file_name[0] == '/') {
-        return SDL_RemovePath(file_name) ? 0 : 1;
+        return SDL_RemovePath(file_name) ? 0 : -1;
     }
 
     if ((tig_file_ignored(file_name) & 0x2) != 0) {
@@ -1214,6 +1458,12 @@ int tig_file_remove_native(const char* file_name)
     while (repo != NULL) {
         if ((repo->type & TIG_FILE_PLAIN) != 0) {
             compat_join_path(path, sizeof(path), repo->path, file_name);
+
+            // FIX (porting bug #46): see `tig_file_rename_native`. Without
+            // this, removing a repository-relative file whose directory is
+            // spelled in another case silently does nothing and reports
+            // failure.
+            compat_resolve_path(path);
 
             if (SDL_RemovePath(path)) {
                 repo = repo->next;
@@ -1243,8 +1493,15 @@ int tig_file_rename_native(const char* old_file_name, const char* new_file_name)
     char old_path[TIG_MAX_PATH];
     char new_path[TIG_MAX_PATH];
 
+    // Within the scratch folder, or a failure: nothing renames across it.
+    if (tig_memfs_claims(old_file_name) || tig_memfs_claims(new_file_name)) {
+        return tig_memfs_rename(old_file_name, new_file_name);
+    }
+
     if (old_file_name[0] == '.' || old_file_name[0] == '\\' || old_file_name[1] == ':' || old_file_name[0] == '/') {
-        return SDL_RenamePath(old_file_name, new_file_name) ? 0 : 1;
+        // FIX (porting bug #334): as `tig_file_remove_native`, the CRT
+        // `rename`'s -1 on failure (0x5302bd); CE answered 1.
+        return SDL_RenamePath(old_file_name, new_file_name) ? 0 : -1;
     }
 
     if ((tig_file_ignored(old_file_name) & 0x2) != 0) {
@@ -1256,6 +1513,21 @@ int tig_file_rename_native(const char* old_file_name, const char* new_file_name)
         if ((repo->type & TIG_FILE_PLAIN) != 0) {
             compat_join_path(old_path, sizeof(old_path), repo->path, old_file_name);
             compat_join_path(new_path, sizeof(new_path), repo->path, new_file_name);
+
+            // FIX (porting bug #46): `tig_file_open_internal_native` resolves
+            // the joined path and these two did not, so on a case-sensitive
+            // filesystem a name the *open* path reaches is one the rename and
+            // remove paths cannot find. The original ran on Windows, where the
+            // filesystem folded case for it; CE's shim is `compat_resolve_path`
+            // and it was simply missing here.
+            //
+            // It stayed invisible because nothing in the port renamed a game
+            // file, and a failed remove only leaked one. Card R2's staged
+            // archive rename is the first caller that depends on it, and it
+            // failed on `save\\SlotAuto` against a `Save` directory - the
+            // shape `tests/test_file.c` now pins.
+            compat_resolve_path(old_path);
+            compat_resolve_path(new_path);
 
             if (SDL_RenamePath(old_path, new_path)) {
                 return 0;
@@ -1285,8 +1557,14 @@ int tig_file_fclose(TigFile* stream)
 // 0x530360
 int tig_file_fflush(TigFile* stream)
 {
+    // FIX (porting bug #335): a NULL stream flushes every stream, the CRT's
+    // `fflush(NULL)` (0x530368 `push 0`); CE flushed `stdin`.
     if (stream == NULL) {
-        return fflush(stdin);
+        return fflush(NULL);
+    }
+
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return 0;
     }
 
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
@@ -1340,6 +1618,10 @@ int tig_file_setbuf(TigFile* stream, char* buffer)
 // 0x530440
 int tig_file_setvbuf(TigFile* stream, char* buffer, int mode, size_t size)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return 0;
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_setvbuf(stream->impl.database_file_stream, buffer, mode, size);
     }
@@ -1367,6 +1649,10 @@ int tig_file_fprintf(TigFile* stream, const char* format, ...)
 // 0x5304C0
 int tig_file_vfprintf(TigFile* stream, const char* format, va_list args)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return tig_memfile_vprintf(stream->impl.memory_file_stream, format, args);
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_vfprintf(stream->impl.database_file_stream, format, args);
     }
@@ -1381,6 +1667,10 @@ int tig_file_vfprintf(TigFile* stream, const char* format, va_list args)
 // 0x530510
 int tig_file_fgetc(TigFile* stream)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return tig_memfile_getc(stream->impl.memory_file_stream);
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_fgetc(stream->impl.database_file_stream);
     }
@@ -1395,6 +1685,10 @@ int tig_file_fgetc(TigFile* stream)
 // 0x530540
 char* tig_file_fgets(char* buffer, int max_count, TigFile* stream)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return tig_memfile_gets(buffer, max_count, stream->impl.memory_file_stream);
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_fgets(buffer, max_count, stream->impl.database_file_stream);
     }
@@ -1409,6 +1703,10 @@ char* tig_file_fgets(char* buffer, int max_count, TigFile* stream)
 // 0x530580
 int tig_file_fputc(int ch, TigFile* stream)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return tig_memfile_putc(ch, stream->impl.memory_file_stream);
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_fputc(ch, stream->impl.database_file_stream);
     }
@@ -1423,6 +1721,10 @@ int tig_file_fputc(int ch, TigFile* stream)
 // 0x5305C0
 int tig_file_fputs(const char* str, TigFile* stream)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return tig_memfile_puts(str, stream->impl.memory_file_stream);
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_fputs(str, stream->impl.database_file_stream);
     }
@@ -1437,6 +1739,10 @@ int tig_file_fputs(const char* str, TigFile* stream)
 // 0x530600
 int tig_file_ungetc(int ch, TigFile* stream)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return tig_memfile_ungetc(ch, stream->impl.memory_file_stream);
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_ungetc(ch, stream->impl.database_file_stream);
     }
@@ -1455,6 +1761,10 @@ size_t tig_file_fread(void* buffer, size_t size, size_t count, TigFile* stream)
         return 0;
     }
 
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return tig_memfile_read(buffer, size, count, stream->impl.memory_file_stream);
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_fread(buffer, size, count, stream->impl.database_file_stream);
     }
@@ -1469,6 +1779,10 @@ size_t tig_file_fread(void* buffer, size_t size, size_t count, TigFile* stream)
 // 0x5306A0
 size_t tig_file_fwrite(const void* buffer, size_t size, size_t count, TigFile* stream)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return tig_memfile_write(buffer, size, count, stream->impl.memory_file_stream);
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_fwrite(buffer, size, count, stream->impl.database_file_stream);
     }
@@ -1498,6 +1812,10 @@ int tig_file_fgetpos(TigFile* stream, int* pos_ptr)
 // 0x530720
 int tig_file_fseek(TigFile* stream, int offset, int origin)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return tig_memfile_seek(stream->impl.memory_file_stream, offset, origin);
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_fseek(stream->impl.database_file_stream, offset, origin);
     }
@@ -1518,6 +1836,10 @@ int tig_file_fsetpos(TigFile* stream, int* pos)
 // 0x530790
 int tig_file_ftell(TigFile* stream)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return (int)tig_memfile_tell(stream->impl.memory_file_stream);
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_ftell(stream->impl.database_file_stream);
     }
@@ -1532,6 +1854,11 @@ int tig_file_ftell(TigFile* stream)
 // 0x5307C0
 void tig_file_rewind(TigFile* stream)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        tig_memfile_rewind(stream->impl.memory_file_stream);
+        return;
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         tig_database_rewind(stream->impl.database_file_stream);
     } else if ((stream->flags & TIG_FILE_PLAIN) != 0) {
@@ -1542,6 +1869,11 @@ void tig_file_rewind(TigFile* stream)
 // 0x5307F0
 void tig_file_clearerr(TigFile* stream)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        tig_memfile_clearerr(stream->impl.memory_file_stream);
+        return;
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         tig_database_clearerr(stream->impl.database_file_stream);
     } else if ((stream->flags & TIG_FILE_PLAIN) != 0) {
@@ -1552,6 +1884,10 @@ void tig_file_clearerr(TigFile* stream)
 // 0x530820
 int tig_file_feof(TigFile* stream)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return tig_memfile_eof(stream->impl.memory_file_stream);
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_feof(stream->impl.database_file_stream);
     }
@@ -1566,6 +1902,10 @@ int tig_file_feof(TigFile* stream)
 // 0x530850
 int tig_file_ferror(TigFile* stream)
 {
+    if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        return tig_memfile_error(stream->impl.memory_file_stream);
+    }
+
     if ((stream->flags & TIG_FILE_DATABASE) != 0) {
         return tig_database_ferror(stream->impl.database_file_stream);
     }
@@ -1602,6 +1942,29 @@ bool tig_file_lock(const char* filename, const void* owner, size_t size)
         SDL_snprintf(path, sizeof(path), "%s\\%s", repo->path, filename);
     }
 
+    // NOTE: `"wbx"` is CE's rendering of an exclusive create. The original
+    // does not use stdio here at all - at 0x530975 it calls the CRT's `_open`
+    // directly:
+    //
+    //   push 0x80          ; _S_IWRITE
+    //   push 0x501         ; _O_WRONLY | _O_CREAT | _O_EXCL
+    //   push path
+    //   call 0x58ce27      ; _open  -> -1 on failure
+    //   ... _write at 0x58cc7a, _close at 0x58cbc7
+    //
+    // The `x` is therefore faithful in intent, and this is the right call.
+    // Two differences are worth knowing rather than changing, both checked
+    // 2026-08-25 (roadmap P5.3):
+    //
+    //   - no `_O_BINARY` (0x8000) in the original's oflag, so it inherits
+    //     the CRT's `_fmode` - text mode by default on Win32. The lock file
+    //     holds an opaque owner blob, so any LF that got translated would be
+    //     written back the same way and the comparison still matches;
+    //   - `_S_IWRITE` alone creates a file with no read permission for the
+    //     owner, where glibc's `fopen` uses 0666 & ~umask.
+    //
+    // `"x"` is C11 and is supported by glibc and by MSVCRT since VC2005, so
+    // it is portable across everything CE targets.
     stream = fopen(path, "wbx");
     if (stream == NULL) {
         return false;
@@ -1678,7 +2041,7 @@ bool tig_file_locked_by(const char* filename, const void* owner, size_t size)
         SDL_snprintf(path, sizeof(path), "%s\\%s", repo->path, filename);
     }
 
-    return sub_5310C0(path, owner, size);
+    return tig_file_locked_by_native(path, owner, size);
 }
 
 // 0x530BD0
@@ -1713,6 +2076,10 @@ bool tig_file_close_internal(TigFile* stream)
         if (fclose(stream->impl.plain_file_stream) == 0) {
             success = true;
         }
+    } else if ((stream->flags & TIG_FILE_MEMORY) != 0) {
+        if (tig_memfile_close(stream->impl.memory_file_stream) == 0) {
+            success = true;
+        }
     }
 
     if ((stream->flags & TIG_FILE_DELETE_ON_CLOSE) != 0) {
@@ -1725,6 +2092,25 @@ bool tig_file_close_internal(TigFile* stream)
     return success;
 }
 
+// FIX (porting bug #51): a plain open of a directory fails, as it did for the
+// original on Windows, where `fopen` refuses one. On Linux `fopen(dir, "rb")`
+// succeeds, `tig_file_filelength` then answers -1, and
+// `tig_file_cache_read_contents_into` - faithfully unchecked - allocates and
+// reads with that size: three sound ids whose `snd_*.mes` entries are empty
+// resolve to the bare `sound\` directory, and the heap was corrupted until the
+// game aborted at exit (found by the combat AI's caster fight, 2026-10-04).
+static FILE* tig_file_fopen_plain(const char* path, const char* mode)
+{
+    SDL_PathInfo info;
+
+    if (SDL_GetPathInfo(path, &info) && info.type == SDL_PATHTYPE_DIRECTORY) {
+        errno = EISDIR;
+        return NULL;
+    }
+
+    return fopen(path, mode);
+}
+
 // 0x530C70
 int tig_file_open_internal_native(const char* path, const char* mode, TigFile* stream)
 {
@@ -1734,10 +2120,21 @@ int tig_file_open_internal_native(const char* path, const char* mode, TigFile* s
     TigDatabaseEntry* database_entry;
     char mutable_path[TIG_MAX_PATH];
 
-    stream->flags &= ~(TIG_FILE_DATABASE | TIG_FILE_PLAIN);
+    stream->flags &= ~(TIG_FILE_DATABASE | TIG_FILE_PLAIN | TIG_FILE_MEMORY);
+
+    // CE (`save scratch in memory`): `Save\\Current` never reaches a repository.
+    if (tig_memfs_claims(path)) {
+        stream->impl.memory_file_stream = tig_memfs_open(path, mode);
+        if (stream->impl.memory_file_stream == NULL) {
+            return 0;
+        }
+
+        stream->flags |= TIG_FILE_MEMORY;
+        return stream->flags & TIG_FILE_MEMORY;
+    }
 
     if (path[0] == '.' || path[0] == '\\' || path[1] == ':' || path[0] == '/') {
-        stream->impl.plain_file_stream = fopen(path, mode);
+        stream->impl.plain_file_stream = tig_file_fopen_plain(path, mode);
         if (stream->impl.plain_file_stream == NULL) {
             return 0;
         }
@@ -1759,7 +2156,7 @@ int tig_file_open_internal_native(const char* path, const char* mode, TigFile* s
                             compat_join_path(mutable_path, sizeof(mutable_path), writeable_repo->path, path);
                             compat_resolve_path(mutable_path);
 
-                            stream->impl.plain_file_stream = fopen(mutable_path, mode);
+                            stream->impl.plain_file_stream = tig_file_fopen_plain(mutable_path, mode);
                             if (stream->impl.plain_file_stream != NULL) {
                                 stream->flags |= TIG_FILE_PLAIN;
                                 database_entry->flags &= ~TIG_DATABASE_ENTRY_0x100;
@@ -1789,7 +2186,7 @@ int tig_file_open_internal_native(const char* path, const char* mode, TigFile* s
                     compat_join_path(mutable_path, sizeof(mutable_path), repo->path, path);
                     compat_resolve_path(mutable_path);
 
-                    stream->impl.plain_file_stream = fopen(mutable_path, mode);
+                    stream->impl.plain_file_stream = tig_file_fopen_plain(mutable_path, mode);
                     if (stream->impl.plain_file_stream != NULL) {
                         stream->flags |= TIG_FILE_PLAIN;
                         break;
@@ -1846,8 +2243,13 @@ void tig_file_list_add(TigFileList* list, TigFileInfo* info)
     }
 }
 
-// 0x5310C0
-bool sub_5310C0(const char* filename, const void* owner, size_t size)
+/**
+ * Returns `true` if the lock file `filename` starts with the `size` bytes of
+ * `owner`, that is, if this lock is ours.
+ *
+ * 0x5310C0
+ */
+bool tig_file_locked_by_native(const char* filename, const void* owner, size_t size)
 {
     FILE* stream;
     uint8_t file_owner[1024];
@@ -1861,7 +2263,13 @@ bool sub_5310C0(const char* filename, const void* owner, size_t size)
         size = 1024;
     }
 
-    if (fread(file_owner, size, 1, stream) != 0) {
+    // FIX: Was `!= 0`, which is inverted - `fread` returns the number of items
+    // read, so the function bailed out on every successful read and compared
+    // uninitialized stack memory whenever the read failed. As a result
+    // `tig_file_unlock` never recognized its own lock files and left them
+    // behind. The original reads with `_read` and only treats -1 as failure;
+    // `tig_file_lock` above uses the corresponding `fwrite(...) != 1`.
+    if (fread(file_owner, size, 1, stream) != 1) {
         fclose(stream);
         return false;
     }
@@ -1932,11 +2340,18 @@ bool tig_file_copy_internal(TigFile* dst, TigFile* src)
     unsigned char buffer[1 << 15];
     unsigned int size;
 
+    // FIX (porting bug #336): the test is of the length (0x53126f `test
+    // esi,esi`); CE tested the stream. No effect: an empty file fails at the
+    // zero-size read below either way.
     size = tig_file_filelength(src);
-    if (src == 0) {
+    if (size == 0) {
         return false;
     }
 
+    // NOTE: Faithful: a file whose length is a multiple of 32 KiB is copied
+    // in full and then reported as a failure, because the last read is of
+    // zero bytes (0x5312c7-0x5312e7). CE's save-folder migration counts such
+    // a file as not copied.
     while (size >= sizeof(buffer)) {
         if (tig_file_fread(buffer, sizeof(buffer), 1, src) != 1) {
             return false;
@@ -2086,11 +2501,70 @@ SDL_IOStream* tig_file_io_open(const char* path, const char* mode)
     return io;
 }
 
+// CE (release 1, R2): see `tig_file_set_save_dir`.
+static char tig_file_save_dir_name[32];
+
+void tig_file_set_save_dir(const char* name)
+{
+    if (name == NULL || SDL_strlen(name) >= sizeof(tig_file_save_dir_name)) {
+        tig_file_save_dir_name[0] = '\0';
+        return;
+    }
+    SDL_strlcpy(tig_file_save_dir_name, name, sizeof(tig_file_save_dir_name));
+}
+
+const char* tig_file_save_dir(void)
+{
+    return tig_file_save_dir_name;
+}
+
+void tig_file_set_scratch_in_memory(bool enabled)
+{
+    tig_memfs_clear();
+    tig_memfs_set_enabled(enabled);
+}
+
+bool tig_file_scratch_in_memory(void)
+{
+    return tig_memfs_enabled();
+}
+
+bool tig_file_apply_save_dir(char* path, size_t size, const char* save_dir)
+{
+    size_t dir_length;
+    size_t rest_length;
+
+    if (save_dir == NULL || save_dir[0] == '\0') {
+        return true;
+    }
+    if (SDL_strncasecmp(path, "save", 4) != 0
+        || (path[4] != '\0' && path[4] != '\\' && path[4] != '/')) {
+        return true;
+    }
+
+    dir_length = SDL_strlen(save_dir);
+    rest_length = SDL_strlen(path + 4);
+    if (dir_length + rest_length + 1 > size) {
+        return false;
+    }
+    memmove(path + dir_length, path + 4, rest_length + 1);
+    memcpy(path, save_dir, dir_length);
+    return true;
+}
+
+static void tig_file_save_alias(char* path)
+{
+    if (!tig_file_apply_save_dir(path, TIG_MAX_PATH, tig_file_save_dir_name)) {
+        tig_debug_printf("TIG File: save folder path too long, left unchanged: %s\n", path);
+    }
+}
+
 bool tig_file_mkdir(const char* path)
 {
     char native_path[TIG_MAX_PATH];
 
     strcpy(native_path, path);
+    tig_file_save_alias(native_path);
     compat_windows_path_to_native(native_path);
     compat_resolve_path(native_path);
 
@@ -2102,6 +2576,7 @@ bool tig_file_rmdir(const char* path)
     char native_path[TIG_MAX_PATH];
 
     strcpy(native_path, path);
+    tig_file_save_alias(native_path);
     compat_windows_path_to_native(native_path);
     compat_resolve_path(native_path);
 
@@ -2113,6 +2588,7 @@ bool tig_file_empty_directory(const char* path)
     char native_path[TIG_MAX_PATH];
 
     strcpy(native_path, path);
+    tig_file_save_alias(native_path);
     compat_windows_path_to_native(native_path);
     compat_resolve_path(native_path);
 
@@ -2124,6 +2600,7 @@ bool tig_file_is_empty_directory(const char* path)
     char native_path[TIG_MAX_PATH];
 
     strcpy(native_path, path);
+    tig_file_save_alias(native_path);
     compat_windows_path_to_native(native_path);
     compat_resolve_path(native_path);
 
@@ -2135,6 +2612,7 @@ bool tig_file_is_directory(const char* path)
     char native_path[TIG_MAX_PATH];
 
     strcpy(native_path, path);
+    tig_file_save_alias(native_path);
     compat_windows_path_to_native(native_path);
     compat_resolve_path(native_path);
 
@@ -2147,10 +2625,12 @@ bool tig_file_archive(const char* dst, const char* src)
     char native_src[TIG_MAX_PATH];
 
     strcpy(native_dst, dst);
+    tig_file_save_alias(native_dst);
     compat_windows_path_to_native(native_dst);
     compat_resolve_path(native_dst);
 
     strcpy(native_src, src);
+    tig_file_save_alias(native_src);
     compat_windows_path_to_native(native_src);
     compat_resolve_path(native_src);
 
@@ -2163,14 +2643,21 @@ bool tig_file_unarchive(const char* src, const char* dst)
     char native_dst[TIG_MAX_PATH];
 
     strcpy(native_src, src);
+    tig_file_save_alias(native_src);
     compat_windows_path_to_native(native_src);
     compat_resolve_path(native_src);
 
     strcpy(native_dst, dst);
+    tig_file_save_alias(native_dst);
     compat_windows_path_to_native(native_dst);
     compat_resolve_path(native_dst);
 
     return tig_file_unarchive_native(native_src, native_dst);
+}
+
+unsigned int tig_file_repository_changes(void)
+{
+    return tig_file_repositories_changes;
 }
 
 bool tig_file_repository_add(const char* path)
@@ -2178,6 +2665,7 @@ bool tig_file_repository_add(const char* path)
     char native_path[TIG_MAX_PATH];
 
     strcpy(native_path, path);
+    tig_file_save_alias(native_path);
     compat_windows_path_to_native(native_path);
     compat_resolve_path(native_path);
 
@@ -2189,6 +2677,7 @@ bool tig_file_repository_remove(const char* path)
     char native_path[TIG_MAX_PATH];
 
     strcpy(native_path, path);
+    tig_file_save_alias(native_path);
     compat_windows_path_to_native(native_path);
     compat_resolve_path(native_path);
 
@@ -2200,6 +2689,7 @@ int tig_file_mkdir_ex(const char* path)
     char native_path[TIG_MAX_PATH];
 
     strcpy(native_path, path);
+    tig_file_save_alias(native_path);
     compat_windows_path_to_native(native_path);
     compat_resolve_path(native_path);
 
@@ -2211,6 +2701,7 @@ int tig_file_rmdir_ex(const char* path)
     char native_path[TIG_MAX_PATH];
 
     strcpy(native_path, path);
+    tig_file_save_alias(native_path);
     compat_windows_path_to_native(native_path);
     compat_resolve_path(native_path);
 
@@ -2222,6 +2713,7 @@ bool tig_file_extract(const char* filename, char* path)
     char native_filename[TIG_MAX_PATH];
 
     strcpy(native_filename, filename);
+    tig_file_save_alias(native_filename);
     compat_windows_path_to_native(native_filename);
     compat_resolve_path(native_filename);
 
@@ -2233,6 +2725,7 @@ void tig_file_list_create(TigFileList* list, const char* pattern)
     char native_pattern[TIG_MAX_PATH];
 
     strcpy(native_pattern, pattern);
+    tig_file_save_alias(native_pattern);
     compat_windows_path_to_native(native_pattern);
     compat_resolve_path(native_pattern);
 
@@ -2244,6 +2737,7 @@ bool tig_file_exists(const char* path, TigFileInfo* info)
     char native_path[TIG_MAX_PATH];
 
     strcpy(native_path, path);
+    tig_file_save_alias(native_path);
     compat_windows_path_to_native(native_path);
     compat_resolve_path(native_path);
 
@@ -2256,10 +2750,12 @@ bool tig_file_exists_in_path(const char* search_path, const char* file_name, Tig
     char native_file_name[TIG_MAX_PATH];
 
     strcpy(native_search_path, search_path);
+    tig_file_save_alias(native_search_path);
     compat_windows_path_to_native(native_search_path);
     compat_resolve_path(native_search_path);
 
     strcpy(native_file_name, file_name);
+    tig_file_save_alias(native_file_name);
     compat_windows_path_to_native(native_file_name);
     compat_resolve_path(native_file_name);
 
@@ -2271,6 +2767,7 @@ int tig_file_remove(const char* path)
     char native_path[TIG_MAX_PATH];
 
     strcpy(native_path, path);
+    tig_file_save_alias(native_path);
     compat_windows_path_to_native(native_path);
     compat_resolve_path(native_path);
 
@@ -2283,10 +2780,12 @@ int tig_file_rename(const char* old_file_name, const char* new_file_name)
     char native_new_file_name[TIG_MAX_PATH];
 
     strcpy(native_old_file_name, old_file_name);
+    tig_file_save_alias(native_old_file_name);
     compat_windows_path_to_native(native_old_file_name);
     compat_resolve_path(native_old_file_name);
 
     strcpy(native_new_file_name, new_file_name);
+    tig_file_save_alias(native_new_file_name);
     compat_windows_path_to_native(native_new_file_name);
     compat_resolve_path(native_new_file_name);
 
@@ -2302,10 +2801,15 @@ TigFile* tig_file_fopen(const char* path, const char* mode)
     }
 
     strcpy(native_path, path);
+    tig_file_save_alias(native_path);
     compat_windows_path_to_native(native_path);
     compat_resolve_path(native_path);
 
-    return tig_file_fopen_native(native_path, mode);
+    TigFile* rt = tig_file_fopen_native(native_path, mode);
+    if (rt == NULL && getenv("RTDEBUG_FOPEN") != NULL) {
+        fprintf(stderr, "RTDBG: fopen('%s') -> '%s' failed: %s\n", path, native_path, strerror(errno));
+    }
+    return rt;
 }
 
 TigFile* tig_file_reopen(const char* path, const char* mode, TigFile* stream)
@@ -2313,6 +2817,7 @@ TigFile* tig_file_reopen(const char* path, const char* mode, TigFile* stream)
     char native_path[TIG_MAX_PATH];
 
     strcpy(native_path, path);
+    tig_file_save_alias(native_path);
     compat_windows_path_to_native(native_path);
     compat_resolve_path(native_path);
 
@@ -2325,10 +2830,12 @@ bool tig_file_copy(const char* src, const char* dst)
     char native_dst[TIG_MAX_PATH];
 
     strcpy(native_src, src);
+    tig_file_save_alias(native_src);
     compat_windows_path_to_native(native_src);
     compat_resolve_path(native_src);
 
     strcpy(native_dst, dst);
+    tig_file_save_alias(native_dst);
     compat_windows_path_to_native(native_dst);
     compat_resolve_path(native_dst);
 

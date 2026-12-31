@@ -1,10 +1,13 @@
 #include "game/critter.h"
 
+#include "game/a_name.h"
 #include "game/ai.h"
 #include "game/anim.h"
 #include "game/background.h"
 #include "game/combat.h"
+#include "game/combat_observer.h"
 #include "game/effect.h"
+#include "game/feature.h"
 #include "game/gamelib.h"
 #include "game/item.h"
 #include "game/light.h"
@@ -22,6 +25,7 @@
 #include "game/reaction.h"
 #include "game/reputation.h"
 #include "game/script.h"
+#include "game/settings.h"
 #include "game/skill.h"
 #include "game/stat.h"
 #include "game/tf.h"
@@ -127,6 +131,11 @@ bool critter_init(GameInitInfo* init_info)
     MesFileEntry mes_file_entry;
 
     critter_editor = init_info->editor;
+
+    // CE (`carried lights`): the light art a carried light draws when the
+    // switch is on. 29 is the Brighter Lanterns mod's own (a brightened
+    // Disk3x3, zsogg's choice of 2026-10-19), reserved in mods/ID-BUDGETS.md.
+    settings_register(&settings, CRITTER_CARRIED_LIGHT_ART_KEY, "29", NULL);
 
     // Load experience value table (required).
     if (!mes_load("Rules\\xp_critter.mes", &xp_mes_file)) {
@@ -424,7 +433,9 @@ int critter_fatigue_adj_get(int64_t obj)
     return obj_field_int32_get(obj, OBJ_F_CRITTER_FATIGUE_ADJ);
 }
 
-// FIXME: Wrong name, sets `OBJ_F_CRITTER_FATIGUE_PTS`, not `OBJ_F_CRITTER_FATIGUE_ADJ`.
+// FIX: The original 0x45D4F0 writes OBJ_F_CRITTER_FATIGUE_PTS (0xE0), not
+// OBJ_F_CRITTER_FATIGUE_ADJ, so the setter could not actually set the value
+// its caller asked for. CE writes the adjustment field as named.
 //
 // 0x45D4F0
 int critter_fatigue_adj_set(int64_t obj, int value)
@@ -434,7 +445,7 @@ int critter_fatigue_adj_set(int64_t obj, int value)
         return 0;
     }
 
-    obj_field_int32_set(obj, OBJ_F_CRITTER_FATIGUE_PTS, value);
+    obj_field_int32_set(obj, OBJ_F_CRITTER_FATIGUE_ADJ, value);
     ui_refresh_fatigue_bar(obj);
 
     return value;
@@ -575,6 +586,72 @@ bool critter_is_active(int64_t obj)
         && (obj_field_int32_get(obj, OBJ_F_SPELL_FLAGS) & OSF_STONED) == 0;
 }
 
+// CE (card PG1): while a target search runs (`ai_find_target` opens this),
+// each critter's dead and unconscious answers are kept after their first
+// asking. The search asks them again and again - the decoy, avenge and
+// valid-target checks, and every line walk for each critter it passes - and
+// each asking recomputes hit points or fatigue through the effect tables.
+// Only a script can change them during a search (the target's SAP_WILL_KOS
+// runs inside it), so a moved `script_execute_count` empties the memo. The
+// first asking stays where it was, which keeps the light-cache refresh that
+// a Strength or Willpower read can make (`stat_level_get`) where it was.
+#define CRITTER_MEMO_SIZE 128
+
+typedef struct CritterMemo {
+    int64_t obj;
+    signed char dead; // -1 until asked
+    signed char unconscious; // -1 until asked
+} CritterMemo;
+
+static CritterMemo critter_memo[CRITTER_MEMO_SIZE];
+static int critter_memo_count;
+static bool critter_memo_open;
+static unsigned int critter_memo_scripts;
+
+void critter_memo_begin(void)
+{
+    critter_memo_open = true;
+    critter_memo_count = 0;
+    critter_memo_scripts = script_execute_count();
+}
+
+void critter_memo_end(void)
+{
+    critter_memo_open = false;
+    critter_memo_count = 0;
+}
+
+// The memo entry for `obj`, made on first use; NULL when no search has the
+// memo open or it is full.
+static CritterMemo* critter_memo_entry(int64_t obj)
+{
+    int index;
+
+    if (!critter_memo_open) {
+        return NULL;
+    }
+
+    if (critter_memo_scripts != script_execute_count()) {
+        critter_memo_scripts = script_execute_count();
+        critter_memo_count = 0;
+    }
+
+    for (index = 0; index < critter_memo_count; index++) {
+        if (critter_memo[index].obj == obj) {
+            return &(critter_memo[index]);
+        }
+    }
+
+    if (critter_memo_count == CRITTER_MEMO_SIZE) {
+        return NULL;
+    }
+
+    critter_memo[critter_memo_count].obj = obj;
+    critter_memo[critter_memo_count].dead = -1;
+    critter_memo[critter_memo_count].unconscious = -1;
+    return &(critter_memo[critter_memo_count++]);
+}
+
 /**
  * Checks if a critter is unconscious.
  *
@@ -582,10 +659,31 @@ bool critter_is_active(int64_t obj)
  */
 bool critter_is_unconscious(int64_t obj)
 {
-    return obj == OBJ_HANDLE_NULL
-        || !obj_type_is_critter(obj_field_int32_get(obj, OBJ_F_TYPE))
+    CritterMemo* memo;
+    bool unconscious;
+
+    if (obj == OBJ_HANDLE_NULL) {
+        return true;
+    }
+
+    // CE (card PG1): kept for the length of a target search.
+    memo = critter_memo_entry(obj);
+    if (memo != NULL && memo->unconscious >= 0) {
+        return memo->unconscious != 0;
+    }
+
+    unconscious = !obj_type_is_critter(obj_field_int32_get(obj, OBJ_F_TYPE))
         || ((obj_field_int32_get(obj, OBJ_F_CRITTER_FLAGS) & OCF_UNDEAD) == 0
             && critter_fatigue_current(obj) <= 0);
+
+    // Asked again: the asking above can run nothing that moves the count,
+    // but the entry pointer must not outlive a reset it did not see.
+    memo = critter_memo_entry(obj);
+    if (memo != NULL) {
+        memo->unconscious = unconscious;
+    }
+
+    return unconscious;
 }
 
 /**
@@ -607,11 +705,27 @@ bool critter_is_sleeping(int64_t obj)
  */
 bool critter_is_dead(int64_t obj)
 {
-    if (obj != OBJ_HANDLE_NULL) {
-        return object_hp_current(obj) <= 0;
-    } else {
+    CritterMemo* memo;
+    bool dead;
+
+    if (obj == OBJ_HANDLE_NULL) {
         return true;
     }
+
+    // CE (card PG1): kept for the length of a target search.
+    memo = critter_memo_entry(obj);
+    if (memo != NULL && memo->dead >= 0) {
+        return memo->dead != 0;
+    }
+
+    dead = object_hp_current(obj) <= 0;
+
+    memo = critter_memo_entry(obj);
+    if (memo != NULL) {
+        memo->dead = dead;
+    }
+
+    return dead;
 }
 
 /**
@@ -627,7 +741,7 @@ void critter_kill(int64_t obj)
         return;
     }
 
-    sub_4B2210(OBJ_HANDLE_NULL, obj, &combat);
+    combat_context_init(OBJ_HANDLE_NULL, obj, &combat);
     combat.dam_flags |= CDF_DEATH;
     combat_dmg(&combat);
 
@@ -645,7 +759,7 @@ void critter_kill(int64_t obj)
         }
         object_set_current_aid(obj, art_id);
         object_flags_set(obj, OF_FLAT | OF_NO_BLOCK);
-        sub_432D90(obj);
+        anim_create_blood_splat(obj);
     }
 }
 
@@ -678,7 +792,7 @@ void critter_notify_killed(int64_t victim_obj, int64_t killer_obj, int anim)
 
     combat_critter_deactivate_combat_mode(victim_obj);
     obj_field_int32_set(victim_obj, OBJ_F_CRITTER_DEATH_TIME, datetime_current_second());
-    sub_459740(victim_obj);
+    magictech_interrupt_runs_for_obj(victim_obj);
     combat_recalc_reaction(victim_obj);
 
     if (obj_field_int32_get(victim_obj, OBJ_F_TYPE) == OBJ_TYPE_NPC) {
@@ -698,12 +812,17 @@ void critter_notify_killed(int64_t victim_obj, int64_t killer_obj, int anim)
                 ObjectList followers;
                 ObjectNode* node;
 
-                // 20% of the experience cost for killing.
-                critter_give_xp(pc_killer_obj, 20 * obj_field_int32_get(victim_obj, OBJ_F_NPC_EXPERIENCE_WORTH) / 100);
+                // 20% of the experience cost for killing. CE (`uap no xp per
+                // hit`; release 1, R1): UAP's NoXPPerHit add-on jumps past the
+                // scaling (0x45DB27, 0x45DB3E) and awards the full worth.
+                critter_give_xp(pc_killer_obj,
+                    feature_enabled(FEATURE_UAP_NO_XP_PER_HIT)
+                        ? obj_field_int32_get(victim_obj, OBJ_F_NPC_EXPERIENCE_WORTH)
+                        : 20 * obj_field_int32_get(victim_obj, OBJ_F_NPC_EXPERIENCE_WORTH) / 100);
                 obj_field_int32_set(victim_obj, OBJ_F_NPC_EXPERIENCE_WORTH, 0);
 
                 // Adjust alignment.
-                sub_45DC90(pc_killer_obj, victim_obj, true);
+                critter_alignment_adjust(pc_killer_obj, victim_obj, true);
 
                 // Record kill.
                 logbook_add_kill(pc_killer_obj, victim_obj);
@@ -730,7 +849,7 @@ void critter_notify_killed(int64_t victim_obj, int64_t killer_obj, int anim)
         monstergen_notify_killed(victim_obj);
     } else {
         // Move items from hotkey bar to inventory.
-        sub_467520(victim_obj);
+        item_drop_hotkeyed_items(victim_obj);
     }
 
     // Remove weapon from death animation.
@@ -757,11 +876,12 @@ void critter_notify_killed(int64_t victim_obj, int64_t killer_obj, int anim)
 }
 
 /**
- * Adjusts alignment based on killing another critter.
+ * Adjusts the source's alignment toward the target's after killing it or
+ * stealing from it (halved for theft).
  *
  * 0x45DC90
  */
-void sub_45DC90(int64_t killer_obj, int64_t victim_obj, bool a3)
+void critter_alignment_adjust(int64_t source_obj, int64_t target_obj, bool full_adjustment)
 {
     int64_t summoner_obj;
     int alignment1;
@@ -770,48 +890,54 @@ void sub_45DC90(int64_t killer_obj, int64_t victim_obj, bool a3)
     int v1;
     int alignment;
 
-    if (!sub_459040(victim_obj, OSF_SUMMONED, &summoner_obj) || summoner_obj != killer_obj) {
-        alignment2 = stat_level_get(victim_obj, STAT_ALIGNMENT);
+    if (!magictech_find_effect_caster(target_obj, OSF_SUMMONED, &summoner_obj) || summoner_obj != source_obj) {
+        // FIX (porting bug #93): the bound is taken from the target's
+        // alignment before it is negated. The original: `-100 - a2` for a
+        // target at or above 0 (0x45DCE4 `mov $-100,%esi`, 0x45DCEB
+        // `sub %edi,%esi`), `100 - a2` for one below the source (0x45DD01,
+        // 0x45DD08). CE negated first, so killing or robbing a good target
+        // could not take the killer below -100 + a2.
+        alignment2 = stat_level_get(target_obj, STAT_ALIGNMENT);
         if (alignment2 < 0) {
-            alignment1 = stat_level_get(killer_obj, STAT_ALIGNMENT);
+            alignment1 = stat_level_get(source_obj, STAT_ALIGNMENT);
             if (alignment1 > alignment2) {
-                alignment2 = -alignment2;
                 adj = 100 - alignment2;
+                alignment2 = -alignment2;
             } else {
                 adj = alignment2 - 100;
             }
         } else {
-            alignment2 = -alignment2;
             adj = -100 - alignment2;
+            alignment2 = -alignment2;
         }
 
         v1 = alignment2 / 20;
-        if (!a3) {
+        if (!full_adjustment) {
             v1 /= 2;
         }
 
-        // TODO: Check.
+        // NOTE: Verified against 0x45DC90 - the nested adj/v1 clamp branches are equivalent to the original's short-circuit form; transcription faithful.
         if (v1 < 0) {
-            alignment = stat_base_get(killer_obj, STAT_ALIGNMENT);
+            alignment = stat_base_get(source_obj, STAT_ALIGNMENT);
             if (adj >= 0) {
                 if (alignment + v1 > adj) {
                     if (alignment > adj) {
-                        stat_base_set(killer_obj, STAT_ALIGNMENT, alignment);
+                        stat_base_set(source_obj, STAT_ALIGNMENT, alignment);
                     } else {
-                        stat_base_set(killer_obj, STAT_ALIGNMENT, adj);
+                        stat_base_set(source_obj, STAT_ALIGNMENT, adj);
                     }
                 } else {
-                    stat_base_set(killer_obj, STAT_ALIGNMENT, alignment + v1);
+                    stat_base_set(source_obj, STAT_ALIGNMENT, alignment + v1);
                 }
             } else {
                 if (alignment + v1 < adj) {
                     if (alignment < adj) {
-                        stat_base_set(killer_obj, STAT_ALIGNMENT, alignment);
+                        stat_base_set(source_obj, STAT_ALIGNMENT, alignment);
                     } else {
-                        stat_base_set(killer_obj, STAT_ALIGNMENT, adj);
+                        stat_base_set(source_obj, STAT_ALIGNMENT, adj);
                     }
                 } else {
-                    stat_base_set(killer_obj, STAT_ALIGNMENT, alignment + v1);
+                    stat_base_set(source_obj, STAT_ALIGNMENT, alignment + v1);
                 }
             }
         }
@@ -910,12 +1036,18 @@ bool critter_follow(int64_t follower_obj, int64_t leader_obj, bool force)
     }
     obj_field_int32_set(follower_obj, OBJ_F_NPC_FLAGS, flags);
 
+    // CE (`follower reaction joins`): one let join at low reaction stays.
+    if (!force) {
+        ai_follow_joined(follower_obj, leader_obj);
+    }
+
     // Update follower state.
     anim_speed_recalc(follower_obj);
     ui_follower_refresh();
 
     // Conceal new follower if leader is concealed.
-    critter_set_concealed(follower_obj, critter_is_concealed(leader_obj));
+    // CE (`prowl followers need skill`): if it has some Prowling.
+    critter_set_concealed(follower_obj, critter_is_concealed(leader_obj) && critter_follower_may_prowl(follower_obj));
 
     // Synchronize spell flags if leader is maintaining Tempus Fugit.
     if ((obj_field_int32_get(leader_obj, OBJ_F_SPELL_FLAGS) & OSF_TEMPUS_FUGIT) != 0) {
@@ -949,7 +1081,7 @@ bool critter_disband(int64_t obj, bool force)
             }
 
             // Mind-controlled critters cannot voluntarily leave their master.
-            if (sub_459040(obj, OSF_MIND_CONTROLLED, &v1)) {
+            if (magictech_find_effect_caster(obj, OSF_MIND_CONTROLLED, &v1)) {
                 return false;
             }
         }
@@ -983,7 +1115,7 @@ void critter_disband_internal(int64_t obj)
         return;
     }
 
-    sub_459EA0(obj);
+    magictech_death_flags_clear(obj);
 
     // Find and remove the critter from the leader's follower list.
     cnt = obj_arrayfield_length_get(leader_obj, OBJ_F_CRITTER_FOLLOWER_IDX);
@@ -1012,7 +1144,7 @@ void critter_disband_internal(int64_t obj)
     critter_leader_set(obj, OBJ_HANDLE_NULL);
 
     // Update animations.
-    sub_424070(obj, PRIORITY_5, false, true);
+    anim_interrupt_all_goals_of_obj(obj, PRIORITY_5, false, true);
     anim_speed_recalc(obj);
 
     // Remove forced follower flag if present.
@@ -1035,7 +1167,7 @@ void critter_disband_internal(int64_t obj)
  *
  * 0x45E180
  */
-bool sub_45E180(int64_t obj)
+bool critter_remove_from_group(int64_t obj)
 {
     int type;
 
@@ -1181,7 +1313,7 @@ int critter_num_followers(int64_t obj, bool exclude_forced_followers)
  *
  * 0x45E460
  */
-int sub_45E460(int64_t critter_obj, bool exclude_forced_followers)
+int critter_num_followers_recursive(int64_t critter_obj, bool exclude_forced_followers)
 {
     int cnt;
     int all_followers_cnt;
@@ -1199,7 +1331,7 @@ int sub_45E460(int64_t critter_obj, bool exclude_forced_followers)
             && (obj_field_int32_get(follower_obj, OBJ_F_NPC_FLAGS) & ONF_FORCED_FOLLOWER) != 0) {
             cnt--;
         } else {
-            cnt += sub_45E460(follower_obj, exclude_forced_followers);
+            cnt += critter_num_followers_recursive(follower_obj, exclude_forced_followers);
         }
     }
 
@@ -1323,7 +1455,7 @@ bool critter_fatigue_timeevent_process(TimeEvent* timeevent)
     }
 
     // TODO: Figure out math.
-    v3 = sub_45A820(timeevent->params[2].integer_value) / 8 / 10;
+    v3 = timeevent_elapsed_game_seconds(timeevent->params[2].integer_value) / 8 / 10;
     if (v3 < 1) {
         v3 = 1;
     }
@@ -1399,8 +1531,8 @@ bool critter_fatigue_timeevent_schedule(int64_t obj, int type, int delay)
     timeevent.type = TIMEEVENT_TYPE_FATIGUE;
     timeevent.params[0].integer_value = type;
     timeevent.params[1].object_value = obj;
-    timeevent.params[2].integer_value = sub_45A7F0();
-    sub_45A950(&datetime, delay);
+    timeevent.params[2].integer_value = timeevent_game_seconds_get();
+    datetime_from_milliseconds(&datetime, delay);
     return timeevent_add_delay(&timeevent, &datetime);
 }
 
@@ -1472,7 +1604,7 @@ bool critter_resting_timeevent_process(TimeEvent* timeevent)
         return true;
     }
 
-    hours = sub_45A820(timeevent->params[1].integer_value) / 3600;
+    hours = timeevent_elapsed_game_seconds(timeevent->params[1].integer_value) / 3600;
     if (hours < 1) {
         hours = 1;
     }
@@ -1520,8 +1652,8 @@ bool critter_resting_timeevent_schedule(int64_t obj)
     // Schedule the event.
     timeevent.type = TIMEEVENT_TYPE_RESTING;
     timeevent.params[0].object_value = obj;
-    timeevent.params[1].integer_value = sub_45A7F0();
-    sub_45A950(&datetime, 3600000);
+    timeevent.params[1].integer_value = timeevent_game_seconds_get();
+    datetime_from_milliseconds(&datetime, 3600000);
     return timeevent_add_delay(&timeevent, &datetime);
 }
 
@@ -1546,7 +1678,7 @@ bool critter_decay_timeevent_process(TimeEvent* timeevent)
             return false;
         }
 
-        sub_463860(obj, true);
+        item_inventory_drop_all_except_summoned(obj, true);
     }
 
     object_destroy(obj);
@@ -1575,13 +1707,13 @@ bool critter_decay_timeevent_schedule(int64_t obj)
     // Schedule decay event.
     timeevent.type = TIMEEVENT_TYPE_DECAY_DEAD_BODIE;
     timeevent.params[0].object_value = obj;
-    timeevent.params[1].integer_value = sub_45A7F0();
+    timeevent.params[1].integer_value = timeevent_game_seconds_get();
     if (obj_type_is_critter(type)) {
         // 1 day for critters.
-        sub_45A950(&datetime, 86400000);
+        datetime_from_milliseconds(&datetime, 86400000);
     } else {
         // 2 days for non-critters.
-        sub_45A950(&datetime, 172800000);
+        datetime_from_milliseconds(&datetime, 172800000);
     }
     return timeevent_add_delay(&timeevent, &datetime);
 }
@@ -1656,8 +1788,8 @@ bool critter_npc_combat_focus_wipe_schedule(int64_t npc_obj)
     // Schedule the event.
     timeevent.type = TIMEEVENT_TYPE_COMBAT_FOCUS_WIPE;
     timeevent.params[0].object_value = npc_obj;
-    timeevent.params[1].integer_value = sub_45A7F0();
-    sub_45A950(&datetime, 600000); // 10 minutes.
+    timeevent.params[1].integer_value = timeevent_game_seconds_get();
+    datetime_from_milliseconds(&datetime, 600000); // 10 minutes.
 
     return timeevent_add_delay(&timeevent, &datetime);
 }
@@ -1672,6 +1804,15 @@ bool critter_is_concealed(int64_t obj)
     return obj != OBJ_HANDLE_NULL
         && obj_type_is_critter(obj_field_int32_get(obj, OBJ_F_TYPE))
         && (obj_field_int32_get(obj, OBJ_F_CRITTER_FLAGS) & OCF_IS_CONCEALED) != 0;
+}
+
+// CE (`prowl followers need skill`; zsogg, 2026-10-12): whether a follower
+// crouches when its leader prowls. Stock: always, whatever its own skill - so
+// a follower with no Prowling hid badly and, attacked, revealed the party.
+bool critter_follower_may_prowl(int64_t obj)
+{
+    return !feature_enabled(FEATURE_PROWL_FOLLOWERS_NEED_SKILL)
+        || basic_skill_level(obj, BASIC_SKILL_PROWLING) > 0;
 }
 
 /**
@@ -1691,7 +1832,12 @@ void critter_set_concealed(int64_t obj, bool concealed)
     object_list_all_followers(obj, &objects);
     node = objects.head;
     while (node != NULL) {
-        critter_set_concealed_internal(node->obj, concealed);
+        // CE (`prowl followers need skill`; zsogg, 2026-10-12): only a follower
+        // with some Prowling crouches with its leader; every follower stands
+        // up with it.
+        if (!concealed || critter_follower_may_prowl(node->obj)) {
+            critter_set_concealed_internal(node->obj, concealed);
+        }
         node = node->next;
     }
     object_list_destroy(&objects);
@@ -1708,7 +1854,7 @@ void critter_set_concealed_internal(int64_t obj, bool concealed)
     tig_art_id_t new_art_id;
     unsigned int flags;
 
-    sub_424070(obj, PRIORITY_5, false, false);
+    anim_interrupt_all_goals_of_obj(obj, PRIORITY_5, false, false);
 
     // Update animation based on concealed state.
     art_id = obj_field_int32_get(obj, OBJ_F_CURRENT_AID);
@@ -1725,6 +1871,17 @@ void critter_set_concealed_internal(int64_t obj, bool concealed)
 
     // Update concealed flags.
     flags = obj_field_int32_get(obj, OBJ_F_CRITTER_FLAGS);
+
+    // CE (2026-10-12): `prowl.changed`, when the state actually changes.
+    if (combat_observer_is_enabled()
+        && ((flags & OCF_IS_CONCEALED) != 0) != concealed) {
+        char actor[COMBAT_OBSERVER_IDENTITY_SIZE];
+
+        combat_observer_object_id(obj, actor);
+        combat_observer_prowl_changed(actor, concealed, combat_critter_is_combat_mode_active(obj),
+            light_obj_grayscale_get(obj) & 0xFF);
+    }
+
     if (concealed) {
         flags |= OCF_IS_CONCEALED | OCF_MOVING_SILENTLY;
     } else {
@@ -1735,7 +1892,7 @@ void critter_set_concealed_internal(int64_t obj, bool concealed)
     // Apply new animation if active.
     if (critter_is_active(obj)) {
         object_set_current_aid(obj, new_art_id);
-        sub_43F030(obj);
+        object_art_changed(obj);
     }
 
     // Trigger fidget animation if revealed in combat.
@@ -1852,7 +2009,10 @@ void critter_give_xp(int64_t obj, int xp_gain)
         xp_gain += xp_gain / 2;
         break;
     case GAME_DIFFICULTY_HARD:
-        xp_gain -= xp_gain / 2;
+        // FIX (porting bug #377): Hard keeps three quarters. The original
+        // divides by 4 (0x45F15A-0x45F167 `cdq; and edx,3; add; sar eax,2;
+        // neg; add ebp,eax`); CE took half.
+        xp_gain -= xp_gain / 4;
         break;
     }
 
@@ -1863,7 +2023,7 @@ void critter_give_xp(int64_t obj, int xp_gain)
         stat_base_set(obj, STAT_EXPERIENCE_POINTS, xp);
 
         if (player_is_local_pc_obj(obj)) {
-            sub_4601C0();
+            ui_refresh_interface();
         }
     }
 }
@@ -1902,7 +2062,7 @@ bool critter_enter_bed(int64_t obj, int64_t bed)
     obj_location = obj_field_int64_get(obj, OBJ_F_LOCATION);
     if (bed_location == obj_location
         && location_in_dir(obj_location, 4, &location)) {
-        sub_43E770(obj, location, 0, 0);
+        object_move_to(obj, location, 0, 0);
     }
 
     return true;
@@ -2102,7 +2262,11 @@ int critter_teleport_map_get(int64_t obj)
 }
 
 // 0x45F710
-void sub_45F710(int64_t obj)
+// NOTE: In the original this is a separate forwarding entry to the
+// critter_teleport_map_get at 0x45F6D0 (both argument words passed on,
+// the getter's return value riding out in eax unobserved), not a jmp.
+// Teleport prepares NPCs by making sure their teleport map is initialized.
+void critter_teleport_map_ensure(int64_t obj)
 {
     critter_teleport_map_get(obj);
 }
@@ -2283,8 +2447,11 @@ bool critter_can_backstab(int64_t source_obj, int64_t target_obj)
     int64_t weapon_obj;
     int weapon_type;
 
-    // At least one level of training in Backstab is required.
-    if (basic_skill_training_get(source_obj, BASIC_SKILL_BACKSTAB) == 0) {
+    // FIX (porting bug #94): any Backstab skill, not a training tier. The
+    // original's first test is the skill's level (0x45F9DF
+    // `call 0x4C5EB0`, basic_skill_level, returning false at 0); CE tested
+    // training, so Backstab points without Apprentice never backstabbed.
+    if (basic_skill_level(source_obj, BASIC_SKILL_BACKSTAB) == 0) {
         return false;
     }
 
@@ -2328,23 +2495,36 @@ tig_art_id_t critter_light_get(int64_t critter_obj, unsigned int* color_ptr)
 {
     tig_art_id_t art_id;
     unsigned int critter_flags;
+    int num;
+    bool carried_lights;
+
+    // CE (`carried lights`): every size draws the art `carried light art`
+    // names, and the extra large light is warm. Off, the original: Disk2x2
+    // (light art 1) for every size.
+    carried_lights = feature_enabled(FEATURE_CARRIED_LIGHTS);
+    num = carried_lights ? critter_carried_light_art() : 1;
 
     critter_flags = obj_field_int32_get(critter_obj, OBJ_F_CRITTER_FLAGS);
     if ((critter_flags & OCF_LIGHT_XLARGE) != 0) {
-        // Extra large light (pale aqua).
-        tig_art_light_id_create(1, 0, 0, 0, &art_id);
-        light_build_color(244, 255, 255, color_ptr);
+        // Extra large light (pale aqua); warm under `carried lights`, a step
+        // brighter than the large light's peach.
+        tig_art_light_id_create(num, 0, 0, 0, &art_id);
+        if (carried_lights) {
+            light_build_color(255, 232, 196, color_ptr);
+        } else {
+            light_build_color(244, 255, 255, color_ptr);
+        }
     } else if ((critter_flags & OCF_LIGHT_LARGE) != 0) {
         // Large light (peach puff).
-        tig_art_light_id_create(1, 0, 0, 0, &art_id);
+        tig_art_light_id_create(num, 0, 0, 0, &art_id);
         light_build_color(255, 214, 172, color_ptr);
     } else if ((critter_flags & OCF_LIGHT_MEDIUM) != 0) {
         // Medium light (coral).
-        tig_art_light_id_create(1, 0, 0, 0, &art_id);
+        tig_art_light_id_create(num, 0, 0, 0, &art_id);
         light_build_color(236, 138, 85, color_ptr);
     } else if ((critter_flags & OCF_LIGHT_SMALL) != 0) {
         // Small light (terracotta).
-        tig_art_light_id_create(1, 0, 0, 0, &art_id);
+        tig_art_light_id_create(num, 0, 0, 0, &art_id);
         light_build_color(167, 88, 58, color_ptr);
     } else {
         // No light.
@@ -2353,6 +2533,33 @@ tig_art_id_t critter_light_get(int64_t critter_obj, unsigned int* color_ptr)
     }
 
     return art_id;
+}
+
+// CE (`carried lights`): the light art number `carried light art` names, or
+// Disk3x3 (2), the next stock size up, when it names no light art
+// `art/light/light.mes` lists - the switch without the mod's art still widens
+// the light, and a light whose art cannot be found would draw nothing.
+int critter_carried_light_art(void)
+{
+    static int reported = -1;
+    tig_art_id_t art_id;
+    char fname[TIG_MAX_PATH];
+    int num;
+
+    num = settings_get_value(&settings, CRITTER_CARRIED_LIGHT_ART_KEY);
+    if (num >= 0
+        && tig_art_light_id_create(num, 0, 0, 0, &art_id) == TIG_OK
+        && a_name_light_aid_to_fname(art_id, fname, sizeof(fname))) {
+        return num;
+    }
+
+    if (num != reported) {
+        tig_debug_printf("critter: \"%s\" is %d, which names no light art; using 2\n",
+            CRITTER_CARRIED_LIGHT_ART_KEY, num);
+        reported = num;
+    }
+
+    return 2;
 }
 
 /**

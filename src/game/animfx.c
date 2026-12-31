@@ -17,12 +17,12 @@ typedef enum EffectType {
     EFFECT_TYPE_COUNT,
 } EffectType;
 
-static bool sub_4CD9C0(AnimFxListEntry* entry, int64_t obj);
-static void sub_4CDCD0(AnimFxList* list);
+static bool animfx_overlay_remove(AnimFxListEntry* entry, int64_t obj);
+static void animfx_list_capacity_calc(AnimFxList* list);
 static bool animfx_list_load_internal(AnimFxList* list);
 static void animfx_build_eye_candy_effect(int index, char* str);
-static bool sub_4CE1A0(tig_art_id_t art_id, unsigned int flags, int index, const char* str);
-static void sub_4CE2A0(int index);
+static bool animfx_art_variants_check(tig_art_id_t art_id, unsigned int flags, int index, const char* str);
+static void animfx_entry_init(int index);
 
 // 0x5B7658
 const char* animfx_play_flags_lookup_tbl_keys[ANIMFX_PLAY_COUNT] = {
@@ -53,7 +53,7 @@ unsigned int animfx_play_flags_lookup_tbl_values[ANIMFX_PLAY_COUNT] = {
 };
 
 // 0x5B76A8
-static const char* off_5B76A8[] = {
+static const char* animfx_flag_names[] = {
     "overlay_f",
     "overlay_b",
     "overlay_fb",
@@ -65,7 +65,7 @@ static const char* off_5B76A8[] = {
 };
 
 // 0x5B76C8
-static unsigned int dword_5B76C8[] = {
+static unsigned int animfx_flag_values[] = {
     ANIMFX_LIST_ENTRY_FOREGROUND_OVERLAY,
     ANIMFX_LIST_ENTRY_BACKGROUND_OVERLAY,
     ANIMFX_LIST_ENTRY_ANY_OVERLAY,
@@ -76,10 +76,10 @@ static unsigned int dword_5B76C8[] = {
     ANIMFX_LIST_ENTRY_CAN_AUTOSCALE,
 };
 
-static_assert(SDL_arraysize(off_5B76A8) == SDL_arraysize(dword_5B76C8), "wrong size");
+static_assert(SDL_arraysize(animfx_flag_names) == SDL_arraysize(animfx_flag_values), "wrong size");
 
 // 0x5B76E8
-static const char* off_5B76E8[] = {
+static const char* animfx_blend_names[] = {
     "none",
     "add",
     "sub",
@@ -89,16 +89,16 @@ static const char* off_5B76E8[] = {
     "alphS",
 };
 
-static_assert(SDL_arraysize(off_5B76E8) == BLEND_COUNT, "wrong size");
+static_assert(SDL_arraysize(animfx_blend_names) == BLEND_COUNT, "wrong size");
 
 // 0x5B7704
-static const char* off_5B7704[EFFECT_TYPE_COUNT] = {
+static const char* effect_type_names[EFFECT_TYPE_COUNT] = {
     /* EFFECT_TYPE_TRANSLUCENCY */ "Translucency",
     /*      EFFECT_TYPE_TINTING */ "Tinting",
 };
 
 // 0x5B770C
-static int dword_5B770C[] = {
+static int animfx_scale_percents[] = {
     50,
     62,
     75,
@@ -109,10 +109,10 @@ static int dword_5B770C[] = {
     200,
 };
 
-static_assert(SDL_arraysize(dword_5B770C) == SCALE_COUNT, "wrong size");
+static_assert(SDL_arraysize(animfx_scale_percents) == SCALE_COUNT, "wrong size");
 
 // 0x5B772C
-static int dword_5B772C[] = {
+static int animfx_scale_values[] = {
     0,
     1,
     2,
@@ -123,22 +123,22 @@ static int dword_5B772C[] = {
     7,
 };
 
-static_assert(SDL_arraysize(dword_5B772C) == SCALE_COUNT, "wrong size");
+static_assert(SDL_arraysize(animfx_scale_values) == SCALE_COUNT, "wrong size");
 
 // 0x601700
-static AnimID stru_601700;
+static AnimID animfx_last_anim_id;
 
 // 0x60170C
-static AnimFxList* dword_60170C[ANIMFX_LIST_CAPACITY];
+static AnimFxList* animfx_lists[ANIMFX_LIST_CAPACITY];
 
 // 0x601734
-static mes_file_handle_t dword_601734;
+static mes_file_handle_t animfx_list_mes_file;
 
 // 0x601738
-static AnimFxList* dword_601738;
+static AnimFxList* animfx_current_list;
 
 // 0x60173C
-static int dword_60173C;
+static int animfx_lists_count;
 
 // 0x601740
 static bool animfx_initialized;
@@ -161,8 +161,19 @@ void animfx_exit(void)
     }
 }
 
-// 0x4CCD20
-void sub_4CCD20(AnimFxList* list, AnimFxNode* node, int64_t obj, int mt_id, int fx_id)
+/**
+ * Initializes `node` for effect `fx_id` of `list` played on `obj`, with the
+ * input fields defaulted (no parent, no animation, no flags, no light/art
+ * capture, no rotation, default scale). Callers tweak fields as needed and
+ * hand the node to `animfx_add` / `animfx_has` / `animfx_preload_art`.
+ *
+ * The `overlay_*_index` members are *outputs*, written by `animfx_add` and
+ * `animfx_overlay_slots_find` - and only on their success paths, so read them back only when
+ * the call returned true.
+ *
+ * 0x4CCD20
+ */
+void animfx_node_init(AnimFxList* list, AnimFxNode* node, int64_t obj, int mt_id, int fx_id)
 {
     node->list = list;
     node->obj = obj;
@@ -178,6 +189,13 @@ void sub_4CCD20(AnimFxList* list, AnimFxNode* node, int64_t obj, int mt_id, int 
     node->sound_id = -1;
     node->rotation = 0;
     node->scale = 4;
+
+    // CE: The original leaves these three uninitialized, so a caller that
+    // reads them after an early-out from `animfx_add` sees stack garbage.
+    // Seed them with the same "none" sentinel those functions use.
+    node->overlay_fore_index = -1;
+    node->overlay_back_index = -1;
+    node->overlay_light_index = -1;
 }
 
 // 0x4CCD80
@@ -185,10 +203,19 @@ void animfx_preload_art(AnimFxNode* node)
 {
     tig_art_id_t art_id;
 
-    dword_601738 = node->list;
-    art_id = dword_601738->entries[node->fx_id].eye_candy_art_id;
+    animfx_current_list = node->list;
+
+    // CE: The original indexes `entries` unchecked here, unlike `animfx_has`
+    // and `animfx_add`. `magictech_preload_art` derives the id from a spell
+    // number, so an out-of-range spell read past the end of the list.
+    if (node->fx_id < 0 || node->fx_id >= animfx_current_list->num_effects) {
+        tig_debug_printf("AnimFX: animfx_preload_art: Warning: AnimFXID Out of Range: %d.\n", node->fx_id);
+        return;
+    }
+
+    art_id = animfx_current_list->entries[node->fx_id].eye_candy_art_id;
     tig_art_touch(art_id);
-    if ((dword_601738->entries[node->fx_id].flags & ANIMFX_LIST_ENTRY_BACKGROUND_OVERLAY) != 0) {
+    if ((animfx_current_list->entries[node->fx_id].flags & ANIMFX_LIST_ENTRY_BACKGROUND_OVERLAY) != 0) {
         art_id = tig_art_eye_candy_id_type_set(art_id, 1);
         tig_art_touch(art_id);
     }
@@ -202,7 +229,7 @@ bool animfx_has(AnimFxNode* node)
     int index;
     tig_art_id_t art_id;
 
-    dword_601738 = node->list;
+    animfx_current_list = node->list;
 
     if (node->obj == OBJ_HANDLE_NULL) {
         return false;
@@ -212,12 +239,15 @@ bool animfx_has(AnimFxNode* node)
         return false;
     }
 
-    if (node->fx_id >= dword_601738->num_effects) {
+    // CE: Added the lower bound - `anim_play_weapon_fx` derives the id from a
+    // prototype description and can go negative for a non-weapon in the weapon
+    // slot, which the original's one-sided test let through.
+    if (node->fx_id < 0 || node->fx_id >= animfx_current_list->num_effects) {
         tig_debug_printf("AnimFX: animfx_id_get: Warning: AnimFXID Out of Range: %d.\n", node->fx_id);
         return false;
     }
 
-    entry = &(dword_601738->entries[node->fx_id]);
+    entry = &(animfx_current_list->entries[node->fx_id]);
     if (entry->eye_candy_art_id == TIG_ART_ID_INVALID) {
         return false;
     }
@@ -229,6 +259,11 @@ bool animfx_has(AnimFxNode* node)
 
     num = tig_art_num_get(entry->eye_candy_art_id);
 
+    // FIX: an empty slot is skipped, not the end of the search, here and in
+    // the back and underlay loops below; the original stops at it (0x4cce7f,
+    // 0x4ccec2, 0x4cceff je out), but object_overlay_set(-1) leaves holes, so
+    // it reported an effect past a hole as absent. The light loop's NOTE
+    // records the same choice.
     if ((entry->flags & ANIMFX_LIST_ENTRY_FOREGROUND_OVERLAY) != 0) {
         for (index = 0; index < 7; index++) {
             art_id = obj_arrayfield_uint32_get(node->obj, OBJ_F_OVERLAY_FORE, index);
@@ -270,10 +305,8 @@ bool animfx_has(AnimFxNode* node)
 
     if (entry->light_art_id != TIG_ART_ID_INVALID) {
         for (index = 0; index < 4; index++) {
-            // FIXME: Original code looks odd. Apparently it does not assign
-            // light art id to a variable and the check below refer to the
-            // `art_id` from earlier loops. In some circumstances that value
-            // is set to `num`, which is obviously wrong.
+            // NOTE: Deliberate CE fix. Original returns false on an invalid light id (0x4CCF3A) and pushes the stale EDI art id (0x4CCF40); CE uses the fetched id and continues.
+
             art_id = obj_arrayfield_uint32_get(node->obj, OBJ_F_OVERLAY_LIGHT_AID, index);
             if (art_id == TIG_ART_ID_INVALID) {
                 continue;
@@ -302,7 +335,7 @@ bool animfx_add(AnimFxNode* node)
     bool sound_was_set = false;
     bool rc = true;
 
-    dword_601738 = node->list;
+    animfx_current_list = node->list;
 
     if (node->obj == OBJ_HANDLE_NULL) {
         return false;
@@ -316,12 +349,15 @@ bool animfx_add(AnimFxNode* node)
         return false;
     }
 
-    if (node->fx_id >= dword_601738->num_effects) {
+    // CE: Added the lower bound - `anim_play_weapon_fx` derives the id from a
+    // prototype description and can go negative for a non-weapon in the weapon
+    // slot, which the original's one-sided test let through.
+    if (node->fx_id < 0 || node->fx_id >= animfx_current_list->num_effects) {
         tig_debug_printf("AnimFX: animfx_id_get: Warning: (Weapon?) AnimFXID Out of Range: %d.\n", node->fx_id);
         return false;
     }
 
-    entry = &(dword_601738->entries[node->fx_id]);
+    entry = &(animfx_current_list->entries[node->fx_id]);
 
     if (entry->eye_candy_art_id != TIG_ART_ID_INVALID) {
         int index;
@@ -379,7 +415,11 @@ bool animfx_add(AnimFxNode* node)
             base_eye_candy_art_id = tig_art_id_rotation_set(base_eye_candy_art_id, node->rotation);
         }
 
-        eye_candy_art_num = tig_art_num_get(eye_candy_art_id);
+        // FIX (porting bug #315): the cap counts copies of this entry's art
+        // (0x4cd0ee reads entry->eye_candy_art_id for 0x502710); CE took the
+        // number of the still-invalid id, so no slot ever matched and blood
+        // splotches (cap 3) and weapon eye candy (cap 2) stacked unbounded.
+        eye_candy_art_num = tig_art_num_get(entry->eye_candy_art_id);
 
         if ((entry->flags & ANIMFX_LIST_ENTRY_FOREGROUND_OVERLAY) != 0) {
             int found = 0;
@@ -455,9 +495,8 @@ bool animfx_add(AnimFxNode* node)
 
             eye_candy_art_id = base_eye_candy_art_id;
             if (tig_art_exists(eye_candy_art_id) == TIG_OK) {
-                // FIXME: Setting eye candy type after checking existence of
-                // base aid. Foreground overlay and underlay perform existence
-                // check after type is set.
+                // NOTE: Verified against 0x4CD277-0x4CD290 - original checks tig_art_exists on the base aid before type_set(1); transcription faithful.
+
                 eye_candy_art_id = tig_art_eye_candy_id_type_set(eye_candy_art_id, 1);
                 if (node->scale == 4) {
                     if ((entry->flags & ANIMFX_LIST_ENTRY_CAN_AUTOSCALE) != 0) {
@@ -466,13 +505,17 @@ bool animfx_add(AnimFxNode* node)
                 } else {
                     eye_candy_art_id = tig_art_eye_candy_id_scale_set(eye_candy_art_id, node->scale);
                 }
-            }
 
-            if (!node->animate) {
-                object_overlay_set(node->obj, OBJ_F_OVERLAY_BACK, index, eye_candy_art_id);
-            }
+                // FIX (porting bug #316): the back overlay and the underlay
+                // are placed only when their art exists (0x4cd284 jne
+                // 0x4cd2d9 skips 0x4cd2cd-0x4cd2d5; 0x4cd362 jne 0x4cd3af skips
+                // 0x4cd39b-0x4cd3a7); CE placed the missing art anyway.
+                if (!node->animate) {
+                    object_overlay_set(node->obj, OBJ_F_OVERLAY_BACK, index, eye_candy_art_id);
+                }
 
-            overlay_back_index = index;
+                overlay_back_index = index;
+            }
         }
 
         if ((entry->flags & ANIMFX_LIST_ENTRY_UNDERLAY) != 0) {
@@ -524,14 +567,15 @@ bool animfx_add(AnimFxNode* node)
                 } else {
                     eye_candy_art_id = tig_art_eye_candy_id_scale_set(eye_candy_art_id, node->scale);
                 }
-            }
 
-            if (!node->animate) {
-                object_overlay_set(node->obj, OBJ_F_UNDERLAY, index, eye_candy_art_id);
-            }
+                // See porting bug #316 above.
+                if (!node->animate) {
+                    object_overlay_set(node->obj, OBJ_F_UNDERLAY, index, eye_candy_art_id);
+                }
 
-            overlay_fore_index = index;
-            overlay_back_index = -5;
+                overlay_fore_index = index;
+                overlay_back_index = -5;
+            }
         }
 
         if (entry->light_art_id != TIG_ART_ID_INVALID) {
@@ -543,6 +587,10 @@ bool animfx_add(AnimFxNode* node)
                     break;
                 }
 
+                // FIX: the original compares the eye candy id still in a
+                // register (0x4cd3e0 takes ebx, the last overlay id or -1),
+                // not this slot's light; CE compares the slot, as it does in
+                // animfx_has and animfx_overlay_remove.
                 if (node->max_simultaneous_effects > 0
                     && tig_art_num_get(art_id) == eye_candy_art_num) {
                     found++;
@@ -620,7 +668,7 @@ bool animfx_add(AnimFxNode* node)
                 }
             }
 
-            if (sub_44D500(&goal_data, node->obj, goal_type)) {
+            if (anim_goal_data_init_no_interrupt(&goal_data, node->obj, goal_type)) {
                 goal_data.params[AGDATA_ANIM_ID].data = eye_candy_art_id;
                 if ((node->flags & ANIMFX_PLAY_NO_ID) != 0) {
                     goal_data.params[AGDATA_SPELL_DATA].data = -1;
@@ -632,7 +680,7 @@ bool animfx_add(AnimFxNode* node)
                 goal_data.params[AGDATA_SCRATCH_VAL1].data = overlay_fore_index;
                 goal_data.params[AGDATA_SCRATCH_VAL3].data = overlay_light_index;
                 goal_data.params[AGDATA_SCRATCH_VAL4].data = node->fx_id;
-                goal_data.params[AGDATA_SKILL_DATA].data = animfx_list_find(dword_601738);
+                goal_data.params[AGDATA_SKILL_DATA].data = animfx_list_find(animfx_current_list);
                 goal_data.params[AGDATA_SCRATCH_VAL5].data = entry->light_art_id;
                 goal_data.params[AGDATA_RANGE_DATA].data = entry->light_color;
                 goal_data.params[AGDATA_FLAGS_DATA].data = (entry->flags & ANIMFX_LIST_ENTRY_LOOPS) != 0 ? 0x80 : 0;
@@ -649,11 +697,11 @@ bool animfx_add(AnimFxNode* node)
 
                 if (entry->sound != -1) {
                     if ((node->flags & ANIMFX_PLAY_REVERSE) != 0
-                        && dword_601738->num_sound_effects > 0) {
+                        && animfx_current_list->num_sound_effects > 0) {
                         int sound_id;
                         char path[TIG_MAX_PATH];
 
-                        sound_id = 8 - node->sound_id % dword_601738->step + node->sound_id;
+                        sound_id = 8 - node->sound_id % animfx_current_list->step + node->sound_id;
                         if (gsound_resolve_path(sound_id, path, sizeof(path)) == TIG_OK) {
                             node->sound_id = sound_id;
                         }
@@ -666,17 +714,17 @@ bool animfx_add(AnimFxNode* node)
                 if ((node->flags & ANIMFX_PLAY_STACK) != 0) {
                     // __FILE__: "C:\Troika\Code\Game\GameLibX\AnimFX.c"
                     // __LINE__: 790
-                    anim_subgoal_add(stru_601700, &goal_data, __FILE__, __LINE__);
+                    anim_subgoal_add(animfx_last_anim_id, &goal_data, __FILE__, __LINE__);
                 } else {
-                    anim_goal_add(&goal_data, &stru_601700);
+                    anim_goal_add(&goal_data, &animfx_last_anim_id);
                 }
 
                 if ((node->flags & ANIMFX_PLAY_DESTROY) != 0) {
-                    if (sub_44D500(&goal_data, node->obj, AG_DESTROY_OBJ)) {
+                    if (anim_goal_data_init_no_interrupt(&goal_data, node->obj, AG_DESTROY_OBJ)) {
 
                         // __FILE__: "C:\Troika\Code\Game\GameLibX\AnimFX.c"
                         // __LINE__: 798
-                        anim_subgoal_add(stru_601700, &goal_data, __FILE__, __LINE__);
+                        anim_subgoal_add(animfx_last_anim_id, &goal_data, __FILE__, __LINE__);
                     }
                 }
             }
@@ -717,7 +765,7 @@ bool animfx_add(AnimFxNode* node)
 }
 
 // 0x4CD7A0
-bool sub_4CD7A0(AnimFxNode* node)
+bool animfx_overlay_slots_find(AnimFxNode* node)
 {
     AnimFxListEntry* entry;
     int overlay_fore_index = -1;
@@ -738,8 +786,8 @@ bool sub_4CD7A0(AnimFxNode* node)
         return false;
     }
 
-    dword_601738 = node->list;
-    entry = &(dword_601738->entries[node->fx_id]);
+    animfx_current_list = node->list;
+    entry = &(animfx_current_list->entries[node->fx_id]);
 
     if (*node->art_id_ptr != TIG_ART_ID_INVALID) {
         if ((entry->flags & ANIMFX_LIST_ENTRY_FOREGROUND_OVERLAY) != 0) {
@@ -804,7 +852,7 @@ void animfx_remove(AnimFxList* list, int64_t obj, int fx_id, int mt_id)
         return;
     }
 
-    dword_601738 = list;
+    animfx_current_list = list;
 
     if (fx_id >= list->num_effects) {
         tig_debug_printf("AnimFX: animfx_id_get: Warning: Weapon AnimFXID Out of Range: %d.\n", fx_id);
@@ -819,12 +867,12 @@ void animfx_remove(AnimFxList* list, int64_t obj, int fx_id, int mt_id)
     if ((list->entries[fx_id].flags & ANIMFX_LIST_ENTRY_ANIMATES) != 0) {
         anim_eye_candy_interrupt(obj, list->entries[fx_id].eye_candy_art_id, mt_id);
     } else {
-        sub_4CD9C0(&(list->entries[fx_id]), obj);
+        animfx_overlay_remove(&(list->entries[fx_id]), obj);
     }
 }
 
 // 0x4CD9C0
-bool sub_4CD9C0(AnimFxListEntry* entry, int64_t obj)
+bool animfx_overlay_remove(AnimFxListEntry* entry, int64_t obj)
 {
     unsigned int num;
     int index;
@@ -844,6 +892,11 @@ bool sub_4CD9C0(AnimFxListEntry* entry, int64_t obj)
 
     num = tig_art_num_get(entry->eye_candy_art_id);
 
+    // FIX: an empty slot is skipped, not the end of the search, here and in
+    // the back and underlay loops below; the original stops at it (0x4cda21,
+    // 0x4cda6f, 0x4cdab7 je out), so an effect past a hole left by
+    // object_overlay_set(-1) stayed on the object. The light loop's NOTE
+    // records the same choice.
     if ((entry->flags & ANIMFX_LIST_ENTRY_FOREGROUND_OVERLAY) != 0) {
         for (index = 0; index < 7; index++) {
             art_id = obj_arrayfield_uint32_get(obj, OBJ_F_OVERLAY_FORE, index);
@@ -888,10 +941,8 @@ bool sub_4CD9C0(AnimFxListEntry* entry, int64_t obj)
 
     if (entry->light_art_id != TIG_ART_ID_INVALID) {
         for (index = 0; index < 4; index++) {
-            // FIXME: Original code looks odd. Apparently it does not assign
-            // light art id to a variable and the check below refer to the
-            // `art_id` from earlier loops. In some circumstances that value
-            // is set to memory address of `entry`, which is obviously wrong.
+            // NOTE: Deliberate CE fix. Original returns false on an invalid light id (0x4CDAFD) and pushes the stale ESI art id (0x4CDAFF); CE uses the fetched id and continues.
+
             art_id = obj_arrayfield_uint32_get(obj, OBJ_F_OVERLAY_LIGHT_AID, index);
             if (art_id == TIG_ART_ID_INVALID) {
                 continue;
@@ -933,19 +984,19 @@ bool animfx_list_load(AnimFxList* list)
 {
     bool success;
 
-    if (dword_60173C >= ANIMFX_LIST_CAPACITY) {
+    if (animfx_lists_count >= ANIMFX_LIST_CAPACITY) {
         tig_debug_printf("AnimFX: animfx_list_load: ERROR: Attempt to load too many FX lists!\n");
-        // FIXME: Should be `EXIT_FAILURE`.
+        // NOTE: Verified against 0x4CDC23-0x4CDC25 - original calls exit(0); transcription faithful (EXIT_SUCCESS == 0).
         exit(EXIT_SUCCESS);
     }
 
-    dword_601738 = list;
+    animfx_current_list = list;
 
-    if (!mes_load(list->path, &dword_601734)) {
+    if (!mes_load(list->path, &animfx_list_mes_file)) {
         return false;
     }
 
-    sub_4CDCD0(list);
+    animfx_list_capacity_calc(list);
 
     if (list->capacity > 0) {
         list->entries = (AnimFxListEntry*)MALLOC(sizeof(AnimFxListEntry) * list->capacity);
@@ -956,11 +1007,11 @@ bool animfx_list_load(AnimFxList* list)
     if (animfx_list_load_internal(list)) {
         success = true;
         list->flags |= ANIMFX_LIST_LOADED;
-        dword_60170C[dword_60173C++] = list;
+        animfx_lists[animfx_lists_count++] = list;
     }
 
-    mes_unload(dword_601734);
-    dword_601738 = NULL;
+    mes_unload(animfx_list_mes_file);
+    animfx_current_list = NULL;
 
     return success;
 }
@@ -971,7 +1022,7 @@ int animfx_list_find(AnimFxList* list)
     int index;
 
     for (index = 0; index < ANIMFX_LIST_CAPACITY; index++) {
-        if (dword_60170C[index] == list) {
+        if (animfx_lists[index] == list) {
             return index;
         }
     }
@@ -983,7 +1034,7 @@ int animfx_list_find(AnimFxList* list)
 AnimFxList* animfx_list_get(int index)
 {
     if (index < ANIMFX_LIST_CAPACITY) {
-        return dword_60170C[index];
+        return animfx_lists[index];
     } else {
         return NULL;
     }
@@ -996,9 +1047,9 @@ void animfx_list_exit(AnimFxList* list)
 
     if ((list->flags & ANIMFX_LIST_LOADED) != 0) {
         for (index = 0; index < ANIMFX_LIST_CAPACITY; index++) {
-            if (dword_60170C[index] == list) {
-                dword_60170C[index] = NULL;
-                dword_60173C--;
+            if (animfx_lists[index] == list) {
+                animfx_lists[index] = NULL;
+                animfx_lists_count--;
                 break;
             }
         }
@@ -1011,14 +1062,14 @@ void animfx_list_exit(AnimFxList* list)
 }
 
 // 0x4CDCD0
-void sub_4CDCD0(AnimFxList* list)
+void animfx_list_capacity_calc(AnimFxList* list)
 {
     int count = 0;
     MesFileEntry mes_file_entry;
 
     mes_file_entry.num = list->initial;
 
-    while (mes_search(dword_601734, &mes_file_entry)) {
+    while (mes_search(animfx_list_mes_file, &mes_file_entry)) {
         mes_file_entry.num += list->step;
         count += list->num_fields;
     }
@@ -1040,10 +1091,10 @@ bool animfx_list_load_internal(AnimFxList* list)
 
     while (list->num_effects < list->size) {
         for (index = 0; index < list->num_fields; index++) {
-            sub_4CE2A0(list->num_effects);
+            animfx_entry_init(list->num_effects);
 
-            if (mes_search(dword_601734, &mes_file_entry)) {
-                mes_get_msg(dword_601734, &mes_file_entry);
+            if (mes_search(animfx_list_mes_file, &mes_file_entry)) {
+                mes_get_msg(animfx_list_mes_file, &mes_file_entry);
                 animfx_build_eye_candy_effect(list->num_effects, mes_file_entry.str);
             }
 
@@ -1067,7 +1118,7 @@ void animfx_build_eye_candy_effect(int index, char* str)
     char* curr = str;
     tig_str_parse_set_separator(',');
 
-    AnimFxListEntry* entry = &(dword_601738->entries[index]);
+    AnimFxListEntry* entry = &(animfx_current_list->entries[index]);
     entry->eye_candy_art_id = TIG_ART_ID_INVALID;
     entry->sound = -1;
     entry->light_art_id = TIG_ART_ID_INVALID;
@@ -1081,7 +1132,10 @@ void animfx_build_eye_candy_effect(int index, char* str)
 
     int art;
     int palette;
-    int scale;
+    // FIX (porting bug #317): an entry with no `Scale:` key gets scale 4
+    // (0x4cde03 stores it before parsing); CE left it uninitialised. Latent:
+    // every shipped Art: entry has Scale:.
+    int scale = 4;
     int blend;
     int sound;
     int art_effect;
@@ -1092,34 +1146,34 @@ void animfx_build_eye_candy_effect(int index, char* str)
         if (tig_str_parse_named_value(&curr, "Scale:", &scale_key)) {
             int scale_index;
             for (scale_index = 0; scale_index < SCALE_COUNT; scale_index++) {
-                if (dword_5B770C[scale_index] == scale_key) {
+                if (animfx_scale_percents[scale_index] == scale_key) {
                     break;
                 }
             }
 
             if (scale_index < SCALE_COUNT) {
-                scale = dword_5B772C[scale_index];
+                scale = animfx_scale_values[scale_index];
             } else {
                 tig_debug_printf("animfx_build_eye_candy_effect: Error: scale out of range!\n");
-                scale = dword_5B772C[0];
+                scale = animfx_scale_values[0];
             }
 
             entry->flags |= ANIMFX_LIST_ENTRY_CAN_AUTOSCALE;
         }
 
-        tig_str_match_named_str_to_list(&curr, "Blend:", off_5B76E8, BLEND_COUNT, &blend);
+        tig_str_match_named_str_to_list(&curr, "Blend:", animfx_blend_names, BLEND_COUNT, &blend);
 
         if (tig_str_parse_named_value(&curr, "Sound:", &sound)) {
             entry->sound = sound;
         } else {
             entry->sound = -1;
 
-            if (dword_601738->num_sound_effects > 0) {
-                int base_index = index % dword_601738->num_fields;
+            if (animfx_current_list->num_sound_effects > 0) {
+                int base_index = index % animfx_current_list->num_fields;
                 if (base_index != 0) {
-                    int base_sound = dword_601738->entries[index - base_index].sound;
+                    int base_sound = animfx_current_list->entries[index - base_index].sound;
                     if (base_sound != -1) {
-                        entry->sound = dword_601738->sound_effects[base_index] + base_sound;
+                        entry->sound = animfx_current_list->sound_effects[base_index] + base_sound;
 
                         char path[TIG_MAX_PATH];
                         if (gsound_resolve_path(entry->sound, path, sizeof(path)) != TIG_OK) {
@@ -1130,7 +1184,7 @@ void animfx_build_eye_candy_effect(int index, char* str)
             }
         }
 
-        tig_str_parse_named_flag_list(&curr, "Flags:", off_5B76A8, dword_5B76C8, sizeof(off_5B76A8) / sizeof(off_5B76A8[0]), &(entry->flags));
+        tig_str_parse_named_flag_list(&curr, "Flags:", animfx_flag_names, animfx_flag_values, sizeof(animfx_flag_names) / sizeof(animfx_flag_names[0]), &(entry->flags));
 
         // TODO: Find constants.
         int type = ((entry->flags & ANIMFX_LIST_ENTRY_ANY_OVERLAY) != 0)
@@ -1144,13 +1198,13 @@ void animfx_build_eye_candy_effect(int index, char* str)
         tig_art_id_t eye_candy_art_id;
         if (tig_art_eye_candy_id_create(art, 0, 0, (entry->flags & ANIMFX_LIST_ENTRY_TRANSLUCENCY) != 0 ? 1 : 0, type, palette, scale, &eye_candy_art_id) == TIG_OK) {
             entry->eye_candy_art_id = eye_candy_art_id;
-            if (!sub_4CE1A0(entry->eye_candy_art_id, entry->flags, index, str)) {
+            if (!animfx_art_variants_check(entry->eye_candy_art_id, entry->flags, index, str)) {
                 entry->eye_candy_art_id = TIG_ART_ID_INVALID;
                 entry->flags = 0;
             }
         } else {
             tig_debug_printf("AnimFX: ERROR: Build Eye Candy FAILED Due to invalid ART ID: [%s], %u, Art Num: %d: Foreground: Index: %d, Str: [%s]!!!\n",
-                dword_601738->path,
+                animfx_current_list->path,
                 eye_candy_art_id,
                 tig_art_num_get(eye_candy_art_id),
                 index,
@@ -1160,7 +1214,7 @@ void animfx_build_eye_candy_effect(int index, char* str)
         }
     } else if (tig_str_parse_named_value(&curr, "Sound:", &sound)) {
         entry->sound = sound;
-    } else if (tig_str_match_named_str_to_list(&curr, "ArtEffect:", off_5B7704, EFFECT_TYPE_COUNT, &art_effect)) {
+    } else if (tig_str_match_named_str_to_list(&curr, "ArtEffect:", effect_type_names, EFFECT_TYPE_COUNT, &art_effect)) {
         switch (art_effect) {
         case EFFECT_TYPE_TRANSLUCENCY:
             entry->flags |= ANIMFX_LIST_ENTRY_TRANSLUCENCY;
@@ -1196,13 +1250,13 @@ void animfx_build_eye_candy_effect(int index, char* str)
 }
 
 // 0x4CE1A0
-bool sub_4CE1A0(tig_art_id_t art_id, unsigned int flags, int index, const char* str)
+bool animfx_art_variants_check(tig_art_id_t art_id, unsigned int flags, int index, const char* str)
 {
     if ((flags & ANIMFX_LIST_ENTRY_FOREGROUND_OVERLAY) != 0) {
         art_id = tig_art_eye_candy_id_type_set(art_id, 0);
         if (tig_art_exists(art_id) != TIG_OK) {
             tig_debug_printf("AnimFX: ERROR: Build Eye Candy FAILED Due to invalid ART ID: [%s], %u, Art Num: %d: Foreground: Index: %d, Str: [%s]!!!\n",
-                dword_601738->path,
+                animfx_current_list->path,
                 art_id,
                 tig_art_num_get(art_id),
                 index,
@@ -1215,7 +1269,7 @@ bool sub_4CE1A0(tig_art_id_t art_id, unsigned int flags, int index, const char* 
         art_id = tig_art_eye_candy_id_type_set(art_id, 1);
         if (tig_art_exists(art_id) != TIG_OK) {
             tig_debug_printf("AnimFX: ERROR: Build Eye Candy FAILED Due to invalid ART ID: [%s], %u, Art Num: %d: Background: Index: %d, Str: [%s]!!!\n",
-                dword_601738->path,
+                animfx_current_list->path,
                 art_id,
                 tig_art_num_get(art_id),
                 index,
@@ -1228,7 +1282,7 @@ bool sub_4CE1A0(tig_art_id_t art_id, unsigned int flags, int index, const char* 
         art_id = tig_art_eye_candy_id_type_set(art_id, 2);
         if (tig_art_exists(art_id) != TIG_OK) {
             tig_debug_printf("AnimFX: ERROR: Build Eye Candy FAILED Due to invalid ART ID: [%s], %u, Art Num: %d: Underlay: Index: %d, Str: [%s]!!!\n",
-                dword_601738->path,
+                animfx_current_list->path,
                 art_id,
                 tig_art_num_get(art_id),
                 index,
@@ -1241,16 +1295,16 @@ bool sub_4CE1A0(tig_art_id_t art_id, unsigned int flags, int index, const char* 
 }
 
 // 0x4CE2A0
-void sub_4CE2A0(int index)
+void animfx_entry_init(int index)
 {
     AnimFxListEntry* entry;
 
-    if (index >= dword_601738->size) {
-        dword_601738->size = index;
-        dword_601738->entries = (AnimFxListEntry*)REALLOC(dword_601738->entries, sizeof(AnimFxListEntry) * index);
+    if (index >= animfx_current_list->size) {
+        animfx_current_list->size = index;
+        animfx_current_list->entries = (AnimFxListEntry*)REALLOC(animfx_current_list->entries, sizeof(AnimFxListEntry) * index);
     }
 
-    entry = &(dword_601738->entries[index]);
+    entry = &(animfx_current_list->entries[index]);
     entry->flags = 0;
     entry->eye_candy_art_id = TIG_ART_ID_INVALID;
     entry->sound = -1;
@@ -1261,7 +1315,7 @@ void sub_4CE2A0(int index)
 // 0x4CE300
 bool animfx_id_get(AnimFxList* list, int index, AnimFxListEntry** entry)
 {
-    dword_601738 = list;
+    animfx_current_list = list;
 
     if (entry != NULL) {
         if (index < list->num_effects) {

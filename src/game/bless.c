@@ -108,6 +108,13 @@ int bless_get_logbook_data(int64_t obj, BlessLogbookEntry* logbook_entries)
 
     // Iterate through all blessing entries and populate the array.
     cnt = obj_arrayfield_length_get(obj, OBJ_F_PC_BLESSING_IDX);
+
+    // FIX: at most the logbook's BLESS_LOGBOOK_MAX. The original writes every
+    // entry the player has into the logbook's 100 on the stack; stock has
+    // fewer than 60, but a mod can grant more (card HW1).
+    if (cnt > BLESS_LOGBOOK_MAX) {
+        cnt = BLESS_LOGBOOK_MAX;
+    }
     for (index = 0; index < cnt; index++) {
         logbook_entries[index].id = obj_arrayfield_uint32_get(obj, OBJ_F_PC_BLESSING_IDX, index);
         logbook_entries[index].datetime.value = obj_arrayfield_int64_get(obj, OBJ_F_PC_BLESSING_TS_IDX, index);
@@ -166,7 +173,7 @@ void bless_add(int64_t obj, int bless)
     // Append blessing ID and current time to the blessing field arrays.
     cnt = obj_arrayfield_length_get(obj, OBJ_F_PC_BLESSING_IDX);
     obj_arrayfield_uint32_set(obj, OBJ_F_PC_BLESSING_IDX, cnt, bless);
-    obj_arrayfield_int64_set(obj, OBJ_F_PC_BLESSING_TS_IDX, cnt, sub_45A7C0().value);
+    obj_arrayfield_int64_set(obj, OBJ_F_PC_BLESSING_TS_IDX, cnt, timeevent_current_datetime().value);
 
     // Apply the associated effect.
     effect_add(obj, bless_get_effect(bless), EFFECT_CAUSE_BLESS);
