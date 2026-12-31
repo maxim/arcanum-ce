@@ -160,6 +160,9 @@ static void path_script(const char* root, char* trace, size_t size)
     trace_add(trace, size, "isdir:%ld ", tig_file_is_directory(path));
     trace_add(trace, size, "dir-as-file:%ld ", tig_file_fopen(path, "rb") == NULL);
     trace_add(trace, size, "empty:%ld ", tig_file_is_empty_directory(path));
+    CHECK(tig_file_is_empty_directory(path));
+    // After an interrupted game, maps can be the only child of Current.
+    CHECK(!tig_file_is_empty_directory(root));
 
     P(path, "\\maps\\Arcanum1-024-fixed\\65431142903.dif");
     stream = tig_file_fopen(path, "wb");
@@ -175,11 +178,15 @@ static void path_script(const char* root, char* trace, size_t size)
     P(path, "\\maps\\ARCANUM1-024-FIXED\\65431142903.DIF");
     trace_add(trace, size, "case:%ld ", tig_file_exists(path, NULL));
 
+    P(path, "\\maps\\Arcanum1-024-fixed");
+    CHECK(!tig_file_is_empty_directory(path));
     P(path, "\\maps\\Arcanum1-024-fixed\\mobile.md");
     stream = tig_file_fopen(path, "wb");
     if (stream != NULL) {
         tig_file_fclose(stream);
     }
+    P(path, "\\maps\\Arcanum1-024-fixed");
+    CHECK(!tig_file_is_empty_directory(path));
     P(path, "\\maps\\Arcanum1-024-fixed\\*.*");
     tig_file_list_create(&list, path);
     trace_add(trace, size, "list:%ld", (long)list.count);

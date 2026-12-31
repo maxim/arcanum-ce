@@ -101,11 +101,18 @@ def controls(root, engine):
         sentinels.append(path / 'Slot0000.bmp')
     for path in sentinels:
         path.write_bytes(b'ce save folder=0\n')
+    # Raw startup uses disk scratch. Simulate a stop after leaving a map,
+    # before a save wrote anything beside Current/maps.
+    old_map = root / SAVES / 'Current/maps/PreviousTrip'
+    old_map.mkdir(parents=True)
+    (old_map / 'mobile.md').write_bytes(b'previous campaign')
     os.environ['ARCANUM_CE_GAME_DIR'] = str(root)
     output = run([engine, '-nosound', '-newgame:3', '-runframes=12'], cwd=root)
     check('Harness: saved, exiting' in output and cfg.is_file(), 'No desktop save/config')
     check(not list((root / SAVES).glob('Slot0000*')), 'Unrequested import')
     check(len(list((root / SAVES).glob('SlotAuto*'))) == 4, 'Wrong save path')
+    saved = archive(root / SAVES / 'SlotAuto')
+    check('maps/previoustrip/mobile.md' not in saved, 'New game inherited an old map')
     for path in sentinels:
         check(path.read_bytes() == b'ce save folder=0\n', 'Legacy file changed')
     for folder in ('Save', 'SaveCE'):

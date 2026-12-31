@@ -186,8 +186,15 @@ bool tig_file_is_empty_directory_native(const char* path)
 
     tig_file_list_create_native(&list, pattern);
 
-    // Only contains trivia (`.` and `..`).
-    is_empty = list.count <= 2;
+    // Not all backends list . and .., so even a lone maps folder counts.
+    is_empty = true;
+    for (unsigned int index = 0; index < list.count; index++) {
+        const char* name = list.entries[index].path;
+        if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
+            is_empty = false;
+            break;
+        }
+    }
 
     tig_file_list_destroy(&list);
 
