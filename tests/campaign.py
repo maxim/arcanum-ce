@@ -24,7 +24,7 @@ def check(value, message):
         raise AssertionError(message)
 
 
-def archive(slot):
+def archive(slot, offsets=None):
     # Inspect the actual saved flags, not the values requested in the cfg.
     # TIG's index: file/enter/leave/end; payloads are consecutive in .tfaf.
     files = {}
@@ -49,7 +49,10 @@ def archive(slot):
                 size = word()
                 payload = data.read(size)
                 check(len(payload) == size, 'Truncated save')
-                files['/'.join([*folders, name])] = payload
+                path = '/'.join([*folders, name])
+                files[path] = payload
+                if offsets is not None:
+                    offsets[path] = index.tell() - 4, data.tell()
 
 
 def run(command, *, refusal=None, cwd=None):
@@ -88,6 +91,36 @@ def round_trip(root, profile, engine, expected, slot=None):
     print(profile, 'copied slot' if slot else 'new game', '-> save -> cold load -> save OK', flush=True)
 
 
+def interrupted_item(root, command):
+    # Keep the archive valid, but end the active map partway through one
+    # more object. A failed read must not look like a clean end of file.
+    slot = root / SAVES / 'SlotAuto'
+    offsets = {}
+    files = archive(slot, offsets)
+    path = 'maps/arcanum1-024-fixed/mobile.mdy'
+    item = files[path]
+    size_pos, end = offsets[path]
+    index = slot.with_suffix('.tfai')
+    data = slot.with_suffix('.tfaf')
+    original = index.read_bytes(), data.read_bytes()
+    changed = bytearray(original[0])
+    struct.pack_into('<I', changed, size_pos, len(item) + 1)
+    try:
+        index.write_bytes(changed)
+        data.write_bytes(original[1][:end] + item[:1] + original[1][end:])
+        check(archive(slot)[path] == item + item[:1], 'Wrong test archive')
+        before = {p: p.read_bytes() for p in slot.parent.glob('SlotAuto*')}
+        output = run([*command, '-nosound', '-autoload:SlotAuto', '-runframes=12'],
+                     refusal='Harness: autoload FAILED to load', cwd=root)
+        check('Error reading mobile dynamic objects' in output, 'Wrong reason for refusing save')
+        check('!VS' not in output, 'Invalid objects left behind on return to menu')
+        check(before == {p: p.read_bytes() for p in slot.parent.glob('SlotAuto*')}, 'Damaged slot overwritten')
+    finally:
+        index.write_bytes(original[0])
+        data.write_bytes(original[1])
+    print('partial item refused without replacing save OK', flush=True)
+
+
 def controls(root, engine):
     # No desktop config, and both older engines have files here. The raw
     # executable must not fall back to retail settings or import any slots.
@@ -113,6 +146,7 @@ def controls(root, engine):
     check(len(list((root / SAVES).glob('SlotAuto*'))) == 4, 'Wrong save path')
     saved = archive(root / SAVES / 'SlotAuto')
     check('maps/previoustrip/mobile.md' not in saved, 'New game inherited an old map')
+    interrupted_item(root, [engine])
     for path in sentinels:
         check(path.read_bytes() == b'ce save folder=0\n', 'Legacy file changed')
     for folder in ('Save', 'SaveCE'):
@@ -162,6 +196,7 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 run(command, refusal='already open')
                 os.close(lock)
+                interrupted_item(root, command)
                 controls(root, engine)
             if profile == 'campaign':
                 command = [LAUNCH, profile, root, 'play', engine]

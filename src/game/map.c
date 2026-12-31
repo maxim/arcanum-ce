@@ -722,6 +722,11 @@ bool map_open(const char* base_path, const char* save_path, bool a3)
     if (!map_editor) {
         if (!map_load_dynamic(save_path)) {
             tig_debug_println("Error reading dynamic mobile objects\n");
+            // The old map is already closed. A failed save load must not
+            // leave its partially restored objects for the menu or next load.
+            if (gamelib_in_load()) {
+                map_clear_objects();
+            }
             map_close();
             return false;
         }
@@ -1804,11 +1809,17 @@ bool map_load_dynamic(const char* name)
             return false;
         }
 
-        while (obj_read(stream, &obj)) {
-            // Noop.
-        }
+        int start;
+        do {
+            start = tig_file_ftell(stream);
+        } while (obj_read(stream, &obj));
 
-        if (tig_file_feof(stream) == 0) {
+        // A short final record also sets EOF. Accepting it can silently
+        // remove an item from the player's inventory on the next save.
+        // Only a save load can safely return to the menu; a teleport has
+        // already dismantled the source map before it gets here.
+        if (tig_file_feof(stream) == 0
+            || (gamelib_in_load() && (start < 0 || tig_file_ftell(stream) != start || tig_file_ferror(stream)))) {
             tig_file_fclose(stream);
             tig_debug_printf("Error reading mobile dynamic objects from file %s\n", path);
             // FIX (porting bug #157): a read that stops short of the end
