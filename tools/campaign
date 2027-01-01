@@ -42,6 +42,10 @@ PROFILES = {
 # add-ons must also control what gets mounted, not just their config entries.
 RULES = {
     'grenade-caution': ('grenade caution', 'Use the blast radius when deciding whether to throw.'),
+    'throwing-daggers': ('thrown weapon target', 'Keep the target when throwing a wielded dagger.'),
+    'spell-effects': ('spell effect owner', 'Check whose spell effect is being displayed or removed.'),
+    'single-turn-start': ('single turn start', 'Start the first actor only once after skipped turns.'),
+    'thorvald-spectacles': ('thorvald spectacles', 'Have Thorvald hand over his spectacles on surrender (UAP hotfixes).'),
     'harm-limit': ('harm limit', "Cap Harm's initial roll at 30 instead of 40."),
     'follower-healing': ('follower healing', 'Prioritize badly hurt allies and avoid ineffective heals.'),
     'follower-casting': ('follower casting', 'Change spell choices and keep fatigue in reserve.'),
@@ -53,12 +57,13 @@ RULES = {
 }
 # level_init fills missing XP thresholds with zero. Only the UAP kit
 # guarantees an extended table; the engine switch alone isn't enough.
-UAP_ONLY = {'level-cap-100', 'extra-races', 'main-line-fixes'}
+# Thorvald's surrender path needs the working strength check in PATCH8.
+UAP_ONLY = {'level-cap-100', 'extra-races', 'main-line-fixes', 'thorvald-spectacles'}
 CHOICES = 'desktop-choices.json'
 
 # Inferred intent and deliberate changes stay independently selectable. Media,
 # extra races and the dialogue bundle remain individual choices, not prerequisites.
-RESTORED = ('grenade-caution',)
+RESTORED = ('grenade-caution', 'throwing-daggers', 'spell-effects', 'single-turn-start', 'thorvald-spectacles')
 ENHANCEMENTS = ('harm-limit', 'follower-healing', 'follower-casting', 'simultaneous-turns', 'level-cap-100')
 PRESETS = {'original': (), 'restored': RESTORED, 'enhanced': RESTORED + ENHANCEMENTS, 'custom': ()}
 
@@ -324,11 +329,12 @@ HELP = """Profiles:
             Requires tig.dat, arcanum1.dat through arcanum4.dat and
             modules/Arcanum.dat and modules/Arcanum.PATCH0 (any case).
   uap       Assembled UAP kit and compatibility fixes. No optional rules by default.
-  campaign  Legacy UAP selection, Hard in turns. No grenade caution by default.
+  campaign  Legacy UAP selection, Hard in turns. No restorations by default.
 
 Presets for stock and uap (create only):
   original  Engine fixes only, on top of your chosen data. The default.
-  restored  Original plus inferred intent: grenade caution.
+  restored  Original plus grenade caution, throwing daggers, spell effects,
+            a single turn start and, with UAP hotfixes, Thorvald's spectacles.
   enhanced  Restored plus Harm limit, follower healing and casting,
             simultaneous turns and, with UAP only, level cap 100.
   custom    Start with Original and pick individual rules.

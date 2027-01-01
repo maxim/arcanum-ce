@@ -17,6 +17,9 @@ STOCK = {'log file', 'save scratch in memory', 'body spell turn end'}
 UAP = STOCK | {'uap fixes'}
 CAMPAIGN = UAP | {'harm limit', 'follower healing', 'follower casting', 'uap level cap 100',
                   'uap race mod', 'simultaneous npc turns', 'combat music shuffle'}
+RESTORATIONS = {'grenade-caution': 'grenade caution', 'throwing-daggers': 'thrown weapon target',
+                'spell-effects': 'spell effect owner', 'single-turn-start': 'single turn start',
+                'thorvald-spectacles': 'thorvald spectacles'}
 
 
 def check(value, message):
@@ -211,7 +214,9 @@ def main():
         for profile, base in profiles:
             if profile == 'campaign':
                 continue  # Legacy combination, not a data choice.
-            restored = base | {'grenade caution'}
+            restored = base | set(RESTORATIONS.values())
+            if profile == 'stock':
+                restored.remove('thorvald spectacles')
             enhanced = restored | {'harm limit', 'follower healing', 'follower casting', 'simultaneous npc turns'}
             if profile == 'uap':
                 enhanced.add('uap level cap 100')
@@ -254,13 +259,19 @@ def main():
             for number, slot in enumerate(slots):
                 # Lettered hero slots need bare -autoload with one eligible save.
                 root = Path(work) / f'copy-{number}'
-                run([LAUNCH, 'campaign', root, 'create', args.kit])
+                # Slots in one backup can predate individual restorations.
+                # Recreate the exact opt-ins rather than today's preset. The
+                # round trip still rejects every other profile difference.
+                previous = json.loads(archive(slot)['ce-provenance.json'])['features']
+                extras = {name: key for name, key in RESTORATIONS.items() if previous.get(key)}
+                flags = [arg for name in extras for arg in ('--enable', name)]
+                run([LAUNCH, 'campaign', root, 'create', args.kit, *flags])
                 group = list(args.backup.glob(slot.stem + '*'))
                 check(len(group) == 4 and {p.suffix for p in group} == {'.tfai', '.tfaf', '.bmp', '.gsi'},
                       'Incomplete or ambiguous slot')
                 for path in group:
                     shutil.copyfile(path, root / SAVES / path.name)
-                round_trip(root, 'campaign', engine, CAMPAIGN, slot)
+                round_trip(root, 'campaign', engine, CAMPAIGN | set(extras.values()), slot)
                 for path in group:
                     check(path.read_bytes() == (root / SAVES / path.name).read_bytes(), 'Input changed')
 

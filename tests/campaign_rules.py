@@ -20,6 +20,13 @@ OPTIONS = {
     'simultaneous-turns': 'simultaneous npc turns',
     'music-shuffle': 'combat music shuffle',
 }
+RESTORATIONS = {
+    'grenade-caution': 'grenade caution',
+    'throwing-daggers': 'thrown weapon target',
+    'spell-effects': 'spell effect owner',
+    'single-turn-start': 'single turn start',
+    'thorvald-spectacles': 'thorvald spectacles',
+}
 CAMPAIGN = UAP | (set(OPTIONS.values()) - {'simultaneous npc turns'}) | {
     'uap level cap 100', 'uap race mod', 'mod main-line-fixes', 'mod simultaneous-turns'}
 
@@ -96,25 +103,44 @@ esac
 
     def test_layers_do_not_choose_data_or_extras(self):
         self.add_kit()
-        restored = {'grenade caution'}
-        enhanced = restored | {'harm limit', 'follower healing', 'follower casting', 'simultaneous npc turns'}
         for profile, base in [('stock', STOCK), ('uap', UAP)]:
-            levels = {'uap level cap 100'} if profile == 'uap' else set()
-            for preset, extra in [('original', set()), ('restored', restored), ('enhanced', enhanced | levels)]:
+            restored = set(RESTORATIONS.values())
+            if profile == 'stock':
+                restored.remove('thorvald spectacles')
+            enhanced = restored | {'harm limit', 'follower healing', 'follower casting', 'simultaneous npc turns'}
+            if profile == 'uap':
+                enhanced.add('uap level cap 100')
+            for preset, extra in [('original', set()), ('restored', restored), ('enhanced', enhanced)]:
                 root = self.create(profile, f'{profile}-{preset}', base | extra, '--preset', preset)
                 self.assertFalse((root / 'ArcanumXRaces.dat').exists())
                 self.assertFalse((root / 'ce-mods').exists())
             self.create(profile, f'{profile}-custom', base | {'harm limit'},
                         '--preset', 'custom', '--enable', 'harm-limit')
-            self.create(profile, f'{profile}-no-ai', base | (enhanced - restored) | levels,
+            self.create(profile, f'{profile}-no-ai', base | (enhanced - {'grenade caution'}),
                         '--preset', 'enhanced', '--disable', 'grenade-caution')
-        self.create('campaign', 'plus', CAMPAIGN | restored, '--enable', 'grenade-caution')
+        self.create('campaign', 'plus', CAMPAIGN | {'grenade caution'}, '--enable', 'grenade-caution')
+
+    def test_restorations_are_independent(self):
+        self.add_kit()
+        for name, key in RESTORATIONS.items():
+            self.create('uap', name, UAP | {key}, '--preset', 'custom', '--enable', name)
+            others = set(RESTORATIONS.values()) - {key}
+            self.create('uap', 'without-' + name, UAP | others, '--preset', 'restored', '--disable', name)
+
+    def test_previous_restored_campaign_stays_grenade_only(self):
+        # This is exactly the selection written by the first Restored preset.
+        root = self.create('stock', 'earlier', STOCK | {'grenade caution'}, '--enable', 'grenade-caution')
+        launcher = runpy.run_path(str(LAUNCH))
+        self.assertEqual(launcher['Campaign'].load('stock', root).choices,
+                         {'enable': ['grenade-caution'], 'disable': []})
 
     def test_preset_is_frozen_at_creation(self):
-        root = self.create('stock', 'frozen', STOCK | {'grenade caution', 'combat music shuffle'},
+        names = [name for name in RESTORATIONS if name != 'thorvald-spectacles']
+        keys = {RESTORATIONS[name] for name in names}
+        root = self.create('stock', 'frozen', STOCK | keys | {'combat music shuffle'},
                            '--preset', 'restored', '--enable', 'music-shuffle')
         self.assertEqual(json.loads((root / 'desktop-choices.json').read_text()),
-                         {'enable': ['grenade-caution', 'music-shuffle'], 'disable': []})
+                         {'enable': names + ['music-shuffle'], 'disable': []})
         launcher = runpy.run_path(str(LAUNCH))
         launcher['PRESETS']['restored'] += ('harm-limit',)
         loaded = launcher['Campaign'].load('stock', root)
@@ -138,6 +164,7 @@ esac
                                ('--preset enhanced --disable harm-limit --enable harm-limit', 'conflicting'),
                                ('--preset enhanced --disable harm-limit --disable harm-limit', 'Repeated'),
                                ('--preset restored --disable harm-limit', 'not enabled'),
+                               ('--preset original --enable thorvald-spectacles', 'requires uap'),
                                ('--preset enhanced --enable level-cap-100', 'requires uap')]:
             self.cli('stock', root, 'create', self.kit, *options.split(), refusal=error)
             self.assertFalse(root.exists())

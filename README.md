@@ -62,12 +62,12 @@ Choose your **data** first (`stock` or `uap`), then your **rules**. These are th
 | `--preset` | What you get on top of your data |
 |---|---|
 | `original` (default) | Engine fixes only. |
-| `restored` | Original plus inferred fixes. So far, that's grenade caution. |
+| `restored` | Original plus grenade caution, wielded dagger targeting, spell effect ownership, a single turn start and, with the UAP kit, Thorvald's handover. |
 | `enhanced` | Restored plus a weaker Harm, more selective follower healing and casting, simultaneous NPC turns and, **only with UAP**, a level cap of 100. |
 | `custom` | Start with Original and choose individual rules. |
 
 ```sh
-# Restore the grenade check without rebalancing combat.
+# Use the inferred fixes without rebalancing combat.
 tools/campaign stock "$HOME/Games/Arcanum-restored" create "$game" --preset restored
 # Take the recommended gameplay changes but keep the original grenade decisions.
 tools/campaign stock "$HOME/Games/Arcanum-enhanced" create "$game" \
@@ -76,11 +76,24 @@ tools/campaign stock "$HOME/Games/Arcanum-enhanced" create "$game" \
 
 Repeat `--enable NAME` or `--disable NAME` to adjust a preset at **creation**. Music, extra races and the dialogue bundle are separate choices. The launcher saves the exact selection, not a reference to future versions of a preset. Use the same data profile and directory to `play` without repeating the flags. Pick new rules in a new directory, not halfway through a save. `tools/campaign --help` lists the choices.
 
-**Why is grenade caution optional?** The original game checks whether the thrower or a friend is too close, but gets a radius of zero for real grenades. We think the check was meant to use the spell's blast radius. With [this correction](https://github.com/javicacheiro/arcanum-ce/commit/fd42e59938f212b394ad00dd69c1fd5bfad9d48d) adapted from javicacheiro, an enemy may attack normally rather than hit an ally with a grenade. It changes neither damage nor friendly fire. A follower can also pass up a harmless throw near another follower. This is an inference, not a claim about how the game shipped.
+**Already playing?** A campaign made with the earlier Restored preset keeps grenade caution alone. You can still choose that combination for a new game with `--preset custom --enable grenade-caution`.
+
+**Why are these restorations optional?** These are inferences about intent, not claims that the original already worked this way.
+
+- A wielded Throwing Dagger loses the intended victim and flies at a tile. Keeping the target lets the attack hit, like a directly aimed throw. This applies to enemies too.
+- The search for an existing spell effect can accept another character's animation, hiding the effect or removing the wrong one. Check the owner even on the first slot. This affects visuals, not spell strength.
+- If everyone left in the round must skip, the first actor in the new round can start twice. That's not two playable turns, but it can repeat AI decisions and overwrite a one-turn penalty. Let the round change start that actor just once.
+- On a low-Intelligence path, Thorvald surrenders without handing over the spectacles. Use his existing handover action, not a new item or quest. The UAP kit's hotfixes make the strength check on this path work. This option doesn't change the check.
+
+**Grenade caution.** The original game checks whether the thrower or a friend is too close, but gets a radius of zero for real grenades. We think the check was meant to use the spell's blast radius. With [this correction](https://github.com/javicacheiro/arcanum-ce/commit/fd42e59938f212b394ad00dd69c1fd5bfad9d48d) adapted from javicacheiro, an enemy may attack normally rather than hit an ally with a grenade. It changes neither damage nor friendly fire. A follower can also pass up a harmless throw near another follower. This is an inference, not a claim about how the game shipped.
 
 | Choice | Effect |
 |---|---|
 | `grenade-caution` | Use the grenade's actual radius in the NPC safety check. |
+| `throwing-daggers` | Keep the victim targeted when throwing a wielded dagger. |
+| `spell-effects` | Display and remove spell effects on the right character. |
+| `single-turn-start` | Start the first actor once after skipped turns. |
+| `thorvald-spectacles` | Hand over the spectacles on surrender (UAP kit only). |
 | `harm-limit` | Limit Harm's initial damage roll to 30 instead of 40, before modifiers. |
 | `simultaneous-turns` | Allow NPCs outside your party to act together in turn-based combat. |
 | `follower-healing` | Prioritize injured allies and avoid ineffective heals. |
@@ -95,7 +108,7 @@ Repeat `--enable NAME` or `--disable NAME` to adjust a preset at **creation**. M
 `stock` needs only the original game. The other two profiles are for an **already assembled** Unofficial Arcanum Patch (UAP) 2.0.2 kit. Point `create` at that kit instead of the original installation. A UAP installer by itself isn't a kit. See the [archive, hotfix and bundle lists](tools/campaign). Missing files stop setup before the game starts.
 
 - `uap` adds UAP compatibility, the patch archives and hotfixes, but no optional choices by default. UAP itself changes some rules, including throwing costs and unspent character points.
-- `campaign` keeps the earlier combination: all choices above **except grenade caution**, including the race archive and two Combat bundles. It starts on Hard in turn-based mode with combat taunts. Use individual switches, not `--preset`, with this legacy profile. For example, `tools/campaign campaign "$HOME/Games/Arcanum-third-run" create "$kit" --disable harm-limit --disable simultaneous-turns` omits both changes even though the preset normally loads the simultaneous-turns bundle.
+- `campaign` keeps the earlier eight choices: Harm limit, follower healing and casting, simultaneous turns, level 100, shuffled music, extra races and main-line fixes. It uses two Combat bundles and **no restorations by default**. It starts on Hard in turn-based mode with combat taunts. Use individual switches, not `--preset`, with this legacy profile. For example, `tools/campaign campaign "$HOME/Games/Arcanum-third-run" create "$kit" --disable harm-limit --disable simultaneous-turns` omits both changes even though the preset normally loads the simultaneous-turns bundle.
 
 ## Saves and compatibility
 
