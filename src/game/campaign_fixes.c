@@ -3,7 +3,10 @@
 // for exactly what shipped, so a mod or patch with its own version is left alone.
 #include "game/campaign_fixes.h"
 
+#include <stdio.h>
 #include <string.h>
+
+#include <tig/tig.h>
 
 #include "game/feature.h"
 #include "game/gamelib.h"
@@ -16,6 +19,7 @@ enum {
     VOLLINGER_DYING = 2274,
     VOLLINGER_AFTER_RAISE = 2273,
     SPIRIT_LINE = 16,
+    BRIDGE_UNSETTLED_SLIDE = 46,
 };
 
 static Script attached_script(int64_t obj, ScriptAttachmentPoint point)
@@ -103,5 +107,35 @@ void campaign_raised(int64_t obj)
         && reset.action.op_value[0] == LOGHAIRE_DEAD_FLAG
         && is_number(&(reset.action), 1, 1)) {
         script_global_flag_set(LOGHAIRE_DEAD_FLAG, 0);
+    }
+}
+
+// `shrouded hills ending`: swaps the files of an ending slide.
+//
+// Script 2928 tells what became of Shrouded Hills. If the thieves were neither
+// driven off nor helped, for example after paying their toll, it asks for
+// slide 46. In slide.mes that's the second page of the credits, without a
+// voice. One of the two voices that no slide uses, v42_m, tells just this
+// case: almost word for word slide 7, in which the player ruined the town for
+// the thieves, only here they find somebody else. So it gets slide 7's picture
+// of the ruins too; slide 10, another sad end for the town, also shows it.
+//
+// Nothing else in the ending asks for a page of the credits. They have a show
+// of their own, which the caller leaves alone.
+//
+// Based on adraenor's arcanum-modern 783c78af.
+void campaign_ending_slide(int slide, char* bmp_path, size_t bmp_path_size, char* speech_path, size_t speech_path_size)
+{
+    static const char ruins[] = "slide\\ShroudedDeath.bmp";
+    static const char voice[] = "sound\\speech\\slide\\v42_m.mp3";
+
+    if (slide == BRIDGE_UNSETTLED_SLIDE
+        && in_campaign_with(FEATURE_SHROUDED_HILLS_ENDING)
+        && SDL_strcasecmp(bmp_path, "slide\\Credits2.bmp") == 0
+        && SDL_strcasecmp(speech_path, "sound\\speech\\slide\\10second.mp3") == 0
+        && tig_file_exists(ruins, NULL)
+        && tig_file_exists(voice, NULL)) {
+        snprintf(bmp_path, bmp_path_size, "%s", ruins);
+        snprintf(speech_path, speech_path_size, "%s", voice);
     }
 }

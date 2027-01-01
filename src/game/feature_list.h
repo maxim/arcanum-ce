@@ -389,4 +389,9 @@ FEATURE(LOGHAIRE_RESURRECTION, "loghaire resurrection", false)
 // cbeda19f.
 FEATURE(VOLLINGER_RESURRECTION, "vollinger resurrection", false)
 
+// If nobody settles the trouble at the bridge in Shrouded Hills, the ending
+// shows a page of the credits. Tell what became of the town instead, with the
+// game's own unused voice. Based on adraenor's arcanum-modern 783c78af.
+FEATURE(SHROUDED_HILLS_ENDING, "shrouded hills ending", false)
+
 // clang-format on

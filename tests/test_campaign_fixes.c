@@ -1,9 +1,14 @@
-// `loghaire resurrection` and `vollinger resurrection`. People are raised by the game's own `combat_heal`, which runs the
+// `loghaire resurrection`, `vollinger resurrection` and `shrouded hills
+// ending`. People are raised by the game's own `combat_heal`, which runs the
 // scripts below. They have the shipped numbers and codes, but none of the text.
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "game/campaign_fixes.h"
 #include "game/combat.h"
@@ -281,10 +286,85 @@ TEST(other_raise_scripts_still_decide)
     end();
 }
 
+#define RUINS "slide\\ShroudedDeath.bmp"
+#define VOICE "sound\\speech\\slide\\v42_m.mp3"
+#define CREDITS_PAGE "slide\\Credits2.bmp"
+#define CREDITS_SOUND "sound\\speech\\slide\\10second.mp3"
+
+static void write_empty(const char* path)
+{
+    FILE* stream = fopen(path, "wb");
+    CHECK(stream != NULL);
+    if (stream != NULL) {
+        fputc(0, stream);
+        fclose(stream);
+    }
+}
+
+static void check_slide(int slide, const char* bmp, const char* speech, bool swapped)
+{
+    char bmp_path[TIG_MAX_PATH];
+    char speech_path[TIG_MAX_PATH];
+    snprintf(bmp_path, sizeof(bmp_path), "%s", bmp);
+    snprintf(speech_path, sizeof(speech_path), "%s", speech);
+    campaign_ending_slide(slide, bmp_path, sizeof(bmp_path), speech_path, sizeof(speech_path));
+    CHECK_STR(bmp_path, swapped ? RUINS : bmp);
+    CHECK_STR(speech_path, swapped ? VOICE : speech);
+}
+
+TEST(the_ending_tells_of_an_unsettled_bridge)
+{
+#ifndef _WIN32
+    // The game looks for files in the current directory. Use an empty one, so
+    // that no real slide or voice can be written over or removed.
+    char old_dir[TIG_MAX_PATH];
+    char dir[] = "./arcanum_ending_test_XXXXXX";
+    bool ready = obj_harness_init() && getcwd(old_dir, sizeof(old_dir)) != NULL
+        && mkdtemp(dir) != NULL && chdir(dir) == 0;
+    CHECK(ready);
+    if (!ready) {
+        return;
+    }
+
+    begin(FEATURE_SHROUDED_HILLS_ENDING);
+    check_slide(46, CREDITS_PAGE, CREDITS_SOUND, false); // Nothing to show instead.
+
+    tig_file_mkdir("slide");
+    tig_file_mkdir("sound");
+    tig_file_mkdir("sound\\speech");
+    tig_file_mkdir("sound\\speech\\slide");
+    write_empty("slide/ShroudedDeath.bmp");
+    check_slide(46, CREDITS_PAGE, CREDITS_SOUND, false); // The voice is missing.
+    write_empty("sound/speech/slide/v42_m.mp3");
+
+    check_slide(46, CREDITS_PAGE, CREDITS_SOUND, true);
+    check_slide(45, "slide\\Credits.bmp", CREDITS_SOUND, false);
+    check_slide(46, "slide\\custom.bmp", CREDITS_SOUND, false);
+    check_slide(46, CREDITS_PAGE, "sound\\speech\\slide\\custom.mp3", false);
+
+    gamelib_current_mode_name_set("Vormantown");
+    check_slide(46, CREDITS_PAGE, CREDITS_SOUND, false);
+    gamelib_current_mode_name_set("Arcanum");
+    feature_override(FEATURE_SHROUDED_HILLS_ENDING, false);
+    check_slide(46, CREDITS_PAGE, CREDITS_SOUND, false);
+    end();
+
+    remove("sound/speech/slide/v42_m.mp3");
+    remove("sound/speech/slide");
+    remove("sound/speech");
+    remove("sound");
+    remove("slide/ShroudedDeath.bmp");
+    remove("slide");
+    CHECK_INT(chdir(old_dir), 0);
+    CHECK_INT(rmdir(dir), 0);
+#endif
+}
+
 void test_campaign_fixes_suite(void)
 {
     RUN(a_living_king_is_no_longer_marked_dead);
     RUN(only_the_shipped_reset_is_corrected);
     RUN(vollinger_can_be_raised);
     RUN(other_raise_scripts_still_decide);
+    RUN(the_ending_tells_of_an_unsettled_bridge);
 }

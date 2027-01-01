@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 
+#include "game/campaign_fixes.h"
 #include "game/gamelib.h"
 #include "game/gfade.h"
 #include "game/gsound.h"
@@ -49,6 +50,9 @@ static int slide_ui_queue[MAX_QUEUE_SIZE];
  */
 static bool slide_ui_active;
 
+// CE: which show is on: the ending, a death or the credits.
+static int slide_ui_type;
+
 /**
  * Called when a module is being loaded.
  *
@@ -94,6 +98,7 @@ void slide_ui_start(int type)
     int index;
 
     slide_ui_active = true;
+    slide_ui_type = type;
 
     // Remove all enqeueued slides.
     slide_ui_queue_clear();
@@ -346,6 +351,11 @@ bool slide_ui_get_assets(int slide, char* bmp_path, size_t bmp_path_maxlen, char
         return false;
     }
     snprintf(speech_path, speech_path_maxlen, "sound\\speech\\slide\\%s", tok);
+
+    // CE: see `shrouded hills ending`.
+    if (slide_ui_type == SLIDE_UI_TYPE_END_GAME) {
+        campaign_ending_slide(slide, bmp_path, bmp_path_maxlen, speech_path, speech_path_maxlen);
+    }
 
     return true;
 }
