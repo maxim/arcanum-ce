@@ -4148,6 +4148,27 @@ bool script_flags(Script* scr, ScriptFlags* flags_ptr)
     return false;
 }
 
+// Check the actual script before treating a negative dialogue response
+// as a typo. A mod can supply real code at the referenced script line.
+bool script_is_dialog_stub(int script_id, int dialog_line)
+{
+    ScriptFile* file = script_lock(script_id);
+    if (file == NULL) {
+        return false;
+    }
+
+    const ScriptCondition* lines = file->entries;
+    bool matches = file->num_entries == 2
+        && lines[0].type == SCT_TRUE
+        && lines[0].action.type == SAT_DIALOG
+        && lines[0].action.op_type[0] == SVT_NUMBER
+        && lines[0].action.op_value[0] == dialog_line
+        && lines[1].type == SCT_TRUE
+        && lines[1].action.type == SAT_RETURN_AND_SKIP_DEFAULT;
+    script_unlock(script_id);
+    return matches;
+}
+
 // 0x44C390
 ScriptFile* script_lock(int script_id)
 {

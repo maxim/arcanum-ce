@@ -398,4 +398,8 @@ FEATURE(SHROUDED_HILLS_ENDING, "shrouded hills ending", false)
 // diplomat paid but not trained. Let them finish without paying twice.
 FEATURE(WILLOUGHSBY_REWARD, "willoughsby reward", false)
 
+// Keep the low-Intelligence introduction to the Panarii acolyte in
+// dialogue instead of sending it to a nonexistent script instruction.
+FEATURE(PANARII_GREETING, "panarii greeting", false)
+
 // clang-format on

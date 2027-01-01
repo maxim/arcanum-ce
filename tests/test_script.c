@@ -40,6 +40,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "game/dialog.h"
+#include "game/feature.h"
+#include "game/gamelib.h"
 #include "game/location.h"
 #include "game/obj.h"
 #include "game/object.h"
@@ -1201,6 +1204,68 @@ static void cache_test_clear(void)
     script_editor = false;
 }
 
+bool dialog_build_pc_option(int entry_num, int slot, DialogState* state);
+
+TEST(panarii_greeting_reaches_the_matching_dialogue_not_script)
+{
+    const char* path = "./arcanum_test_acolyte.dlg";
+    FILE* stream = fopen(path, "wb");
+    CHECK(stream != NULL);
+    if (stream == NULL) return;
+    fputs("{1}{a}{b}{}{}{}{}\r\n"
+          "{2}{a}{}{5}{me 0}{8}{}\r\n"
+          "{4}{a}{}{-4}{me 0}{-8}{}\r\n"
+          "{5}{a}{}{-4}{me 1}{}{fl 21}\r\n"
+          "{8}{a}{b}{}{}{}{}\r\n"
+          "{9}{a}{}{5}{}{14}{}\r\n"
+          "{11}{a}{}{-4}{}{14}{}\r\n"
+          "{14}{a}{b}{}{}{}{}\r\n", stream);
+    fclose(stream);
+    DialogState state = { 0 };
+    state.script_num = 2025;
+    state.status_num = 1;
+    bool loaded = dialog_load(path, &state.dlg);
+    remove(path);
+    CHECK(loaded);
+    if (!loaded) return;
+
+    ScriptCondition lines[9] = { 0 };
+    lines[0].action.type = SAT_DIALOG;
+    lines[0].action.op_type[0] = SVT_NUMBER;
+    lines[0].action.op_value[0] = 1;
+    lines[1].action.type = SAT_RETURN_AND_SKIP_DEFAULT;
+    ScriptFile script = { 0 };
+    script.entries = lines;
+    script.num_entries = 2;
+    cache_test_fill();
+    script_cache_entries[0].script_id = state.script_num;
+    script_cache_entries[0].file = &script;
+    char old_module[TIG_MAX_PATH];
+    snprintf(old_module, sizeof(old_module), "%s", gamelib_current_module_name_get());
+    gamelib_current_mode_name_set("Arcanum");
+    CHECK(!feature_default(FEATURE_PANARII_GREETING));
+    feature_override(FEATURE_PANARII_GREETING, false);
+    CHECK(dialog_build_pc_option(4, 0, &state));
+    CHECK_INT(state.option_response_types[0], DIALOG_RESPONSE_RUN_SCRIPT_LINE);
+    feature_override(FEATURE_PANARII_GREETING, true);
+    CHECK(dialog_build_pc_option(4, 0, &state));
+    CHECK_INT(state.option_response_types[0], DIALOG_RESPONSE_GO_TO_LINE);
+    CHECK_INT(state.option_response_nums[0], 8);
+    CHECK_INT(script_cache_entries[0].ref_count, 0);
+
+    // A mod really does have an instruction at 8. The cached dialogue
+    // must still hold the original negative target.
+    script.num_entries = 9;
+    CHECK(dialog_build_pc_option(4, 0, &state));
+    CHECK_INT(state.option_response_types[0], DIALOG_RESPONSE_RUN_SCRIPT_LINE);
+    CHECK_INT(state.option_response_nums[0], 8);
+    CHECK_INT(script_cache_entries[0].ref_count, 0);
+    feature_clear_overrides();
+    gamelib_current_mode_name_set(old_module);
+    cache_test_clear();
+    dialog_unload(state.dlg);
+}
+
 // The original releases a script when it has run (0x44C450 returns early only
 // in the editor); CE kept every script locked, so once the cache held 100 the
 // 101st different script quit the game.
@@ -1338,6 +1403,7 @@ TEST(a_group_of_a_hundred_followers_stays_inside_its_array)
 void test_script_suite(void)
 {
     RUN(a_group_of_a_hundred_followers_stays_inside_its_array);
+    RUN(panarii_greeting_reaches_the_matching_dialogue_not_script);
     RUN(a_script_that_has_run_is_released_for_eviction);
     RUN(the_editor_does_not_release_a_script);
     RUN(a_cache_with_every_script_in_use_grows_instead_of_quitting);

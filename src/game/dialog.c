@@ -2550,6 +2550,28 @@ static bool dialog_path_matches(int dlg, int num, int iq, const char* conditions
         && strcmp(entry.conditions != NULL ? entry.conditions : "", conditions) == 0;
 }
 
+// The Panarii acolyte's two-line script cannot handle -8. Both first
+// meetings ask the same question, and dialogue 8 has the matching low-INT
+// follow-up at 11. Leave repeat visits alone. Lead: adraenor, arcanum-modern.
+static bool panarii_first_meeting(DialogState* state, int line)
+{
+    int dlg = state->dlg;
+
+    return line == 4
+        && state->script_num == 2025
+        && state->status_num == 1
+        && feature_enabled(FEATURE_PANARII_GREETING)
+        && strcmp(gamelib_current_module_name_get(), "Arcanum") == 0
+        && dialog_path_matches(dlg, 2, 5, "me 0", 8, "")
+        && dialog_path_matches(dlg, 4, -4, "me 0", -8, "")
+        && dialog_path_matches(dlg, 5, -4, "me 1", 0, "fl 21")
+        && dialog_path_matches(dlg, 8, 0, "", 0, "")
+        && dialog_path_matches(dlg, 9, 5, "", 14, "")
+        && dialog_path_matches(dlg, 11, -4, "", 14, "")
+        && dialog_path_matches(dlg, 14, 0, "", 0, "")
+        && script_is_dialog_stub(state->script_num, 1);
+}
+
 // An Essence of Intellect can wear off between showing and choosing a
 // reply. The diplomat gets the reward, but not the INT 5 training option
 // that leads to the local farewell flag. On return, skip only the completed
@@ -2897,6 +2919,9 @@ bool dialog_build_pc_option(int a1, int a2, DialogState* a3)
         dialog_build_use_spell_option(a2, atoi(entry.str + 2), entry.response_val, a3);
     } else {
         dialog_substitute_names(a3->options[a2], entry.str, a3);
+        if (panarii_first_meeting(a3, entry.num)) {
+            entry.response_val = 8;
+        }
         dialog_response_val_decode(entry.response_val, &(a3->option_response_types[a2]), &(a3->option_response_nums[a2]));
     }
 
