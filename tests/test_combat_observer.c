@@ -1637,6 +1637,15 @@ TEST(a_mode_change_the_player_asked_for_is_not_also_recorded_as_uncaused)
 static bool stub_environment;
 static bool inject_observer_draw;
 
+// Let the throw fixture reuse these wrappers and supply a map-free projectile.
+static int64_t throw_projectile;
+
+void test_combat_throw_environment(int64_t projectile)
+{
+    throw_projectile = projectile;
+    stub_environment = projectile != OBJ_HANDLE_NULL;
+}
+
 extern void __real_mes_get_msg(mes_file_handle_t handle, MesFileEntry* entry);
 extern void __real_tf_add(int64_t obj, int type, const char* str);
 extern unsigned long long __real_combat_observer_attack_started(const char* attacker,
@@ -2184,6 +2193,10 @@ TEST(one_extra_observer_rng_draw_is_detected)
 bool __real_object_create(int64_t proto_obj, int64_t loc, int64_t* obj_ptr);
 bool __wrap_object_create(int64_t proto_obj, int64_t loc, int64_t* obj_ptr)
 {
+    if (throw_projectile != OBJ_HANDLE_NULL) {
+        *obj_ptr = throw_projectile;
+        return true;
+    }
     if (test_recipe != NULL) {
         *obj_ptr = OBJ_HANDLE_NULL;
         return false;

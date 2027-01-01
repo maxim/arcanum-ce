@@ -816,6 +816,7 @@ set(COMBAT_TEST_DATA
     combat_whos_turn_node
     combat_turn_based_active
     combat_fumble_falls
+    combat_callbacks
     combat_action_points
     combat_required_action_points
     combat_group_count
@@ -1330,6 +1331,12 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=object_list_rect"
     "-Wl,--wrap=path_make_straight"
     "-Wl,--wrap=anim_goal_throw_item"
+    # test_imports: a clear, well-lit throw between two animation goals.
+    "-Wl,--wrap=anim_goal_add"
+    "-Wl,--wrap=ai_line_of_fire_cost"
+    "-Wl,--wrap=light_level_at"
+    "-Wl,--wrap=object_flags_set"
+    "-Wl,--wrap=anim_goal_projectile"
     # test_quantity_prompt and test_item_ui: change modes without drawing a window.
     "-Wl,--wrap=intgame_mode_get"
     "-Wl,--wrap=intgame_mode_set"

@@ -13,10 +13,14 @@
 #include "game/descriptions.h"
 #include "game/obj_pool.h"
 #include "game/obj_id.h"
+#include "ui/called_shot.h"
 #include "ui/intgame.h"
 #include "ui/inven_ui.h"
 #include "game/item.h"
+#include "game/player.h"
 #include "game/proto.h"
+#include "game/random.h"
+#include "game/skill.h"
 #include "game/magictech.h"
 #include "game/obj.h"
 #include "game/object.h"
@@ -121,6 +125,7 @@ int __wrap_item_find_free_inv_loc_for_insertion(int64_t item, int64_t owner)
     return actor && actor == owner ? 0 : __real_item_find_free_inv_loc_for_insertion(item, owner);
 }
 
+static int64_t dagger;
 static int64_t vetoed;
 static int removals;
 static int scripts;
@@ -145,6 +150,11 @@ void __wrap_item_remove(int64_t item)
 void __real_object_drop(int64_t item, int64_t loc);
 void __wrap_object_drop(int64_t item, int64_t loc)
 {
+    if (dagger && item == dagger) {
+        // Do the inventory part of the drop without inserting it in a sector.
+        obj_field_int32_set(item, OBJ_F_FLAGS, obj_field_int32_get(item, OBJ_F_FLAGS) & ~OF_INVENTORY);
+        return;
+    }
     if (!vetoed || item != vetoed) __real_object_drop(item, loc);
 }
 
@@ -221,6 +231,339 @@ TEST(a_cancelled_throw_returns_one_item_without_spending_ap)
         actor = 0;
     }
     feature_clear_overrides();
+}
+
+// The player starts at the combat click, the AI at the attack order. Run
+// the resulting goal through the real throw and attack roll. Stand in for
+// the scheduler and the map, stopping at the projectile's flight goal.
+extern CombatCallbacks combat_callbacks;
+void proto_init_properties(int64_t obj, int description);
+
+static AnimRunInfo throw_run;
+static int64_t opponent;
+static int64_t previous_pc;
+static CombatCallbackFC previous_ap_display;
+static MagicTechRunInfo* previous_spells;
+static int64_t flight_target;
+static int64_t flight_tile;
+static int flights;
+
+static int64_t test_throw_projectile;
+void test_combat_throw_environment(int64_t projectile);
+
+bool __real_anim_goal_add(AnimGoalData* goal, AnimID* id);
+bool __wrap_anim_goal_add(AnimGoalData* goal, AnimID* id)
+{
+    if (!dagger || goal->params[AGDATA_SELF_OBJ].obj != actor) {
+        return __real_anim_goal_add(goal, id);
+    }
+    CHECK_INT(goal->type, AG_THROW_ITEM);
+    CHECK(throw_run.cur_stack_data == NULL);
+    throw_run.anim_obj = actor;
+    throw_run.goals[0] = *goal;
+    throw_run.cur_stack_data = throw_run.goals;
+    throw_run.params[0] = goal->params[AGDATA_SELF_OBJ];
+    throw_run.params[1] = goal->params[AGDATA_SCRATCH_OBJ];
+    return true;
+}
+
+bool __real_anim_goal_projectile(int64_t source, int64_t missile, tig_art_id_t art, int x, int y, int64_t target, int64_t loc, int64_t item);
+bool __wrap_anim_goal_projectile(int64_t source, int64_t missile, tig_art_id_t art, int x, int y, int64_t target, int64_t loc, int64_t item)
+{
+    if (!dagger || source != actor) {
+        return __real_anim_goal_projectile(source, missile, art, x, y, target, loc, item);
+    }
+    CHECK_INT(item, dagger);
+    CHECK_INT(missile, test_throw_projectile);
+    CHECK_INT(obj_field_handle_get(missile, OBJ_F_PROJECTILE_PARENT_WEAPON), dagger);
+    flight_target = target;
+    flight_tile = loc;
+    flights++;
+    return true;
+}
+
+// Full daylight, with nothing in the way.
+uint8_t __real_light_level_at(int64_t loc, int x, int y);
+uint8_t __wrap_light_level_at(int64_t loc, int x, int y)
+{
+    return dagger ? 255 : __real_light_level_at(loc, x, y);
+}
+
+int __real_ai_line_of_fire_cost(int64_t obj, int64_t loc, int64_t* block);
+int __wrap_ai_line_of_fire_cost(int64_t obj, int64_t loc, int64_t* block)
+{
+    if (!dagger || obj != actor) {
+        return __real_ai_line_of_fire_cost(obj, loc, block);
+    }
+    if (block != NULL) {
+        *block = OBJ_HANDLE_NULL;
+    }
+    return 0;
+}
+
+void __real_object_flags_set(int64_t obj, unsigned int flags);
+void __wrap_object_flags_set(int64_t obj, unsigned int flags)
+{
+    if (dagger && obj == dagger) {
+        obj_field_int32_set(obj, OBJ_F_FLAGS, obj_field_int32_get(obj, OBJ_F_FLAGS) | flags);
+        return;
+    }
+    __real_object_flags_set(obj, flags);
+}
+
+static void no_ap_display(int ap)
+{
+    (void)ap;
+}
+
+static void equip_dagger(int type, int ap)
+{
+    static ObjectNode turn;
+    // Removing a weapon checks every active spell for an item source.
+    previous_spells = magictech_run_info;
+    magictech_run_info = calloc(512, sizeof(*magictech_run_info));
+    previous_pc = player_get_local_pc_obj();
+    previous_ap_display = combat_callbacks.field_C;
+    combat_callbacks.field_C = no_ap_display;
+    feature_override(FEATURE_THROWN_WEAPON_TARGET, true);
+    feature_override(FEATURE_UAP_FIXES, true);
+    actor = living(type);
+    opponent = living(type == OBJ_TYPE_NPC ? OBJ_TYPE_PC : OBJ_TYPE_NPC);
+    player_pc_obj_set(type == OBJ_TYPE_NPC ? opponent : actor);
+    obj_field_int32_set(actor, OBJ_F_CRITTER_FLAGS, OCF_COMBAT_MODE_ACTIVE);
+    stat_base_set(actor, STAT_DEXTERITY, 18);
+    stat_base_set(actor, STAT_PERCEPTION, 18);
+    basic_skill_points_set(actor, BASIC_SKILL_THROWING, 5);
+    test_obj_find_move_off = true;
+    obj_field_int64_set(actor, OBJ_F_LOCATION, LOCATION_MAKE(96, 99));
+    obj_field_int64_set(opponent, OBJ_F_LOCATION, LOCATION_MAKE(100, 100));
+    test_obj_find_move_off = false;
+
+    test_throw_projectile = obj_harness_create_proto(OBJ_TYPE_PROJECTILE);
+    test_combat_throw_environment(test_throw_projectile);
+    dagger = obj_harness_create_proto(OBJ_TYPE_WEAPON);
+    proto_init_properties(dagger, BP_THROWING_DAGGER);
+    obj_field_int32_set(dagger, OBJ_F_FLAGS, OF_INVENTORY);
+    obj_field_handle_set(dagger, OBJ_F_ITEM_PARENT, actor);
+    obj_field_int32_set(dagger, OBJ_F_ITEM_INV_LOCATION, ITEM_INV_LOC_WEAPON);
+    obj_arrayfield_obj_set(actor, OBJ_F_CRITTER_INVENTORY_LIST_IDX, 0, dagger);
+    obj_field_int32_set(actor, OBJ_F_CRITTER_INVENTORY_NUM, 1);
+    CHECK_INT(item_wield_get(actor, ITEM_INV_LOC_WEAPON), dagger);
+    turn.obj = actor;
+    combat_whos_turn_node = &turn;
+    combat_turn_based_active = true;
+    combat_action_points = ap;
+    memset(&throw_run, 0, sizeof(throw_run));
+    flights = 0;
+}
+
+static void finish_throw(void)
+{
+    combat_whos_turn_node = NULL;
+    combat_turn_based_active = false;
+    combat_action_points = 0;
+    free(magictech_run_info);
+    magictech_run_info = previous_spells;
+    combat_callbacks.field_C = previous_ap_display;
+    player_pc_obj_set(previous_pc);
+    test_combat_throw_environment(OBJ_HANDLE_NULL);
+    obj_harness_destroy(test_throw_projectile);
+    obj_harness_destroy(dagger);
+    obj_harness_destroy(opponent);
+    obj_harness_destroy(actor);
+    actor = opponent = dagger = test_throw_projectile = OBJ_HANDLE_NULL;
+    called_shot_reset();
+    feature_clear_overrides();
+}
+
+static void click_opponent(void)
+{
+    TargetDescriptor target = { .obj = opponent };
+    intgame_perform_action_on_target(&target);
+}
+
+static void release_dagger(int64_t target, int aim, int remaining, bool hit)
+{
+    AnimGoalNode* goal = anim_goal_nodes[AG_THROW_ITEM];
+    CHECK(throw_run.cur_stack_data != NULL);
+    if (throw_run.cur_stack_data == NULL) {
+        return;
+    }
+    int64_t owner;
+    CHECK_INT(throw_run.cur_stack_data->params[AGDATA_TARGET_OBJ].obj, target);
+    CHECK_INT(throw_run.params[1].obj, dagger);
+    CHECK(item_parent(dagger, &owner) && owner == actor);
+    CHECK_INT(item_inventory_location_get(dagger), -1);
+    CHECK_INT(obj_field_int32_get(actor, OBJ_F_CRITTER_INVENTORY_NUM), 0);
+
+    // Same roll hits with five points in Throwing, misses untrained.
+    unsigned int state = random_state_get();
+    random_seed(41);
+    CHECK(goal->subnodes[6].func(&throw_run));
+    random_seed(state);
+    CHECK_INT(flights, 1);
+    CHECK(!item_parent(dagger, NULL));
+    CHECK_INT(flight_target, hit ? target : OBJ_HANDLE_NULL);
+    CHECK_INT(flight_tile == obj_field_int64_get(opponent, OBJ_F_LOCATION), hit);
+    int flags = obj_field_int32_get(test_throw_projectile, OBJ_F_PROJECTILE_FLAGS_COMBAT);
+    CHECK_INT((flags & CF_HIT) != 0, hit);
+    CHECK_INT((flags & CF_AIM) != 0, aim != HIT_LOC_TORSO);
+    if (aim != HIT_LOC_TORSO) {
+        CHECK_INT(obj_field_int32_get(test_throw_projectile, OBJ_F_PROJECTILE_HIT_LOC), aim);
+    }
+    CHECK_INT(throw_run.cur_stack_data->params[AGDATA_SCRATCH_OBJ].obj, OBJ_HANDLE_NULL);
+    CHECK_INT(combat_action_points, remaining);
+    // Neither a second charge at the end nor a duplicate in the pack.
+    goal->subnodes[8].func(&throw_run);
+    goal->subnodes[14].func(&throw_run);
+    CHECK_INT(combat_action_points, remaining);
+    CHECK_INT(obj_field_int32_get(actor, OBJ_F_CRITTER_INVENTORY_NUM), 0);
+}
+
+static void check_wielded_throw(int type, bool uap, int cost)
+{
+    for (int enabled = 0; enabled <= 1; enabled++) {
+        for (int turns = 0; turns <= 1; turns++) {
+            equip_dagger(type, 10);
+            feature_override(FEATURE_THROWN_WEAPON_TARGET, enabled);
+            feature_override(FEATURE_UAP_FIXES, uap);
+            combat_turn_based_active = turns;
+            if (type == OBJ_TYPE_NPC) {
+                CHECK(anim_goal_attack(actor, opponent));
+            } else {
+                click_opponent();
+            }
+            CHECK_INT(combat_action_points, 10);
+            release_dagger(enabled ? opponent : OBJ_HANDLE_NULL, HIT_LOC_TORSO, turns ? 10 - cost : 10, true);
+            finish_throw();
+        }
+    }
+}
+
+TEST(wielded_throws_keep_the_opponent_only_when_enabled)
+{
+    CHECK(!feature_default(FEATURE_THROWN_WEAPON_TARGET));
+    check_wielded_throw(OBJ_TYPE_PC, false, 0);
+    check_wielded_throw(OBJ_TYPE_NPC, false, 2);
+    check_wielded_throw(OBJ_TYPE_PC, true, 4);
+    check_wielded_throw(OBJ_TYPE_NPC, true, 4);
+}
+
+TEST(explicit_throw_commands_do_not_need_wielded_targeting)
+{
+    for (int enabled = 0; enabled <= 1; enabled++) {
+        equip_dagger(OBJ_TYPE_PC, 10);
+        feature_override(FEATURE_THROWN_WEAPON_TARGET, enabled);
+        item_remove(dagger);
+        CHECK(anim_goal_throw_item(actor, dagger, obj_field_int64_get(opponent, OBJ_F_LOCATION)));
+        release_dagger(OBJ_HANDLE_NULL, HIT_LOC_TORSO, 6, true);
+        finish_throw();
+
+        equip_dagger(OBJ_TYPE_PC, 10);
+        feature_override(FEATURE_THROWN_WEAPON_TARGET, enabled);
+        item_remove(dagger);
+        CHECK(anim_goal_throw_item_at_obj(actor, dagger, opponent, HIT_LOC_HEAD));
+        release_dagger(opponent, HIT_LOC_HEAD, 6, true);
+        finish_throw();
+    }
+}
+
+TEST(a_wielded_throw_commits_aim_independently_of_targeting)
+{
+    for (int enabled = 0; enabled <= 1; enabled++) {
+        for (int aimed = 0; aimed <= 1; aimed++) {
+            equip_dagger(OBJ_TYPE_PC, 4);
+            feature_override(FEATURE_THROWN_WEAPON_TARGET, enabled);
+            feature_override(FEATURE_CALLED_SHOT_UI, true);
+            feature_override(FEATURE_CALLED_SHOT_THROWS, aimed);
+            called_shot_select(HIT_LOC_HEAD);
+            click_opponent();
+            called_shot_select(HIT_LOC_LEG);
+            release_dagger(enabled ? opponent : OBJ_HANDLE_NULL, aimed ? HIT_LOC_HEAD : HIT_LOC_TORSO, 0, true);
+            finish_throw();
+        }
+    }
+}
+
+TEST(a_missed_dagger_scatters_but_still_costs_ap)
+{
+    int64_t x, y;
+    location_limits_get(&x, &y);
+    location_limits_set(200, 200);
+    equip_dagger(OBJ_TYPE_PC, 10);
+    basic_skill_points_set(actor, BASIC_SKILL_THROWING, 0);
+    click_opponent();
+    release_dagger(opponent, HIT_LOC_TORSO, 6, false);
+    finish_throw();
+    location_limits_set(x, y);
+}
+
+TEST(an_unaffordable_attack_leaves_the_dagger_equipped)
+{
+    for (int uap = 0; uap <= 1; uap++) {
+        int cost = uap ? 4 : 2;
+        // The legacy tile throw doesn't check affordability up front.
+        equip_dagger(OBJ_TYPE_NPC, cost - 1);
+        feature_override(FEATURE_UAP_FIXES, uap);
+        feature_override(FEATURE_THROWN_WEAPON_TARGET, false);
+        CHECK(anim_goal_attack(actor, opponent));
+        CHECK_INT(item_wield_get(actor, ITEM_INV_LOC_WEAPON), OBJ_HANDLE_NULL);
+        finish_throw();
+
+        equip_dagger(OBJ_TYPE_NPC, cost - 1);
+        feature_override(FEATURE_UAP_FIXES, uap);
+        CHECK(!combat_can_pay_action_points(actor, cost));
+        CHECK(!anim_goal_attack(actor, opponent));
+        CHECK(throw_run.cur_stack_data == NULL);
+        CHECK_INT(item_wield_get(actor, ITEM_INV_LOC_WEAPON), dagger);
+        CHECK_INT(combat_action_points, cost - 1);
+        finish_throw();
+
+        equip_dagger(OBJ_TYPE_NPC, cost);
+        feature_override(FEATURE_UAP_FIXES, uap);
+        CHECK(anim_goal_attack(actor, opponent));
+        release_dagger(opponent, HIT_LOC_TORSO, 0, true);
+        finish_throw();
+    }
+
+    // The attack order is also used for a player, not just for AI.
+    equip_dagger(OBJ_TYPE_PC, 0);
+    CHECK(!anim_goal_attack(actor, opponent));
+    CHECK_INT(item_wield_get(actor, ITEM_INV_LOC_WEAPON), dagger);
+    finish_throw();
+
+    // The PC can overreach. A healthy player can still start the throw.
+    equip_dagger(OBJ_TYPE_PC, 3);
+    click_opponent();
+    CHECK(throw_run.cur_stack_data != NULL);
+    finish_throw();
+
+    equip_dagger(OBJ_TYPE_PC, 3);
+    // One fatigue point left: the player's usual overreach isn't available.
+    obj_field_int32_set(actor, OBJ_F_CRITTER_FATIGUE_DAMAGE, critter_fatigue_max(actor) - 1);
+    click_opponent();
+    CHECK(throw_run.cur_stack_data == NULL);
+    CHECK_INT(item_wield_get(actor, ITEM_INV_LOC_WEAPON), dagger);
+    CHECK_INT(combat_action_points, 3);
+    finish_throw();
+}
+
+TEST(a_lost_opponent_returns_the_dagger_without_a_charge)
+{
+    equip_dagger(OBJ_TYPE_PC, 10);
+    click_opponent();
+    AnimGoalNode* goal = anim_goal_nodes[AG_THROW_ITEM];
+    CHECK(throw_run.cur_stack_data != NULL);
+    if (throw_run.cur_stack_data != NULL) {
+        obj_field_int32_set(opponent, OBJ_F_FLAGS, OF_OFF);
+        CHECK(!goal->subnodes[6].func(&throw_run));
+        CHECK_INT(flights, 0);
+        goal->subnodes[14].func(&throw_run);
+        CHECK_INT(obj_field_int32_get(actor, OBJ_F_CRITTER_INVENTORY_NUM), 1);
+        CHECK_INT(item_inventory_find_in_location(actor, 0), dagger);
+        CHECK_INT(combat_action_points, 10);
+    }
+    finish_throw();
 }
 
 TEST(an_empty_ammo_stack_is_not_an_ingredient)
@@ -652,5 +995,11 @@ void test_imports_suite(void)
     RUN(dismissing_a_stale_familiar_keeps_the_last_companion);
     RUN(an_empty_ammo_stack_is_not_an_ingredient);
     RUN(a_cancelled_throw_returns_one_item_without_spending_ap);
+    RUN(wielded_throws_keep_the_opponent_only_when_enabled);
+    RUN(explicit_throw_commands_do_not_need_wielded_targeting);
+    RUN(a_wielded_throw_commits_aim_independently_of_targeting);
+    RUN(a_missed_dagger_scatters_but_still_costs_ap);
+    RUN(an_unaffordable_attack_leaves_the_dagger_equipped);
+    RUN(a_lost_opponent_returns_the_dagger_without_a_charge);
     RUN(a_dead_target_and_our_own_follower_do_not_lock_combat);
 }

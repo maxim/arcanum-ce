@@ -15016,11 +15016,14 @@ bool anim_goal_attack_ex(int64_t attacker_obj, int64_t target_obj, int sound_id)
         && item_check_remove(weapon_obj) == ITEM_CANNOT_OK) {
         // CE (card X8, `thrown weapon target`; zsogg, 2026-10-13, after an NPC
         // in his playtest threw his own Throwing Daggers back to no effect):
-        // an NPC's wielded throw keeps its target too, and in turn-based waits
-        // for the AP its throw costs, as `anim_can_start_goal` tests an
-        // attack's. Off, the original: the tile alone, so it injures nobody.
+        // an NPC's wielded throw keeps its target too. Off, the original:
+        // the tile alone, so it injures nobody.
         if (feature_enabled(FEATURE_THROWN_WEAPON_TARGET)) {
-            if (!anim_can_start_goal(attacker_obj, combat_throw_cost_for(player_is_local_pc_obj(attacker_obj)))) {
+            // anim_can_start_goal lets a rested NPC start an unaffordable
+            // attack. A throw doesn't charge until after the dagger flies,
+            // so check the actual payment rule before it leaves the hand.
+            if (!anim_can_start_goal(attacker_obj, 0)
+                || !combat_can_pay_action_points(attacker_obj, combat_throw_cost(attacker_obj))) {
                 return false;
             }
             item_remove(weapon_obj);
