@@ -4167,22 +4167,26 @@ static void intgame_perform_action_on_target_inner(TargetDescriptor* td)
             // under way is ignored; in turn-based any click while the player is
             // still animating is ignored, as the shared route below ignores
             // one, and a throw that cannot be paid for is refused.
+            int required_ap = 0;
             if (feature_enabled(FEATURE_THROWN_WEAPON_TARGET)) {
-                AnimID throw_anim_id;
-
-                if (anim_is_current_goal_type(pc_obj, AG_THROW_ITEM, &throw_anim_id)) {
-                    return;
-                }
-            }
-            if (feature_enabled(FEATURE_THROWN_WEAPON_TARGET)
-                && combat_turn_based_is_active()) {
                 AnimID busy_anim_id;
+                AnimRunInfo* busy;
 
-                if (anim_is_busy(pc_obj, &busy_anim_id)
-                    && !anim_busy_goal_is_fidget(pc_obj, &busy_anim_id)) {
-                    return;
+                // A concurrent spell effect can occupy the first slot. Look
+                // at the action itself, even in real time.
+                if (anim_is_busy(pc_obj, &busy_anim_id)) {
+                    if (anim_id_to_run_info(&busy_anim_id, &busy)
+                        && busy->goals[0].type == AG_THROW_ITEM) {
+                        return;
+                    }
+                    if (combat_turn_based_is_active()
+                        && !anim_busy_goal_is_fidget(pc_obj, &busy_anim_id)) {
+                        return;
+                    }
                 }
-                if (!combat_can_pay_action_points(pc_obj, combat_throw_cost_for(true))) {
+                required_ap = combat_throw_cost_for(true);
+                if (combat_turn_based_is_active()
+                    && !combat_can_pay_action_points(pc_obj, required_ap)) {
                     tf_add(pc_obj, TF_TYPE_WHITE, "Not enough action points");
                     return;
                 }
@@ -4215,8 +4219,8 @@ static void intgame_perform_action_on_target_inner(TargetDescriptor* td)
             // the target, so the throw can injure it. Off, its tile alone, as
             // shipped (MODDING-NOTES quirk 50).
             if (feature_enabled(FEATURE_THROWN_WEAPON_TARGET)) {
-                anim_goal_throw_item_at_obj(pc_obj, throwable_instance_obj, td->obj,
-                    called_shot_throw_aim(goal_data.params[AGDATA_SCRATCH_VAL3].data));
+                anim_goal_throw_item_at_obj_ex(pc_obj, throwable_instance_obj, td->obj,
+                    called_shot_throw_aim(goal_data.params[AGDATA_SCRATCH_VAL3].data), required_ap);
             } else {
                 anim_goal_throw_item_aimed(pc_obj, throwable_instance_obj,
                     obj_field_int64_get(td->obj, OBJ_F_LOCATION),

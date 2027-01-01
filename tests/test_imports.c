@@ -619,6 +619,112 @@ TEST(an_unaffordable_attack_leaves_the_dagger_equipped)
     finish_throw();
 }
 
+// Reaching SAP_THROW means combat_throw already accepted the release. Veto
+// there to observe even an unpaid legacy throw without advancing the turn.
+static void spend_before_release(bool reaches_script)
+{
+    AnimGoalNode* goal = anim_goal_nodes[AG_THROW_ITEM];
+    CHECK(throw_run.cur_stack_data != NULL);
+    if (throw_run.cur_stack_data == NULL) {
+        return;
+    }
+    CHECK(combat_consume_action_points(actor, 4));
+    CHECK_INT(combat_action_points, 0);
+    scripts = 0;
+    vetoed = dagger;
+    CHECK(!goal->subnodes[6].func(&throw_run));
+    vetoed = OBJ_HANDLE_NULL;
+    CHECK_INT(scripts, reaches_script);
+    CHECK_INT(flights, 0);
+    goal->subnodes[14].func(&throw_run);
+    CHECK_INT(item_inventory_find_in_location(actor, 0), dagger);
+    CHECK_INT(obj_field_int32_get(actor, OBJ_F_CRITTER_INVENTORY_NUM), 1);
+}
+
+TEST(only_restored_wielded_throws_recheck_payment_at_release)
+{
+    for (int enabled = 0; enabled <= 1; enabled++) {
+        equip_dagger(OBJ_TYPE_PC, 4);
+        feature_override(FEATURE_THROWN_WEAPON_TARGET, enabled);
+        click_opponent();
+        spend_before_release(!enabled);
+        finish_throw();
+
+        equip_dagger(OBJ_TYPE_NPC, 4);
+        feature_override(FEATURE_THROWN_WEAPON_TARGET, enabled);
+        CHECK(anim_goal_attack(actor, opponent));
+        spend_before_release(!enabled);
+        finish_throw();
+    }
+
+    // A direct throw, even of the same weapon at the same opponent, is
+    // not a wielded attack.
+    equip_dagger(OBJ_TYPE_PC, 4);
+    item_remove(dagger);
+    CHECK(anim_goal_throw_item_at_obj(actor, dagger, opponent, HIT_LOC_TORSO));
+    spend_before_release(true);
+    finish_throw();
+
+    equip_dagger(OBJ_TYPE_PC, 4);
+    item_remove(dagger);
+    CHECK(anim_goal_throw_item(actor, dagger, obj_field_int64_get(opponent, OBJ_F_LOCATION)));
+    spend_before_release(true);
+    finish_throw();
+}
+
+TEST(a_concurrent_overlay_does_not_hide_a_throw_from_the_next_click)
+{
+    static AnimRunInfo saved[2];
+    int high_water = anim_run_info_high_water;
+    int allocated = anim_num_allocated_run_indices;
+    int active = animNumActiveGoals;
+    memcpy(saved, anim_run_info, sizeof(saved));
+    equip_dagger(OBJ_TYPE_PC, 4);
+    combat_turn_based_active = false;
+
+    // An earlier visual and a non-concurrent throw on the same actor.
+    memset(anim_run_info, 0, sizeof(saved));
+    anim_run_info_high_water = 2;
+    anim_num_allocated_run_indices = 2;
+    animNumActiveGoals = 1;
+    for (int i = 0; i < 2; i++) {
+        AnimRunInfo* run = &anim_run_info[i];
+        run->id.slot_num = i;
+        run->id.unique_id = 100 + i;
+        run->flags = 1;
+        run->anim_obj = actor;
+        CHECK(anim_goal_data_init_no_interrupt(run->goals, actor, i ? AG_THROW_ITEM : AG_EYE_CANDY));
+    }
+    // The first click has taken a spare from the pack. A second click
+    // would select the equipped dagger and replace that pending goal.
+    int64_t spare = obj_harness_create_proto(OBJ_TYPE_WEAPON);
+    proto_init_properties(spare, BP_THROWING_DAGGER);
+    obj_field_int32_set(spare, OBJ_F_FLAGS, OF_INVENTORY);
+    obj_field_handle_set(spare, OBJ_F_ITEM_PARENT, actor);
+    obj_field_int32_set(spare, OBJ_F_ITEM_INV_LOCATION, -1);
+    anim_run_info[1].goals[0].params[AGDATA_TARGET_OBJ].obj = opponent;
+    anim_run_info[1].goals[0].params[AGDATA_SCRATCH_OBJ].obj = spare;
+
+    // Count attempts without actually removing the equipped dagger.
+    removals = 0;
+    vetoed = dagger;
+    click_opponent();
+    CHECK_INT(removals, 0);
+    CHECK(throw_run.cur_stack_data == NULL);
+    CHECK_INT(anim_run_info[1].goals[0].params[AGDATA_SCRATCH_OBJ].obj, spare);
+    feature_override(FEATURE_THROWN_WEAPON_TARGET, false);
+    click_opponent();
+    CHECK_INT(removals, 1);
+    vetoed = OBJ_HANDLE_NULL;
+
+    memcpy(anim_run_info, saved, sizeof(saved));
+    anim_run_info_high_water = high_water;
+    anim_num_allocated_run_indices = allocated;
+    animNumActiveGoals = active;
+    obj_harness_destroy(spare);
+    finish_throw();
+}
+
 TEST(a_lost_opponent_returns_the_dagger_without_a_charge)
 {
     equip_dagger(OBJ_TYPE_PC, 10);
@@ -1076,6 +1182,8 @@ void test_imports_suite(void)
     RUN(a_wielded_throw_commits_aim_independently_of_targeting);
     RUN(a_missed_dagger_scatters_but_still_costs_ap);
     RUN(an_unaffordable_attack_leaves_the_dagger_equipped);
+    RUN(only_restored_wielded_throws_recheck_payment_at_release);
+    RUN(a_concurrent_overlay_does_not_hide_a_throw_from_the_next_click);
     RUN(a_lost_opponent_returns_the_dagger_without_a_charge);
     RUN(a_dead_target_and_our_own_follower_do_not_lock_combat);
 }

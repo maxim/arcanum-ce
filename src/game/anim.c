@@ -164,7 +164,7 @@ static bool anim_has_ranged_weapon(AnimRunInfo* run_info);
 static bool anim_try_pickup_item(AnimRunInfo* run_info);
 static bool anim_pickup_item(int64_t source_obj, int64_t target_obj);
 static bool anim_throw_item(AnimRunInfo* run_info);
-static bool anim_goal_throw_item_build(int64_t obj, int64_t item_obj, int64_t target_obj, int64_t target_loc, int hit_loc);
+static bool anim_goal_throw_item_build(int64_t obj, int64_t item_obj, int64_t target_obj, int64_t target_loc, int hit_loc, int required_ap);
 static bool anim_can_talk_to_target(AnimRunInfo* run_info);
 static bool anim_target_in_dialog_range(AnimRunInfo* run_info);
 static bool anim_begin_dialog(AnimRunInfo* run_info);
@@ -8481,7 +8481,16 @@ bool anim_throw_item(AnimRunInfo* run_info)
         return false;
     }
 
-    // The throw may no longer be allowed by the release frame.
+    // An item hotkey can spend the attack's AP during the wind-up without
+    // interrupting this goal. On refusal leave the dagger for normal cleanup.
+    int required_ap = run_info->cur_stack_data->params[AGDATA_SCRATCH_VAL4].data;
+    if (required_ap > 0 && feature_enabled(FEATURE_THROWN_WEAPON_TARGET)
+        && combat_turn_based_is_active()
+        && (!combat_turn_based_is_acting(source_obj)
+            || !combat_can_pay_action_points(source_obj, required_ap))) {
+        return false;
+    }
+
     if (combat_throw_refused(source_obj)
         || !combat_throw(source_obj, item_obj, target_obj, target_loc, hit_loc)) {
         return false;
@@ -15022,12 +15031,13 @@ bool anim_goal_attack_ex(int64_t attacker_obj, int64_t target_obj, int sound_id)
             // anim_can_start_goal lets a rested NPC start an unaffordable
             // attack. A throw doesn't charge until after the dagger flies,
             // so check the actual payment rule before it leaves the hand.
+            int cost = combat_throw_cost(attacker_obj);
             if (!anim_can_start_goal(attacker_obj, 0)
-                || !combat_can_pay_action_points(attacker_obj, combat_throw_cost(attacker_obj))) {
+                || !combat_can_pay_action_points(attacker_obj, cost)) {
                 return false;
             }
             item_remove(weapon_obj);
-            return anim_goal_throw_item_at_obj(attacker_obj, weapon_obj, target_obj, HIT_LOC_TORSO);
+            return anim_goal_throw_item_at_obj_ex(attacker_obj, weapon_obj, target_obj, HIT_LOC_TORSO, cost);
         }
 
         item_remove(weapon_obj);
@@ -15186,7 +15196,7 @@ bool anim_goal_throw_item(int64_t obj, int64_t item_obj, int64_t target_loc)
 // discarded the goal holding it.
 bool anim_goal_throw_item_aimed(int64_t obj, int64_t item_obj, int64_t target_loc, int hit_loc)
 {
-    return anim_goal_throw_item_build(obj, item_obj, OBJ_HANDLE_NULL, target_loc, hit_loc);
+    return anim_goal_throw_item_build(obj, item_obj, OBJ_HANDLE_NULL, target_loc, hit_loc, 0);
 }
 
 // CE (card X8, `thrown weapon target`; zsogg, 2026-10-13): a throw at a
@@ -15197,16 +15207,21 @@ bool anim_goal_throw_item_aimed(int64_t obj, int64_t item_obj, int64_t target_lo
 // target slot and hands it to `combat_throw`.
 bool anim_goal_throw_item_at_obj(int64_t obj, int64_t item_obj, int64_t target_obj, int hit_loc)
 {
+    return anim_goal_throw_item_at_obj_ex(obj, item_obj, target_obj, hit_loc, 0);
+}
+
+bool anim_goal_throw_item_at_obj_ex(int64_t obj, int64_t item_obj, int64_t target_obj, int hit_loc, int required_ap)
+{
     if (target_obj == OBJ_HANDLE_NULL || !obj_handle_is_valid(target_obj)) {
         anim_return_throw(obj, item_obj);
         return false;
     }
 
     return anim_goal_throw_item_build(obj, item_obj, target_obj,
-        obj_field_int64_get(target_obj, OBJ_F_LOCATION), hit_loc);
+        obj_field_int64_get(target_obj, OBJ_F_LOCATION), hit_loc, required_ap);
 }
 
-static bool anim_goal_throw_item_build(int64_t obj, int64_t item_obj, int64_t target_obj, int64_t target_loc, int hit_loc)
+static bool anim_goal_throw_item_build(int64_t obj, int64_t item_obj, int64_t target_obj, int64_t target_loc, int hit_loc, int required_ap)
 {
     AnimGoalData goal_data;
 
@@ -15224,6 +15239,11 @@ static bool anim_goal_throw_item_build(int64_t obj, int64_t item_obj, int64_t ta
     if (target_obj != OBJ_HANDLE_NULL) {
         goal_data.params[AGDATA_TARGET_OBJ].obj = target_obj;
     }
+
+    // Like aim, the wielded attack's AP requirement travels with its goal.
+    // Slot 4 is otherwise unused by AG_THROW_ITEM and defaults to zero for
+    // explicit throws, which have no such requirement.
+    goal_data.params[AGDATA_SCRATCH_VAL4].data = required_ap;
 
     // Snapshotted here, at command creation, and never re-read: once the throw
     // is accepted it owns its aim, so changing the selection afterwards cannot
