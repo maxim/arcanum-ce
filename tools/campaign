@@ -46,6 +46,15 @@ RULES = {
     'spell-effects': ('spell effect owner', 'Check whose spell effect is being displayed or removed.'),
     'single-turn-start': ('single turn start', 'Start the first actor only once after skipped turns.'),
     'thorvald-spectacles': ('thorvald spectacles', 'Have Thorvald hand over his spectacles on surrender (UAP hotfixes).'),
+    'interrupted-casts': ('interrupted casts end', 'Release interrupted spells so a healer can retry and costs are paid once.'),
+    'launcher-blast': ('grenade launcher blast', 'Include the Grenade Launcher blast in the cost of the shot.'),
+    'mcpherson-reply': ('mcpherson reply', 'Offer the missing low-reaction reply to McPherson (UAP hotfixes).'),
+    'thorvald-question': ('thorvald question', 'Let the player ask Thorvald about reaching the Wheel Clan.'),
+    'panarii-greeting': ('panarii greeting', 'Keep the low-Intelligence Panarii introduction in dialogue.'),
+    'willoughsby-reward': ('willoughsby reward', 'Finish training without collecting the same reward again.'),
+    'loghaire-resurrection': ('loghaire resurrection', 'Remember a successful resurrection of Loghaire in the ending.'),
+    'vollinger-resurrection': ('vollinger resurrection', 'Let a normal resurrection reach Vollinger.'),
+    'shrouded-hills-ending': ('shrouded hills ending', 'Use the recorded ending for an unresolved bridge.'),
     'harm-limit': ('harm limit', "Cap Harm's initial roll at 30 instead of 40."),
     'follower-healing': ('follower healing', 'Prioritize badly hurt allies and avoid ineffective heals.'),
     'follower-casting': ('follower casting', 'Change spell choices and keep fatigue in reserve.'),
@@ -58,12 +67,15 @@ RULES = {
 # level_init fills missing XP thresholds with zero. Only the UAP kit
 # guarantees an extended table; the engine switch alone isn't enough.
 # Thorvald's surrender path needs the working strength check in PATCH8.
-UAP_ONLY = {'level-cap-100', 'extra-races', 'main-line-fixes', 'thorvald-spectacles'}
+# McPherson's impossible race list only exists in the hotfixed dialogue.
+UAP_ONLY = {'level-cap-100', 'extra-races', 'main-line-fixes', 'thorvald-spectacles', 'mcpherson-reply'}
 CHOICES = 'desktop-choices.json'
 
 # Inferred intent and deliberate changes stay independently selectable. Media,
 # extra races and the dialogue bundle remain individual choices, not prerequisites.
-RESTORED = ('grenade-caution', 'throwing-daggers', 'spell-effects', 'single-turn-start', 'thorvald-spectacles')
+RESTORED = ('grenade-caution', 'throwing-daggers', 'spell-effects', 'single-turn-start', 'thorvald-spectacles',
+            'interrupted-casts', 'launcher-blast', 'mcpherson-reply', 'thorvald-question', 'panarii-greeting',
+            'willoughsby-reward', 'loghaire-resurrection', 'vollinger-resurrection', 'shrouded-hills-ending')
 ENHANCEMENTS = ('harm-limit', 'follower-healing', 'follower-casting', 'simultaneous-turns', 'level-cap-100')
 PRESETS = {'original': (), 'restored': RESTORED, 'enhanced': RESTORED + ENHANCEMENTS, 'custom': ()}
 
@@ -333,8 +345,8 @@ HELP = """Profiles:
 
 Presets for stock and uap (create only):
   original  Engine fixes only, on top of your chosen data. The default.
-  restored  Original plus grenade caution, throwing daggers, spell effects,
-            a single turn start and, with UAP hotfixes, Thorvald's spectacles.
+  restored  Original plus the combat and story restorations listed below.
+            McPherson's reply and Thorvald's handover require the UAP kit.
   enhanced  Restored plus Harm limit, follower healing and casting,
             simultaneous turns and, with UAP only, level cap 100.
   custom    Start with Original and pick individual rules.

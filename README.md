@@ -8,6 +8,7 @@ A desktop engine for *Arcanum: Of Steamworks and Magick Obscura*. This is a **mo
 
 - Recover an interrupted save as a complete slot. Don't overwrite another slot just because there's a gap in the numbering. Return to the list after a damaged save.
 - Let a fight finish when a door is waiting to close. Walk into range before using a salve. Keep ingredients when crafting fails. Don't duplicate a stack when the inventory changes during a quantity prompt.
+- Stop missed shots at cover. They used to check a projectile handle instead of its map location, so a stray arrow could hit someone behind a closed door.
 - Fix mistakes in the reimplementation and bugs in the original game. For example, visiting a shop no longer postpones its restock. **Stock means original data with engine fixes**, not a bug-for-bug replica.
 - Choose [inferred fixes and gameplay changes](#optional-rules) separately when starting a campaign. Both are off by default on original data. This fork does not include the separate Combat Rebalance mod pack.
 
@@ -62,7 +63,7 @@ Choose your **data** first (`stock` or `uap`), then your **rules**. These are th
 | `--preset` | What you get on top of your data |
 |---|---|
 | `original` (default) | Engine fixes only. |
-| `restored` | Original plus grenade caution, wielded dagger targeting, spell effect ownership, a single turn start and, with the UAP kit, Thorvald's handover. |
+| `restored` | Original plus the combat, dialogue, resurrection and ending repairs below. Thorvald's handover and McPherson's reply require the UAP kit. |
 | `enhanced` | Restored plus a weaker Harm, more selective follower healing and casting, simultaneous NPC turns and, **only with UAP**, a level cap of 100. |
 | `custom` | Start with Original and choose individual rules. |
 
@@ -76,7 +77,7 @@ tools/campaign stock "$HOME/Games/Arcanum-enhanced" create "$game" \
 
 Repeat `--enable NAME` or `--disable NAME` to adjust a preset at **creation**. Music, extra races and the dialogue bundle are separate choices. The launcher saves the exact selection, not a reference to future versions of a preset. Use the same data profile and directory to `play` without repeating the flags. Pick new rules in a new directory, not halfway through a save. `tools/campaign --help` lists the choices.
 
-**Already playing?** A campaign made with the earlier Restored preset keeps grenade caution alone. You can still choose that combination for a new game with `--preset custom --enable grenade-caution`.
+**Already playing?** Your saved choices stay as they were. That includes the first Restored preset (grenade caution alone) and the later one with daggers, spell visuals, turn starts and Thorvald's handover. For a new game with an earlier selection, use `--preset custom` and `--enable` each name in the old campaign's `desktop-choices.json`.
 
 **Why are these restorations optional?** These are inferences about intent, not claims that the original already worked this way.
 
@@ -94,6 +95,15 @@ Repeat `--enable NAME` or `--disable NAME` to adjust a preset at **creation**. M
 | `spell-effects` | Display and remove spell effects on the right character. |
 | `single-turn-start` | Start the first actor once after skipped turns. |
 | `thorvald-spectacles` | Hand over the spectacles on surrender (UAP kit only). |
+| `interrupted-casts` | Let a healer try again after an interruption. Keep a canceled cast from starting a later spell a second time and charging twice. |
+| `launcher-blast` | In turns, include the Grenade Launcher's explosion in the shot. The two effects it triggers used to cost another 4 AP each and could fail at low AP. Other weapons keep their costs. |
+| `mcpherson-reply` | Restore a rude reply in the UAP hotfixes. Four simultaneous race requirements made it impossible. It still costs 10 reaction. |
+| `thorvald-question` | Ask Thorvald how to reach the Wheel Clan once it's marked, until he's explained it. The same flag used to have to be both set and clear. |
+| `panarii-greeting` | Follow the low-Intelligence introduction to the Panarii acolyte's existing reply instead of a missing script line. |
+| `willoughsby-reward` | If an Intelligence potion wears off mid-report, finish training on return without collecting the negotiation reward twice. |
+| `loghaire-resurrection` | A successful resurrection clears the king's death flag for the ending. A failed attempt or reanimation doesn't. |
+| `vollinger-resurrection` | Let Vollinger's existing post-resurrection dialogue run after he's raised, instead of vetoing the attempt while he's dead. |
+| `shrouded-hills-ending` | If the bridge dispute is unresolved, use the game's unused narration and the town's ruins picture in the ending instead of a page of credits. |
 | `harm-limit` | Limit Harm's initial damage roll to 30 instead of 40, before modifiers. |
 | `simultaneous-turns` | Allow NPCs outside your party to act together in turn-based combat. |
 | `follower-healing` | Prioritize injured allies and avoid ineffective heals. |
@@ -126,6 +136,8 @@ For a real save and restart test on Linux with Xvfb and a read-only installation
 SDL_AUDIODRIVER=dummy xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
   python3 tests/campaign.py "$PWD/build/arcanum-ce" "$game" --stock-only
 ```
+
+On Linux with GNU ld you can also build the `arcanum-cast-test` target. From a **disposable** stock or UAP campaign directory, run `PATH_TO_BUILD/tests/arcanum-cast-test -newgame:3 -deterministic=123 -nosound` with a display. It forces the interrupted-cast option for that run and drives spell interruptions in the game. Look for `Cast test passed`.
 
 [Report problems here](https://github.com/maxim/arcanum-ce/issues), not to the upstream projects. Include your revision, operating system, game edition, profile, rule choices, steps, and what happened instead of what you expected. Don't upload game data, personal saves or unreviewed logs. A fix should include a regression test and credit the source of any borrowed code or idea.
 

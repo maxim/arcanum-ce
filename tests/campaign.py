@@ -19,7 +19,11 @@ CAMPAIGN = UAP | {'harm limit', 'follower healing', 'follower casting', 'uap lev
                   'uap race mod', 'simultaneous npc turns', 'combat music shuffle'}
 RESTORATIONS = {'grenade-caution': 'grenade caution', 'throwing-daggers': 'thrown weapon target',
                 'spell-effects': 'spell effect owner', 'single-turn-start': 'single turn start',
-                'thorvald-spectacles': 'thorvald spectacles'}
+                'thorvald-spectacles': 'thorvald spectacles', 'interrupted-casts': 'interrupted casts end',
+                'launcher-blast': 'grenade launcher blast', 'mcpherson-reply': 'mcpherson reply',
+                'thorvald-question': 'thorvald question', 'panarii-greeting': 'panarii greeting',
+                'willoughsby-reward': 'willoughsby reward', 'loghaire-resurrection': 'loghaire resurrection',
+                'vollinger-resurrection': 'vollinger resurrection', 'shrouded-hills-ending': 'shrouded hills ending'}
 
 
 def check(value, message):
@@ -260,7 +264,7 @@ def main():
                 continue  # Legacy combination, not a data choice.
             restored = base | set(RESTORATIONS.values())
             if profile == 'stock':
-                restored.remove('thorvald spectacles')
+                restored -= {'thorvald spectacles', 'mcpherson reply'}
             enhanced = restored | {'harm limit', 'follower healing', 'follower casting', 'simultaneous npc turns'}
             if profile == 'uap':
                 enhanced.add('uap level cap 100')

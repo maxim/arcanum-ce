@@ -26,7 +26,17 @@ RESTORATIONS = {
     'spell-effects': 'spell effect owner',
     'single-turn-start': 'single turn start',
     'thorvald-spectacles': 'thorvald spectacles',
+    'interrupted-casts': 'interrupted casts end',
+    'launcher-blast': 'grenade launcher blast',
+    'mcpherson-reply': 'mcpherson reply',
+    'thorvald-question': 'thorvald question',
+    'panarii-greeting': 'panarii greeting',
+    'willoughsby-reward': 'willoughsby reward',
+    'loghaire-resurrection': 'loghaire resurrection',
+    'vollinger-resurrection': 'vollinger resurrection',
+    'shrouded-hills-ending': 'shrouded hills ending',
 }
+PATCH_ONLY = {'thorvald-spectacles', 'mcpherson-reply'}
 CAMPAIGN = UAP | (set(OPTIONS.values()) - {'simultaneous npc turns'}) | {
     'uap level cap 100', 'uap race mod', 'mod main-line-fixes', 'mod simultaneous-turns'}
 
@@ -106,7 +116,7 @@ esac
         for profile, base in [('stock', STOCK), ('uap', UAP)]:
             restored = set(RESTORATIONS.values())
             if profile == 'stock':
-                restored.remove('thorvald spectacles')
+                restored.difference_update(RESTORATIONS[name] for name in PATCH_ONLY)
             enhanced = restored | {'harm limit', 'follower healing', 'follower casting', 'simultaneous npc turns'}
             if profile == 'uap':
                 enhanced.add('uap level cap 100')
@@ -134,8 +144,17 @@ esac
         self.assertEqual(launcher['Campaign'].load('stock', root).choices,
                          {'enable': ['grenade-caution'], 'disable': []})
 
+    def test_prior_uap_restorations_are_still_an_exact_selection(self):
+        self.add_kit()
+        names = ['grenade-caution', 'throwing-daggers', 'spell-effects', 'single-turn-start', 'thorvald-spectacles']
+        keys = {RESTORATIONS[name] for name in names}
+        args = [arg for name in names for arg in ('--enable', name)]
+        root = self.create('uap', 'earlier', UAP | keys, *args)
+        launcher = runpy.run_path(str(LAUNCH))
+        self.assertEqual(launcher['Campaign'].load('uap', root).choices, {'enable': names, 'disable': []})
+
     def test_preset_is_frozen_at_creation(self):
-        names = [name for name in RESTORATIONS if name != 'thorvald-spectacles']
+        names = [name for name in RESTORATIONS if name not in PATCH_ONLY]
         keys = {RESTORATIONS[name] for name in names}
         root = self.create('stock', 'frozen', STOCK | keys | {'combat music shuffle'},
                            '--preset', 'restored', '--enable', 'music-shuffle')
@@ -165,6 +184,7 @@ esac
                                ('--preset enhanced --disable harm-limit --disable harm-limit', 'Repeated'),
                                ('--preset restored --disable harm-limit', 'not enabled'),
                                ('--preset original --enable thorvald-spectacles', 'requires uap'),
+                               ('--preset restored --enable mcpherson-reply', 'requires uap'),
                                ('--preset enhanced --enable level-cap-100', 'requires uap')]:
             self.cli('stock', root, 'create', self.kit, *options.split(), refusal=error)
             self.assertFalse(root.exists())
