@@ -798,9 +798,12 @@ TEST(mastery_quotes_the_fatigue_that_the_spell_charges)
 }
 
 static bool armor_fixture;
+// test_spell_effect_owner.c: effects without the game's pictures.
+bool test_all_art_exists;
 int __real_tig_art_exists(tig_art_id_t art);
 int __wrap_tig_art_exists(tig_art_id_t art)
 {
+    if (test_all_art_exists) return TIG_OK;
     if (!armor_fixture) return __real_tig_art_exists(art);
     return tig_art_critter_id_armor_get(art) == TIG_ART_ARMOR_TYPE_PLATE_CLASSIC ? TIG_OK : TIG_ERR_INVALID_PARAM;
 }

@@ -90,6 +90,7 @@ void test_video_suite(void);
 void test_quantity_prompt_suite(void);
 void test_item_ui_suite(void);
 void test_grenade_caution_suite(void);
+void test_spell_effect_owner_suite(void);
 #endif
 void test_guid_suite(void);
 void test_dialog_shutdown_suite(void);
@@ -231,6 +232,7 @@ int main(void)
     test_quantity_prompt_suite();
     test_item_ui_suite();
     test_grenade_caution_suite();
+    test_spell_effect_owner_suite();
 #endif
     test_guid_suite();
     test_dialog_shutdown_suite();

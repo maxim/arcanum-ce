@@ -1375,7 +1375,16 @@ bool anim_find_next_of_type(int64_t obj, int type, AnimID* anim_id)
         return false;
     }
 
-    slot = anim_id != NULL ? anim_id->slot_num + 1 : anim_find_first(obj);
+    // CE (`spell effect owner`): the original (0x44E66D) tries the next slot
+    // without asking whose it is or whether it is still running, so a search
+    // for one character's spell effect could find another's.
+    if (anim_id != NULL
+        && type == AG_EYE_CANDY
+        && feature_enabled(FEATURE_SPELL_EFFECT_OWNER)) {
+        slot = anim_find_next(anim_id->slot_num, obj);
+    } else {
+        slot = anim_id != NULL ? anim_id->slot_num + 1 : anim_find_first(obj);
+    }
     while (slot != -1 && slot != prev_slot) {
         prev_slot = slot;
         run_info = &(anim_run_info[slot]);

@@ -162,6 +162,7 @@ target_sources(arcanum-tests PRIVATE
     "test_quantity_prompt.c"
     "test_item_ui.c"
     "test_grenade_caution.c"
+    "test_spell_effect_owner.c"
 )
 
 # The CE half of the emulation differential. Driven by

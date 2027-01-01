@@ -359,4 +359,12 @@ FEATURE(HARM_LIMIT, "harm limit", false)
 // arcanum-ce fd42e599.
 FEATURE(GRENADE_CAUTION, "grenade caution", false)
 
+// Optional fix, read by `anim_find_next_of_type` (0x44E650) for eye candy.
+// Before adding or removing a spell's effect, the original looks for it among
+// the character's animations, but takes the next slot without checking its
+// owner. The same spell on two characters could then leave one without the
+// effect, or remove it from the wrong one. Check every slot's owner. Based on
+// Peter Dowdy's arcanum-ce b6e4f851 and javicacheiro's arcanum-modern 8a19be20.
+FEATURE(SPELL_EFFECT_OWNER, "spell effect owner", false)
+
 // clang-format on
