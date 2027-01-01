@@ -1,4 +1,4 @@
-// `loghaire resurrection`. People are raised by the game's own `combat_heal`, which runs the
+// `loghaire resurrection` and `vollinger resurrection`. People are raised by the game's own `combat_heal`, which runs the
 // scripts below. They have the shipped numbers and codes, but none of the text.
 
 #include <stdio.h>
@@ -179,6 +179,11 @@ static bool raise_with(int64_t obj, unsigned int dam_flags)
     return !critter_is_dead(obj);
 }
 
+static bool raise(int64_t obj)
+{
+    return raise_with(obj, CDF_RESURRECT | CDF_FULL);
+}
+
 // The king's death marked him dead; what does raising him leave?
 static int mark_after(FeatureId feature, unsigned int dam_flags, int critter_flags, bool lives)
 {
@@ -234,8 +239,52 @@ TEST(only_the_shipped_reset_is_corrected)
     end();
 }
 
+TEST(vollinger_can_be_raised)
+{
+    begin(FEATURE_COUNT);
+    int64_t vollinger = corpse(VOLLINGER_DYING, VOLLINGER_AFTER_RAISE);
+    CHECK(!raise(vollinger));
+    CHECK_INT(refusals, 1);
+    end();
+
+    begin(FEATURE_VOLLINGER_RESURRECTION);
+    CHECK(raise(vollinger));
+    CHECK_INT(lines_spoken, 0);
+
+    // What the engine itself refuses stays refused.
+    obj_field_int32_set(vollinger, OBJ_F_HP_DAMAGE, 10000);
+    obj_field_int32_set(vollinger, OBJ_F_CRITTER_FLAGS, OCF_UNRESSURECTABLE);
+    CHECK(!raise(vollinger));
+    obj_harness_destroy(vollinger);
+    end();
+}
+
+TEST(other_raise_scripts_still_decide)
+{
+    begin(FEATURE_VOLLINGER_RESURRECTION);
+
+    // The same script, but on somebody who doesn't get it from dying.
+    int64_t other = corpse(0, VOLLINGER_AFTER_RAISE);
+    CHECK(!raise(other));
+    obj_harness_destroy(other);
+
+    int64_t vollinger = corpse(VOLLINGER_DYING, VOLLINGER_AFTER_RAISE);
+    gamelib_current_mode_name_set("Vormantown");
+    CHECK(!raise(vollinger));
+    gamelib_current_mode_name_set("Arcanum");
+
+    // A mod lets the raise through by itself.
+    after_raise[8].action.type = SAT_RETURN_AND_RUN_DEFAULT;
+    CHECK(!campaign_raise_script_misplaced(vollinger));
+    CHECK(raise(vollinger));
+    obj_harness_destroy(vollinger);
+    end();
+}
+
 void test_campaign_fixes_suite(void)
 {
     RUN(a_living_king_is_no_longer_marked_dead);
     RUN(only_the_shipped_reset_is_corrected);
+    RUN(vollinger_can_be_raised);
+    RUN(other_raise_scripts_still_decide);
 }

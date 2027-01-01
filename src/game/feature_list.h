@@ -384,4 +384,9 @@ FEATURE(THORVALD_SPECTACLES, "thorvald spectacles", false)
 // king. Clear it once he's alive. Based on adraenor's arcanum-modern 783c78af.
 FEATURE(LOGHAIRE_RESURRECTION, "loghaire resurrection", false)
 
+// Vollinger can't be raised: his talk for after a raise is also attached to
+// the raise itself, and refuses it. Found by Simarglok, arcanum-steamwoven
+// cbeda19f.
+FEATURE(VOLLINGER_RESURRECTION, "vollinger resurrection", false)
+
 // clang-format on

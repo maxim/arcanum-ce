@@ -2833,7 +2833,10 @@ void combat_heal(CombatContext* combat)
             unressurectable = true;
         }
 
-        if (!object_script_execute(combat->attacker_obj, combat->target_obj, combat->weapon_obj, SAP_RESURRECT, 0) || unressurectable) {
+        // CE: not with a script that's there by mistake (`vollinger resurrection`).
+        bool allowed = campaign_raise_script_misplaced(combat->target_obj)
+            || object_script_execute(combat->attacker_obj, combat->target_obj, combat->weapon_obj, SAP_RESURRECT, 0);
+        if (!allowed || unressurectable) {
             magictech_error_unressurectable(combat->target_obj);
             return;
         }

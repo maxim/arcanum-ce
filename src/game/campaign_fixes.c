@@ -13,6 +13,9 @@
 enum {
     LOGHAIRE_RAISED = 3054,
     LOGHAIRE_DEAD_FLAG = 2690,
+    VOLLINGER_DYING = 2274,
+    VOLLINGER_AFTER_RAISE = 2273,
+    SPIRIT_LINE = 16,
 };
 
 static Script attached_script(int64_t obj, ScriptAttachmentPoint point)
@@ -31,6 +34,46 @@ static bool in_campaign_with(FeatureId feature)
 static bool is_number(const ScriptAction* action, int slot, int value)
 {
     return action->op_type[slot] == SVT_NUMBER && action->op_value[slot] == value;
+}
+
+// `vollinger resurrection`: whether the script that runs when `obj` is raised
+// is there by mistake, and has to be skipped.
+//
+// When a companion dies, his dying script hands him another one for talking:
+// it speaks for his spirit while he's dead, then thanks the player and offers
+// to join again. Vollinger (dying script 2274) gets 2273. Only he also has it
+// where the script for the raise itself belongs. He's still dead at that
+// moment, so it speaks for the spirit and refuses the raise, and the thanks
+// can never be heard. The others have nothing there, or reset a flag.
+//
+// Found by Simarglok, arcanum-steamwoven cbeda19f (MIT).
+bool campaign_raise_script_misplaced(int64_t obj)
+{
+    if (!in_campaign_with(FEATURE_VOLLINGER_RESURRECTION)) {
+        return false;
+    }
+
+    Script raised = attached_script(obj, SAP_RESURRECT);
+    if (raised.num != VOLLINGER_AFTER_RAISE
+        || attached_script(obj, SAP_DYING).num != VOLLINGER_DYING) {
+        return false;
+    }
+
+    // The refusal: if dead, go to 7, say the spirit's line, skip the default.
+    ScriptCondition dead;
+    ScriptCondition speak;
+    ScriptCondition refuse;
+    return script_entry_get(&raised, 0, &dead)
+        && script_entry_get(&raised, 7, &speak)
+        && script_entry_get(&raised, 8, &refuse)
+        && dead.type == SCT_OBJ_IS_DEAD
+        && dead.action.type == SAT_GOTO
+        && is_number(&(dead.action), 0, 7)
+        && speak.type == SCT_TRUE
+        && speak.action.type == SAT_FLOAT_LINE
+        && is_number(&(speak.action), 0, SPIRIT_LINE)
+        && refuse.type == SCT_TRUE
+        && refuse.action.type == SAT_RETURN_AND_SKIP_DEFAULT;
 }
 
 // `loghaire resurrection`: `obj` is alive again, and not as an undead.
