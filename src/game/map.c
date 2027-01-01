@@ -1220,11 +1220,11 @@ bool map_preprocess_mobile(const char* name)
             return false;
         }
 
+        // CE: too short to have an ID is as good as none. The original
+        // (0x40F3DC) gives up, and then the whole game doesn't start.
         if (tig_file_fread(&file_guid, sizeof(file_guid), 1, stream) != 1) {
-            // NOTE: Verified against 0x40F3DC - original returns false without
-            // fclose; original leak.
-            tig_debug_printf("Error reading GUID from file %s\n", path);
-            return false;
+            tig_debug_printf("Error reading GUID from file %s, making it again\n", path);
+            memset(&file_guid, 0, sizeof(file_guid));
         }
 
         tig_file_fclose(stream);
