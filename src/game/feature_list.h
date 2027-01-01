@@ -409,4 +409,8 @@ FEATURE(PANARII_GREETING, "panarii greeting", false)
 // Based on zsogg's arcanum-ce.combat a6d4cd36.
 FEATURE(GRENADE_LAUNCHER_BLAST, "grenade launcher blast", false)
 
+// Dergachev's UAP hotfix for McPherson (#24) puts four mutually exclusive
+// race checks on one reply. Offer it to the races his other reply excludes.
+FEATURE(MCPHERSON_REPLY, "mcpherson reply", false)
+
 // clang-format on

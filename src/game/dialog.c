@@ -199,6 +199,7 @@ static bool dialog_perform_actions(DialogState* a1, char* a2, int a3);
 static int dialog_parse_second_number(const char* str);
 static bool dialog_build_npc_reply(DialogState* a1, bool a2);
 static bool dialog_search(int dlg, DialogFileEntry* entry);
+static bool dialog_line_matches(int dlg, int num, int iq, int response_val, const char* actions, DialogFileEntry* entry);
 static void dialog_substitute_names(char* dst, char* src, DialogState* a3);
 static bool dialog_build_pc_option(int a1, int a2, DialogState* a3);
 static void dialog_response_val_decode(int response_val, int* type_ptr, int* num_ptr);
@@ -1405,6 +1406,18 @@ void dialog_build_exchange(DialogState* a1, bool randomize)
     }
 }
 
+// These replies are ordinary INT 5 choices for either gender.
+// Match their codes, not their words, and leave modded conditions (including
+// CE parent links) alone. Never rewrite the cached dialogue.
+static bool dialog_reply_matches(int dlg, int num, const char* conditions, int target, const char* actions, DialogFileEntry* reply)
+{
+    return dialog_line_matches(dlg, num, 5, target, actions, reply)
+        && reply->parent == -1
+        && reply->data.gender == -1
+        && reply->conditions != NULL
+        && strcmp(reply->conditions, conditions) == 0;
+}
+
 // Does this entry qualify as a player option right now?
 //
 // Lifted verbatim out of `dialog_collect_pc_options`'s loop so the adjacency
@@ -1438,6 +1451,21 @@ static bool dialog_option_qualifies(DialogState* a1, DialogFileEntry* entry,
         char* save_path;
         map_paths(NULL, &save_path);
         return dialog_check_conditions(a1, rest) && blackroot_guards_dead(save_path);
+    }
+
+    // Dergachev's UAP hotfix #24 (ababe3ee) excludes four races from
+    // McPherson's 21 but requires all four at once for 22. Use the complement
+    // of 21, not a different interpretation of repeated race checks.
+    DialogFileEntry other;
+    DialogFileEntry check;
+    if (entry->num == 22 && a1->script_num == 1510 && a1->status_num == 17
+        && feature_enabled(FEATURE_MCPHERSON_REPLY)
+        && strcmp(gamelib_current_module_name_get(), "Arcanum") == 0
+        && dialog_reply_matches(a1->dlg, 22, "ra 1, ra 7, ra 8, ra 11", 28, "re-10", &check)
+        && dialog_reply_matches(a1->dlg, 21, "ra -1, ra -7, ra -8, ra -11", 28, "re -5", &other)
+        && dialog_line_matches(a1->dlg, 17, 0, 0, "", &check)
+        && dialog_line_matches(a1->dlg, 28, 0, 0, "", &check)) {
+        return !dialog_check_conditions(a1, other.conditions);
     }
 
     return entry->conditions == NULL || dialog_check_conditions(a1, entry->conditions);

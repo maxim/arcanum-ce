@@ -25,6 +25,8 @@
 
 #include "game/ai.h"
 #include "game/dialog.h"
+#include "game/feature.h"
+#include "game/gamelib.h"
 #include "game/obj.h"
 #include "game/stat.h"
 
@@ -488,8 +490,75 @@ TEST(a_high_byte_is_not_the_end_of_dialogue)
     CHECK_STR(first_option, "A\xff!");
 }
 
+// The Arcanum reply repairs change eligibility, not the cached dialogue.
+// Try both settings on the same parse. Only the line codes are real.
+static int single_reply(DialogState* state)
+{
+    int out[5];
+    int count = dialog_collect_pc_options(state, out);
+    CHECK(count <= 1);
+    return count == 1 ? out[0] : 0;
+}
+
+static void check_reply(const char* body, int script, int node, int race, FeatureId feature, int on, int off)
+{
+    DialogState state = { 0 };
+    char module[TIG_MAX_PATH];
+
+    CHECK(obj_harness_init());
+    dlg_write(body);
+    bool loaded = dialog_load(dlg_path, &state.dlg);
+    dlg_remove();
+    CHECK(loaded);
+    if (!loaded) {
+        return;
+    }
+
+    state.script_num = script;
+    state.status_num = node;
+    state.pc_obj = obj_harness_create_proto(OBJ_TYPE_PC);
+    obj_arrayfield_int32_set(state.pc_obj, OBJ_F_CRITTER_STAT_BASE_IDX, STAT_INTELLIGENCE, 5);
+    obj_arrayfield_int32_set(state.pc_obj, OBJ_F_CRITTER_STAT_BASE_IDX, STAT_RACE, race);
+    feature_override(feature, true);
+    CHECK_INT(single_reply(&state), on);
+    snprintf(module, sizeof(module), "%s", gamelib_current_module_name_get());
+    gamelib_current_mode_name_set("Vormantown");
+    CHECK_INT(single_reply(&state), off);
+    gamelib_current_mode_name_set(module);
+    state.script_num++;
+    CHECK_INT(single_reply(&state), off);
+    state.script_num--;
+    feature_override(feature, false);
+    CHECK_INT(single_reply(&state), off);
+    feature_override(feature, true);
+    obj_arrayfield_int32_set(state.pc_obj, OBJ_F_CRITTER_STAT_BASE_IDX, STAT_INTELLIGENCE, 4);
+    CHECK_INT(single_reply(&state), 0);
+    feature_clear_overrides();
+    obj_harness_destroy(state.pc_obj);
+    dialog_unload(state.dlg);
+}
+
+#define MCPHERSON(exclusions, action)                             \
+    "{17}{a}{b}{}{}{}{}\r\n"                                     \
+    "{21}{a}{}{5}{" exclusions "}{28}{re -5}\r\n"                \
+    "{22}{a}{}{5}{ra 1, ra 7, ra 8, ra 11}{28}{" action "}\r\n" \
+    "{28}{a}{b}{}{}{}{}\r\n"
+
+TEST(mcpherson_offers_one_of_two_replies_to_each_race)
+{
+    const char* hotfix = MCPHERSON("ra -1, ra -7, ra -8, ra -11", "re-10");
+    CHECK(!feature_default(FEATURE_MCPHERSON_REPLY));
+    for (int race = 0; race < RACE_COUNT; race++) {
+        bool excluded = race == RACE_HUMAN || race == RACE_HALF_ORC || race == RACE_HALF_OGRE || race == RACE_ORC;
+        check_reply(hotfix, 1510, 17, race, FEATURE_MCPHERSON_REPLY, excluded ? 22 : 21, excluded ? 0 : 21);
+    }
+    check_reply(MCPHERSON("ra -1", "re-10"), 1510, 17, RACE_HUMAN, FEATURE_MCPHERSON_REPLY, 0, 0);
+    check_reply(MCPHERSON("ra -1, ra -7, ra -8, ra -11", "re-1"), 1510, 17, RACE_HUMAN, FEATURE_MCPHERSON_REPLY, 0, 0);
+}
+
 void test_dialog_options_suite(void)
 {
+    RUN(mcpherson_offers_one_of_two_replies_to_each_race);
     RUN(a_high_byte_is_not_the_end_of_dialogue);
     RUN(expanded_player_name_stays_in_its_option);
     RUN(the_first_of_twelve_dialogue_files_is_still_parsed);
