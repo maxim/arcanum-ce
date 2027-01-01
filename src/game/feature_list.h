@@ -350,4 +350,13 @@ FEATURE(BODY_SPELL_TURN_END, "body spell turn end", false)
 // Optional balance rule. Applies when loading spells, before combat modifiers.
 FEATURE(HARM_LIMIT, "harm limit", false)
 
+// Optional AI rule, read by `item_weapon_aoe_radius` (0x466230). Before an NPC
+// throws a grenade, the original checks for the thrower and its friends within
+// the blast, but its test for the grenade's spell is the wrong way around:
+// the AI sees a radius of 0 for real grenades. Use the spell's radius instead.
+// Keep the friend check and damage rules intact, so a follower can still
+// pass up a throw that would spare the party. Based on javicacheiro's
+// arcanum-ce fd42e599.
+FEATURE(GRENADE_CAUTION, "grenade caution", false)
+
 // clang-format on

@@ -161,6 +161,7 @@ target_sources(arcanum-tests PRIVATE
     "test_video.c"
     "test_quantity_prompt.c"
     "test_item_ui.c"
+    "test_grenade_caution.c"
 )
 
 # The CE half of the emulation differential. Driven by
@@ -764,6 +765,8 @@ set(AI_TEST_STATICS
     ai_in_fight
     # test_compare_fixes: leaving by a locked door (porting bug #383).
     ai_is_indoor_to_outdoor_transition
+    # test_grenade_caution: whether an NPC throws.
+    ai_use_grenade
 )
 set(AI_TEST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/ai_globalized.o")
 set(_ai_globalize_args "")
@@ -957,7 +960,7 @@ add_dependencies(arcanum-tests arcanum-script-test-obj)
 # `proto.c` (card FC1 phase 4). `proto_parse_field` (0x49BB70) is `static`;
 # `test_proto.c` pins its Spell Flag case (porting bug #283), the line the
 # elementals' stats in `rules\monster.txt` depend on.
-# `test_item_ui.c` uses the stock item prototypes rather than copied flags.
+# `test_item_ui.c` and `test_grenade_caution.c` use the stock item prototypes rather than copied flags.
 set(PROTO_TEST_STATICS
     proto_init_properties
     proto_parse_field
@@ -1323,6 +1326,10 @@ target_link_options(arcanum-tests PRIVATE
     # test_item_ui: observe the handoff to item use or movement.
     "-Wl,--wrap=item_use_on_obj"
     "-Wl,--wrap=anim_goal_use_item_on_obj"
+    # test_grenade_caution: critters near the target, a clear line, the throw.
+    "-Wl,--wrap=object_list_rect"
+    "-Wl,--wrap=path_make_straight"
+    "-Wl,--wrap=anim_goal_throw_item"
     # test_quantity_prompt and test_item_ui: change modes without drawing a window.
     "-Wl,--wrap=intgame_mode_get"
     "-Wl,--wrap=intgame_mode_set"

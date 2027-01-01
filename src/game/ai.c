@@ -176,7 +176,7 @@ static bool ai_heal_choosing;
 static void ai_restorative_note_used(int64_t obj, int64_t item_obj);
 static void ai_restorative_forget(int64_t obj);
 static bool ai_memo_entry_free(int64_t obj);
-static bool ai_use_grenade(Ai* ai, int64_t a2);
+static bool ai_use_grenade(int64_t thrower, int64_t target, int64_t distance);
 static bool ai_waypoints_process(int64_t obj, bool a2);
 static bool ai_is_day(void);
 static bool ai_standpoints_process(int64_t obj, bool a2);
@@ -4479,7 +4479,7 @@ void ai_action_perform_combat(Ai* ai)
         // it straight after setting the flags (0x4AC768 `call 0x4AC7B0`); CE
         // waited for the next AI pass, which in turn-based is the next turn.
         ai_action_perform_baking_off(ai);
-    } else if (ai_use_grenade(ai, distance)) {
+    } else if (ai_use_grenade(ai->obj, ai->danger_source, distance)) {
         ai_observe_decision(ai, "grenade");
     } else {
         // CE (reload prototype session 4): an empty gun under `firearm
@@ -4577,7 +4577,7 @@ void ai_action_perform_baking_off(Ai* ai)
 }
 
 // 0x4AC910
-bool ai_use_grenade(Ai* ai, int64_t distance)
+bool ai_use_grenade(int64_t thrower, int64_t target, int64_t distance)
 {
     ObjectNpcFlags npc_flags;
     int64_t grenade_obj;
@@ -4587,7 +4587,7 @@ bool ai_use_grenade(Ai* ai, int64_t distance)
     ObjectList objects;
     ObjectNode* node;
 
-    npc_flags = obj_field_int32_get(ai->obj, OBJ_F_NPC_FLAGS);
+    npc_flags = obj_field_int32_get(thrower, OBJ_F_NPC_FLAGS);
     if ((npc_flags & ONF_CHECK_GRENADE) == 0) {
         return false;
     }
@@ -4597,13 +4597,13 @@ bool ai_use_grenade(Ai* ai, int64_t distance)
     }
 
     npc_flags &= ~ONF_CHECK_GRENADE;
-    obj_field_int32_set(ai->obj, OBJ_F_NPC_FLAGS, npc_flags);
+    obj_field_int32_set(thrower, OBJ_F_NPC_FLAGS, npc_flags);
 
-    if (basic_skill_points_get(ai->obj, BASIC_SKILL_THROWING) == 0) {
+    if (basic_skill_points_get(thrower, BASIC_SKILL_THROWING) == 0) {
         return false;
     }
 
-    grenade_obj = item_find_first_generic(ai->obj, OGF_IS_GRENADE);
+    grenade_obj = item_find_first_generic(thrower, OGF_IS_GRENADE);
     if (grenade_obj == OBJ_HANDLE_NULL) {
         return false;
     }
@@ -4613,22 +4613,22 @@ bool ai_use_grenade(Ai* ai, int64_t distance)
         return false;
     }
 
-    loc = obj_field_int64_get(ai->danger_source, OBJ_F_LOCATION);
-    ai_line_of_fire_cost(ai->obj, loc, &block_obj);
+    loc = obj_field_int64_get(target, OBJ_F_LOCATION);
+    ai_line_of_fire_cost(thrower, loc, &block_obj);
     if (block_obj != 0) {
         return false;
     }
 
     // CE (`grenade blasts`, DB-2; zsogg, 2026-10-27): a blast hurts the
     // party too, so a follower counts the player it protects as well.
-    ai_objects_in_radius(ai->danger_source,
+    ai_objects_in_radius(target,
         radius,
         &objects,
         feature_enabled(FEATURE_GRENADE_BLASTS) ? OBJ_TM_NPC | OBJ_TM_PC : OBJ_TM_NPC);
     node = objects.head;
     while (node != NULL) {
         if (!critter_is_dead(node->obj)
-            && ai_check_protect(ai->obj, node->obj) != AI_PROTECT_NO) {
+            && ai_check_protect(thrower, node->obj) != AI_PROTECT_NO) {
             break;
         }
         node = node->next;
@@ -4639,8 +4639,8 @@ bool ai_use_grenade(Ai* ai, int64_t distance)
         return false;
     }
 
-    loc = obj_field_int64_get(ai->danger_source, OBJ_F_LOCATION);
-    anim_goal_throw_item(ai->obj, grenade_obj, loc);
+    loc = obj_field_int64_get(target, OBJ_F_LOCATION);
+    anim_goal_throw_item(thrower, grenade_obj, loc);
 
     return true;
 }
