@@ -1804,7 +1804,10 @@ void mainmenu_ui_roundtrip_run(void)
             mainmenu_ui_roundtrip_frames);
         for (frame = 0; frame < mainmenu_ui_roundtrip_frames; frame++) {
             tig_ping();
-            gamelib_ping();
+            if (!gamelib_ping()) {
+                tig_debug_printf("ROUNDTRIP FAIL: no next map\n");
+                exit(26);
+            }
         }
     }
 
@@ -2333,7 +2336,10 @@ bool mainmenu_ui_handle(void)
         tig_ping();
         tig_timer_now(&timestamp);
         timeevent_ping(timestamp);
-        gamelib_ping();
+        if (!gamelib_ping()) {
+            mainmenu_ui_leave_lost_world();
+            continue;
+        }
         iso_redraw();
         tig_window_display();
 
@@ -6507,6 +6513,21 @@ bool mainmenu_ui_return_to_mainmenu(tig_button_handle_t button_handle)
     mainmenu_ui_reset();
 
     return true;
+}
+
+// CE: after `gamelib_ping` has lost the player between two maps. The in-game
+// menu would offer to save a world without them. Here they can load a game.
+void mainmenu_ui_leave_lost_world(void)
+{
+    // Most journeys fade out first, and nobody has faded in again.
+    FadeData fade_data = { 0 };
+    fade_data.flags = FADE_IN;
+    gfade_run(&fade_data);
+
+    mainmenu_ui_return_to_mainmenu(TIG_BUTTON_HANDLE_INVALID);
+    if (gameuilib_wants_mainmenu()) {
+        mainmenu_ui_start(MM_TYPE_DEFAULT);
+    }
 }
 
 // 0x5493C0

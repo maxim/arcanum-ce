@@ -128,6 +128,7 @@ void mainmenu_ui_create_window(void);
 void mainmenu_ui_create_window_func(bool should_display);
 bool mainmenu_ui_process_callback(TimeEvent* timeevent);
 bool mainmenu_ui_return_to_mainmenu(tig_button_handle_t button_handle);
+void mainmenu_ui_leave_lost_world(void);
 void mainmenu_ui_textedit_focus(char* buffer, int size);
 char* mainmenu_ui_textedit_focused_buffer(void);
 void mainmenu_ui_exit_game(void);

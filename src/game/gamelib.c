@@ -554,7 +554,7 @@ void gamelib_exit(void)
 }
 
 // 0x402580
-void gamelib_ping(void)
+bool gamelib_ping(void)
 {
     int index;
 
@@ -563,8 +563,17 @@ void gamelib_ping(void)
     for (index = 0; index < MODULE_COUNT; index++) {
         if (gamelib_modules[index].ping_func != NULL) {
             gamelib_modules[index].ping_func(gamelib_ping_time);
+
+            // CE: nothing after this can do without a map and a player.
+            // From adraenor, Renaissance 6c5779c1.
+            if (teleport_has_lost_pc()) {
+                tig_debug_printf("gamelib_ping: the player couldn't enter the next map\n");
+                return false;
+            }
         }
     }
+
+    return true;
 }
 
 // 0x4025C0

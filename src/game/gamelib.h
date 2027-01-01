@@ -98,7 +98,8 @@ extern TigVideoBuffer* gamelib_scratch_video_buffer;
 bool gamelib_init(GameInitInfo* init_info);
 void gamelib_reset(void);
 void gamelib_exit(void);
-void gamelib_ping(void);
+// False if a transfer has lost the player. Go back to the main menu then.
+bool gamelib_ping(void);
 void gamelib_resize(GameResizeInfo* resize_info);
 void gamelib_default_module_name_set(const char* name);
 const char* gamelib_default_module_name_get(void);

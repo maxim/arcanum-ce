@@ -711,7 +711,9 @@ bool map_open(const char* base_path, const char* save_path, bool a3)
     tig_timer_now(&timestamp);
     if (!map_load_mobile(base_path, save_path)) {
         tig_debug_println("Error reading mobile objects");
-        map_close();
+        // The old map is already closed, so map_close() does nothing. Don't
+        // leave half a map's objects for the menu or the next load.
+        map_clear_objects();
         return false;
     }
     duration = tig_timer_elapsed(timestamp);
@@ -722,12 +724,7 @@ bool map_open(const char* base_path, const char* save_path, bool a3)
     if (!map_editor) {
         if (!map_load_dynamic(save_path)) {
             tig_debug_println("Error reading dynamic mobile objects\n");
-            // The old map is already closed. A failed save load must not
-            // leave its partially restored objects for the menu or next load.
-            if (gamelib_in_load()) {
-                map_clear_objects();
-            }
-            map_close();
+            map_clear_objects();
             return false;
         }
     }
@@ -762,7 +759,7 @@ bool map_open(const char* base_path, const char* save_path, bool a3)
 
         if (!terrain_open(map_base_path, map_save_path)) {
             tig_debug_println("Error: terrain_open failed even after creating a new terrain");
-            map_close();
+            map_clear_objects();
             return false;
         }
     }
@@ -781,7 +778,7 @@ bool map_open(const char* base_path, const char* save_path, bool a3)
 
         if (!jumppoint_open(map_base_path, map_save_path)) {
             tig_debug_println("Error: jumppoint_open failed even after creating a new file");
-            map_close();
+            map_clear_objects();
             return false;
         }
     }

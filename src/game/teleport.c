@@ -73,6 +73,9 @@ static TeleportObjectNode* teleport_free_head;
 // 0x6018BC
 static bool teleport_is_teleporting_pc;
 
+// The player has left the old map and hasn't arrived on the new one.
+static bool teleport_is_between_maps;
+
 // 0x4D32D0
 bool teleport_init(GameInitInfo* init_info)
 {
@@ -88,6 +91,7 @@ void teleport_reset(void)
 {
     teleport_clear();
     teleport_pending = false;
+    teleport_is_between_maps = false;
 }
 
 // 0x4D3320
@@ -103,7 +107,11 @@ void teleport_ping(tig_timestamp_t timestamp)
 
     if (teleport_pending) {
         teleport_processing = true;
-        teleport_process(&current_teleport_data);
+        if (!teleport_process(&current_teleport_data)) {
+            // CE: the next transfer would move what's left on the list.
+            teleport_obj_nodes_destroy();
+            teleport_is_teleporting_pc = false;
+        }
         teleport_processing = false;
 
         teleport_pending = false;
@@ -113,6 +121,13 @@ void teleport_ping(tig_timestamp_t timestamp)
             gamelib_renderlock_release();
         }
     }
+}
+
+// CE: whether the last ping lost the player between two maps. There is no world
+// to go on with then, and only a reset or another game gets out of it.
+bool teleport_has_lost_pc(void)
+{
+    return teleport_is_between_maps;
 }
 
 // 0x4D3380
@@ -250,6 +265,12 @@ bool teleport_process(TeleportData* teleport_data)
 
             location_origin_set(teleport_data->loc);
             player_pc_obj_relookup();
+
+            // The map may have opened without them.
+            if (player_get_local_pc_obj() == OBJ_HANDLE_NULL) {
+                return false;
+            }
+            teleport_is_between_maps = false;
         }
 
         if (oid.type != OID_TYPE_NULL) {
@@ -430,6 +451,7 @@ bool teleport_run(TeleportData* teleport_data)
     unsigned int flags;
     char path[TIG_MAX_PATH];
     TigFile* stream;
+    bool written = true;
 
     curr_map = map_current_map();
     if (curr_map != teleport_data->map) {
@@ -450,6 +472,7 @@ bool teleport_run(TeleportData* teleport_data)
         strcat(dst_map_path, dst_map_name);
         tig_file_mkdir_ex(dst_map_path);
 
+        teleport_is_between_maps = teleport_is_teleporting_pc;
         node = teleport_obj_node_head;
         while (node != NULL) {
             teleport_obj_move_map(node->obj);
@@ -473,15 +496,24 @@ bool teleport_run(TeleportData* teleport_data)
             snprintf(path, sizeof(path), "%s\\mobile.mdy", dst_map_path);
             stream = tig_file_fopen(path, "ab");
             if (stream == NULL) {
-                return false;
+                written = false;
+                break;
             }
 
             if (!obj_write(stream, node->obj)) {
-                // NOTE: Verified against 0x4CD3F5-0x4CD3F7 - original returns false on obj_write failure without fclose; transcription faithful.
-                return false;
+                // CE: the original (0x4CD3F5) leaves the file open.
+                tig_file_fclose(stream);
+                written = false;
+                break;
             }
 
-            tig_file_fclose(stream);
+            // CE: a full disk may not show until now. The player can't go on
+            // without themselves, but without somebody else they can, as in
+            // the original.
+            if (tig_file_fclose(stream) != 0 && teleport_is_teleporting_pc) {
+                written = false;
+                break;
+            }
             // FIX (porting bug #292): the source map's copy keeps the flags it
             // had, now destroyed and extinct (0x4d3c5b keeps them in edi,
             // only the written copy gets 0x40002000 at 0x4d3c62, 0x4d3d09 or
@@ -493,6 +525,8 @@ bool teleport_run(TeleportData* teleport_data)
             node = node->next;
         }
 
+        // CE: after a failure too, or the next check of all objects finds
+        // these broken and asks to quit.
         node = teleport_obj_node_head;
         while (node != NULL) {
             obj_load_postprocess(node->obj);
@@ -500,7 +534,7 @@ bool teleport_run(TeleportData* teleport_data)
         }
 
         teleport_obj_nodes_destroy();
-        return true;
+        return written;
     }
 
     node = teleport_obj_node_head;

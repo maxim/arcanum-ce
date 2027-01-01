@@ -99,6 +99,8 @@ static int harness_frames_run;
 // CE: `-runframes` ends the run on the player's death with this exit code and
 // no save; 1 is taken by observatory's unresolved-replay failure.
 #define HARNESS_EXIT_PLAYER_DIED 3
+// CE: the same when the next map can't be opened.
+#define HARNESS_EXIT_PLAYER_LOST 4
 static int harness_exit_code = EXIT_SUCCESS;
 
 // CE (card O2): `-untildone[=N]` ends the run when the work is done instead of
@@ -768,6 +770,21 @@ int main(int argc, char** argv)
     return harness_exit_code;
 }
 
+// CE: after `gamelib_ping` has lost the player between two maps. False ends the
+// game: the main menu would keep an automated run from ever ending.
+static bool leave_lost_world(void)
+{
+    if (harness_run_frames > 0 || harness_until_done) {
+        tig_debug_printf("Harness: no next map at frame %d, exiting without a save\n",
+            harness_frames_run);
+        harness_exit_code = HARNESS_EXIT_PLAYER_LOST;
+        return false;
+    }
+
+    mainmenu_ui_leave_lost_world();
+    return mainmenu_ui_handle();
+}
+
 // 0x401560
 void main_loop(void)
 {
@@ -827,7 +844,12 @@ void main_loop(void)
         }
 
         tig_ping();
-        gamelib_ping();
+        if (!gamelib_ping()) {
+            if (!leave_lost_world()) {
+                return;
+            }
+            continue;
+        }
         iso_redraw();
         tig_window_display();
 
@@ -982,7 +1004,12 @@ void main_loop(void)
                             if (wmap_ui_is_created()) {
                                 wmap_ui_close();
                                 tig_ping();
-                                gamelib_ping();
+                                if (!gamelib_ping()) {
+                                    if (!leave_lost_world()) {
+                                        return;
+                                    }
+                                    break;
+                                }
                                 iso_redraw();
                                 tig_window_display();
                             }

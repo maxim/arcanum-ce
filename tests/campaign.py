@@ -124,6 +124,49 @@ def interrupted_item(root, command):
     print('partial item refused without replacing save OK', flush=True)
 
 
+def lost_map(root, engine):
+    # Travel to a map whose objects can't be read. The player has left the old
+    # map by then. This used to go on with no world and offer to save it.
+    def cache_name(name):
+        # map_obfuscate_name: not quite ROT13, then reversed.
+        def shift(c):
+            if not c.isascii() or not c.isalpha():
+                return c
+            n = ord(c) + 13
+            return chr(n - 24 if n > ord('Z' if c.isupper() else 'z') else n)
+        return ''.join(map(shift, name))[::-1]
+
+    saves = root / SAVES
+    command = [engine, '-nosound', '-autoload:SlotAuto', '-runframes=60']
+    script = root / 'travel.txt'
+    script.write_text('0 now teleport 5011 104 92\n')
+    # TIG ignores case on Linux too.
+    cache, = [p for p in (root / MODULE / 'maps').iterdir() if p.name.lower() == cache_name('Bates Mansion Lev 1').lower()]
+    good = cache.read_bytes()
+    before = {p: p.read_bytes() for p in saves.glob('SlotAuto*')}
+    try:
+        cache.write_bytes(good[:16] + b'\xff' * 64)  # the module's ID, then no object
+        result = subprocess.run([*command, f'-replay={script}'], cwd=root, timeout=60, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, encoding='latin1')
+        check('Error reading mobile objects' in result.stdout, 'The map opened anyway: ' + result.stdout[-900:])
+        check('when the map is not valid' not in result.stdout, 'The game went on without a map')
+        check(result.returncode == 4 and 'Harness: no next map' in result.stdout, result.stdout[-900:])
+        check(before == {p: p.read_bytes() for p in saves.glob('SlotAuto*')}, 'Saved without a player')
+    finally:
+        cache.write_bytes(good)
+    # Cut off before the ID, the file is made again. The game didn't even start with that.
+    for data in good, good[:7]:
+        for path, old in before.items():
+            path.write_bytes(old)  # the run before ended in the mansion
+        cache.write_bytes(data)
+        output = run([*command, f'-replay={script}'], cwd=root)
+        check('Loading Map: maps\\Bates Mansion Lev 1' in output, output[-900:])
+        check('gamelib_save(): Save Complete.' in output, output[-900:])
+        check(len(cache.read_bytes()) == len(good), 'The map cache was not made again')
+    script.unlink()
+    print('unreadable next map ends the game without a save OK', flush=True)
+
+
 def controls(root, engine):
     # No desktop config, and both older engines have files here. The raw
     # executable must not fall back to retail settings or import any slots.
@@ -200,6 +243,7 @@ def main():
                 run(command, refusal='already open')
                 os.close(lock)
                 interrupted_item(root, command)
+                lost_map(root, engine)
                 controls(root, engine)
             if profile == 'campaign':
                 command = [LAUNCH, profile, root, 'play', engine]
