@@ -1343,6 +1343,7 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=light_level_at"
     "-Wl,--wrap=object_flags_set"
     "-Wl,--wrap=anim_goal_projectile"
+    "-Wl,--wrap=object_calc_traversal_cost"
     # test_quantity_prompt and test_item_ui: change modes without drawing a window.
     "-Wl,--wrap=intgame_mode_get"
     "-Wl,--wrap=intgame_mode_set"

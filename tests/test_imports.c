@@ -842,6 +842,68 @@ bool test_trap_tile(int64_t loc, ObjectList* list)
     return true;
 }
 
+// Observe the map query without loading a sector. The projectile still
+// occupies the tile it is leaving; the animation supplies the next one.
+static int64_t arrow;
+static int cover_checks;
+
+int __real_object_calc_traversal_cost(int64_t obj, int64_t loc, int rot, unsigned int flags,
+    int64_t* block, int* type, bool* window);
+int __wrap_object_calc_traversal_cost(int64_t obj, int64_t loc, int rot, unsigned int flags,
+    int64_t* block, int* type, bool* window)
+{
+    if (!arrow || obj != arrow) {
+        return __real_object_calc_traversal_cost(obj, loc, rot, flags, block, type, window);
+    }
+    cover_checks++;
+    CHECK_INT(loc, obj_field_int64_get(arrow, OBJ_F_LOCATION));
+    CHECK_INT(rot, location_rot(tile, location_make(106, 100)));
+    CHECK_INT(flags, OBJ_TRAVERSAL_PORTAL_BLOCKS | OBJ_TRAVERSAL_IGNORE_CRITTERS | OBJ_TRAVERSAL_PROJECTILE);
+    *block = OBJ_HANDLE_NULL;
+    return 0;
+}
+
+TEST(a_missed_arrow_checks_cover_from_its_current_tile)
+{
+    unsigned int saved_seed = random_state_get();
+    int64_t target = living(OBJ_TYPE_NPC);
+    int64_t bow = obj_harness_create_proto(OBJ_TYPE_WEAPON);
+    int64_t aim = location_make(104, 100);
+    actor = living(OBJ_TYPE_PC);
+    standing = living(OBJ_TYPE_NPC);
+    tile = location_make(105, 100);
+    arrow = obj_harness_create_proto(OBJ_TYPE_PROJECTILE);
+    proto_init_properties(bow, BP_BOW);
+    obj_field_handle_set(arrow, OBJ_F_PROJECTILE_PARENT_WEAPON, bow);
+    obj_field_int32_set(arrow, OBJ_F_PROJECTILE_FLAGS_COMBAT, CF_RANGED);
+
+    // A living bystander one tile beyond the target gets the usual
+    // one-in-three roll. Seed 1 rolls 2, so the arrow continues.
+    random_seed(1);
+    CHECK_INT(random_between(1, 3), 2);
+    unsigned int after_roll = random_state_get();
+    random_seed(1);
+    cover_checks = 0;
+    test_obj_find_move_off = true;
+    obj_field_int64_set(arrow, OBJ_F_LOCATION, aim);
+    combat_projectile_arrive(actor, target, aim, arrow, 4, tile, OBJ_HANDLE_NULL);
+    CHECK_INT(cover_checks, 0);
+    obj_field_int64_set(arrow, OBJ_F_LOCATION, tile);
+    combat_projectile_arrive(actor, target, aim, arrow, 5, location_make(106, 100), OBJ_HANDLE_NULL);
+    CHECK_INT(cover_checks, 1);
+    CHECK_INT(random_state_get(), after_roll);
+    test_obj_find_move_off = false;
+
+    obj_harness_destroy(arrow);
+    arrow = OBJ_HANDLE_NULL;
+    obj_harness_destroy(bow);
+    obj_harness_destroy(target);
+    obj_harness_destroy(standing);
+    obj_harness_destroy(actor);
+    actor = standing = OBJ_HANDLE_NULL;
+    random_seed(saved_seed);
+}
+
 TEST(the_party_stops_before_a_known_trap_even_on_a_fallback_path)
 {
     int64_t x, y;
@@ -1181,6 +1243,7 @@ void test_imports_suite(void)
     RUN(explicit_throw_commands_do_not_need_wielded_targeting);
     RUN(a_wielded_throw_commits_aim_independently_of_targeting);
     RUN(a_missed_dagger_scatters_but_still_costs_ap);
+    RUN(a_missed_arrow_checks_cover_from_its_current_tile);
     RUN(an_unaffordable_attack_leaves_the_dagger_equipped);
     RUN(only_restored_wielded_throws_recheck_payment_at_release);
     RUN(a_concurrent_overlay_does_not_hide_a_throw_from_the_next_click);

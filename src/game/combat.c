@@ -946,8 +946,10 @@ bool combat_projectile_arrive(int64_t attacker_obj, int64_t target_obj, int64_t 
         }
     } else {
         if ((proj_flags & 0x20) != 0) {
+            // Retail (0x4B2C05) checks the edge from the projectile's
+            // current tile, before the animation moves it to cur_loc.
             object_calc_traversal_cost(proj_obj,
-                proj_obj,
+                proj_loc,
                 location_rot(proj_loc, cur_loc),
                 OBJ_TRAVERSAL_PORTAL_BLOCKS | OBJ_TRAVERSAL_IGNORE_CRITTERS | OBJ_TRAVERSAL_PROJECTILE,
                 &block_obj,
