@@ -94,6 +94,56 @@ esac
             (root / 'modules/Arcanum.PATCH0').unlink()
             self.cli(profile, root, 'play', self.engine, refusal='Archive list changed')
 
+    def test_layers_do_not_choose_data_or_extras(self):
+        self.add_kit()
+        restored = {'grenade caution'}
+        enhanced = restored | {'harm limit', 'follower healing', 'follower casting', 'simultaneous npc turns'}
+        for profile, base in [('stock', STOCK), ('uap', UAP)]:
+            levels = {'uap level cap 100'} if profile == 'uap' else set()
+            for preset, extra in [('original', set()), ('restored', restored), ('enhanced', enhanced | levels)]:
+                root = self.create(profile, f'{profile}-{preset}', base | extra, '--preset', preset)
+                self.assertFalse((root / 'ArcanumXRaces.dat').exists())
+                self.assertFalse((root / 'ce-mods').exists())
+            self.create(profile, f'{profile}-custom', base | {'harm limit'},
+                        '--preset', 'custom', '--enable', 'harm-limit')
+            self.create(profile, f'{profile}-no-ai', base | (enhanced - restored) | levels,
+                        '--preset', 'enhanced', '--disable', 'grenade-caution')
+        self.create('campaign', 'plus', CAMPAIGN | restored, '--enable', 'grenade-caution')
+
+    def test_preset_is_frozen_at_creation(self):
+        root = self.create('stock', 'frozen', STOCK | {'grenade caution', 'combat music shuffle'},
+                           '--preset', 'restored', '--enable', 'music-shuffle')
+        self.assertEqual(json.loads((root / 'desktop-choices.json').read_text()),
+                         {'enable': ['grenade-caution', 'music-shuffle'], 'disable': []})
+        launcher = runpy.run_path(str(LAUNCH))
+        launcher['PRESETS']['restored'] += ('harm-limit',)
+        loaded = launcher['Campaign'].load('stock', root)
+        self.assertNotIn('harm limit', loaded.rules)
+        self.assertIn('grenade caution', loaded.rules)
+        command = ['stock', root, 'play', self.engine]
+        self.cli(*command, '--preset', 'original', refusal='Unsupported campaign argument')
+        before = self.engine.read_text()
+        self.engine.write_text(before.replace('grenade caution', 'another feature'))
+        self.cli(*command, refusal='Engine missing required profile features')
+        self.engine.write_text(before)
+        config = root / CONFIG
+        config.write_text(config.read_text().replace('grenade caution=1', 'grenade caution=0'))
+        self.cli(*command, refusal='Profile setting changed')
+
+    def test_invalid_presets(self):
+        root = self.work / 'invalid'
+        for options, error in [('--preset foo', 'invalid choice'),
+                               ('--preset original --preset enhanced', 'one preset'),
+                               ('--preset restored --enable grenade-caution', 'Repeated'),
+                               ('--preset enhanced --disable harm-limit --enable harm-limit', 'conflicting'),
+                               ('--preset enhanced --disable harm-limit --disable harm-limit', 'Repeated'),
+                               ('--preset restored --disable harm-limit', 'not enabled'),
+                               ('--preset enhanced --enable level-cap-100', 'requires uap')]:
+            self.cli('stock', root, 'create', self.kit, *options.split(), refusal=error)
+            self.assertFalse(root.exists())
+        self.cli('campaign', root, 'create', self.kit, '--preset', 'restored', refusal='legacy rules')
+        self.assertFalse(root.exists())
+
     def test_original_files_only(self):
         for name, key in OPTIONS.items():
             root = self.create('stock', name, STOCK | {key}, '--enable', name)

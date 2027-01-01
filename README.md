@@ -9,7 +9,7 @@ A desktop engine for *Arcanum: Of Steamworks and Magick Obscura*. This is a **mo
 - Recover an interrupted save as a complete slot. Don't overwrite another slot just because there's a gap in the numbering. Return to the list after a damaged save.
 - Let a fight finish when a door is waiting to close. Walk into range before using a salve. Keep ingredients when crafting fails. Don't duplicate a stack when the inventory changes during a quantity prompt.
 - Fix mistakes in the reimplementation and bugs in the original game. For example, visiting a shop no longer postpones its restock. **Stock means original data with engine fixes**, not a bug-for-bug replica.
-- Choose balance changes separately when starting a campaign. On original data they're all off by default. This fork does not include the separate Combat Rebalance mod pack.
+- Choose [inferred fixes and gameplay changes](#optional-rules) separately when starting a campaign. Both are off by default on original data. This fork does not include the separate Combat Rebalance mod pack.
 
 ## Build
 
@@ -57,10 +57,30 @@ tools/campaign stock "$HOME/Games/Arcanum-second-run" play "$PWD/build/arcanum-c
 
 ### Optional rules
 
-Repeat `--enable NAME` or `--disable NAME` at **creation**. `tools/campaign --help` lists the choices. Use the same profile and directory to play. Pick new rules in a new directory, not halfway through a save.
+Choose your **data** first (`stock` or `uap`), then your **rules**. These are three layers: engine fixes consistent with the shipped game, fixes based on what the developers likely intended, and deliberate changes to how the game plays. The last two are independent opt-ins.
+
+| `--preset` | What you get on top of your data |
+|---|---|
+| `original` (default) | Engine fixes only. |
+| `restored` | Original plus inferred fixes. So far, that's grenade caution. |
+| `enhanced` | Restored plus a weaker Harm, more selective follower healing and casting, simultaneous NPC turns and, **only with UAP**, a level cap of 100. |
+| `custom` | Start with Original and choose individual rules. |
+
+```sh
+# Restore the grenade check without rebalancing combat.
+tools/campaign stock "$HOME/Games/Arcanum-restored" create "$game" --preset restored
+# Take the recommended gameplay changes but keep the original grenade decisions.
+tools/campaign stock "$HOME/Games/Arcanum-enhanced" create "$game" \
+  --preset enhanced --disable grenade-caution
+```
+
+Repeat `--enable NAME` or `--disable NAME` to adjust a preset at **creation**. Music, extra races and the dialogue bundle are separate choices. The launcher saves the exact selection, not a reference to future versions of a preset. Use the same data profile and directory to `play` without repeating the flags. Pick new rules in a new directory, not halfway through a save. `tools/campaign --help` lists the choices.
+
+**Why is grenade caution optional?** The original game checks whether the thrower or a friend is too close, but gets a radius of zero for real grenades. We think the check was meant to use the spell's blast radius. With [this correction](https://github.com/javicacheiro/arcanum-ce/commit/fd42e59938f212b394ad00dd69c1fd5bfad9d48d) adapted from javicacheiro, an enemy may attack normally rather than hit an ally with a grenade. It changes neither damage nor friendly fire. A follower can also pass up a harmless throw near another follower. This is an inference, not a claim about how the game shipped.
 
 | Choice | Effect |
 |---|---|
+| `grenade-caution` | Use the grenade's actual radius in the NPC safety check. |
 | `harm-limit` | Limit Harm's initial damage roll to 30 instead of 40, before modifiers. |
 | `simultaneous-turns` | Allow NPCs outside your party to act together in turn-based combat. |
 | `follower-healing` | Prioritize injured allies and avoid ineffective heals. |
@@ -72,10 +92,10 @@ Repeat `--enable NAME` or `--disable NAME` at **creation**. `tools/campaign --he
 
 ### Optional patched data
 
-`stock` needs only the original game. The other two presets are for an **already assembled** Unofficial Arcanum Patch (UAP) 2.0.2 kit. Point `create` at that kit instead of the original installation. A UAP installer by itself isn't a kit. See the [archive, hotfix and bundle lists](tools/campaign). Missing files stop setup before the game starts.
+`stock` needs only the original game. The other two profiles are for an **already assembled** Unofficial Arcanum Patch (UAP) 2.0.2 kit. Point `create` at that kit instead of the original installation. A UAP installer by itself isn't a kit. See the [archive, hotfix and bundle lists](tools/campaign). Missing files stop setup before the game starts.
 
 - `uap` adds UAP compatibility, the patch archives and hotfixes, but no optional choices by default. UAP itself changes some rules, including throwing costs and unspent character points.
-- `campaign` adds all eight choices above, including the race archive and two Combat bundles. It starts on Hard in turn-based mode with combat taunts. For example, `tools/campaign campaign "$HOME/Games/Arcanum-third-run" create "$kit" --disable harm-limit --disable simultaneous-turns` omits both changes even though the preset normally loads the simultaneous-turns bundle.
+- `campaign` keeps the earlier combination: all choices above **except grenade caution**, including the race archive and two Combat bundles. It starts on Hard in turn-based mode with combat taunts. Use individual switches, not `--preset`, with this legacy profile. For example, `tools/campaign campaign "$HOME/Games/Arcanum-third-run" create "$kit" --disable harm-limit --disable simultaneous-turns` omits both changes even though the preset normally loads the simultaneous-turns bundle.
 
 ## Saves and compatibility
 

@@ -41,6 +41,7 @@ PROFILES = {
 # Only expose reviewed choices, not arbitrary engine settings. Data-dependent
 # add-ons must also control what gets mounted, not just their config entries.
 RULES = {
+    'grenade-caution': ('grenade caution', 'Use the blast radius when deciding whether to throw.'),
     'harm-limit': ('harm limit', "Cap Harm's initial roll at 30 instead of 40."),
     'follower-healing': ('follower healing', 'Prioritize badly hurt allies and avoid ineffective heals.'),
     'follower-casting': ('follower casting', 'Change spell choices and keep fatigue in reserve.'),
@@ -54,6 +55,25 @@ RULES = {
 # guarantees an extended table; the engine switch alone isn't enough.
 UAP_ONLY = {'level-cap-100', 'extra-races', 'main-line-fixes'}
 CHOICES = 'desktop-choices.json'
+
+# Inferred intent and deliberate changes stay independently selectable. Media,
+# extra races and the dialogue bundle remain individual choices, not prerequisites.
+RESTORED = ('grenade-caution',)
+ENHANCEMENTS = ('harm-limit', 'follower-healing', 'follower-casting', 'simultaneous-turns', 'level-cap-100')
+PRESETS = {'original': (), 'restored': RESTORED, 'enhanced': RESTORED + ENHANCEMENTS, 'custom': ()}
+
+
+class ChoosePreset(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if namespace.preset is not None:
+            parser.error('Choose just one preset.')
+        namespace.preset = values
+
+
+def add_rule_arguments(parser):
+    parser.add_argument('--preset', action=ChoosePreset, choices=PRESETS, help='starting rules for stock or uap')
+    parser.add_argument('--enable', action='append', default=[], metavar='RULE', help='add one optional rule')
+    parser.add_argument('--disable', action='append', default=[], metavar='RULE', help='omit one preset rule')
 
 
 def selected_rules(profile, enable, disable):
@@ -135,6 +155,20 @@ class Campaign:
         self.choices = {'enable': enable, 'disable': disable}
 
     @classmethod
+    def new(cls, profile, preset, enable, disable):
+        if preset is None:
+            return cls(profile, enable, disable)
+        require(profile != 'campaign', 'Use stock or uap with --preset. campaign has its own legacy rules.')
+        # Expand once, never on load. Save the same concrete choices as if the
+        # player had named each rule, even when a preset changes in a later build.
+        defaults = [name for name in PRESETS[preset] if profile != 'stock' or name not in UAP_ONLY]
+        # selected_rules still checks unknown, duplicate and UAP-only enables.
+        for name in disable:
+            require(name not in enable and disable.count(name) == 1, f'Repeated or conflicting rule: {name}')
+            require(name in defaults, f'{name} is not enabled by {preset} on {profile}.')
+        return cls(profile, [name for name in defaults if name not in disable] + enable, [])
+
+    @classmethod
     def load(cls, profile, root):
         # Rebuild the expected rules independently of the two profile markers
         # and the editable config. Older campaigns used the preset as-is.
@@ -148,12 +182,12 @@ class Campaign:
         return cls(profile, **choices)
 
 
-def create(profile, root, kit, enable, disable):
+def create(profile, root, kit, preset, enable, disable):
     require(not root.exists(), f'Use a new campaign directory: {root}')
     # On case-insensitive volumes different spellings can name the same kit.
     require(not any(p.exists() and p.samefile(kit) for p in root.parents),
             'Keep the campaign outside the data kit.')
-    campaign = Campaign(profile, enable, disable)
+    campaign = Campaign.new(profile, preset, enable, disable)
     sources = {}
     for name in (*campaign.archives, *campaign.loose):
         path = kit_path(kit, name)
@@ -290,15 +324,25 @@ HELP = """Profiles:
             Requires tig.dat, arcanum1.dat through arcanum4.dat and
             modules/Arcanum.dat and modules/Arcanum.PATCH0 (any case).
   uap       Assembled UAP kit and compatibility fixes. No optional rules by default.
-  campaign  UAP kit with all choices below, starting on Hard in turn-based mode.
+  campaign  Legacy UAP selection, Hard in turns. No grenade caution by default.
+
+Presets for stock and uap (create only):
+  original  Engine fixes only, on top of your chosen data. The default.
+  restored  Original plus inferred intent: grenade caution.
+  enhanced  Restored plus Harm limit, follower healing and casting,
+            simultaneous turns and, with UAP only, level cap 100.
+  custom    Start with Original and pick individual rules.
+
+You can adjust a preset. The campaign remembers the exact choices, not a
+moving preset. Music shuffle, extra races and main-line fixes are separate.
 
 Rules (repeat --enable or --disable during create; UAP items need uap or campaign):
 """ + '\n'.join(f'  {name:20} {description}' for name, (_, description) in RULES.items()) + """
 
 Examples:
-  tools/campaign stock my-game create /games/Arcanum --enable harm-limit --enable follower-healing
+  tools/campaign stock my-game create /games/Arcanum --preset restored
   tools/campaign stock my-game play /path/to/arcanum-ce
-  tools/campaign uap another create /games/kit --enable simultaneous-turns
+  tools/campaign uap another create /games/kit --preset enhanced --disable grenade-caution
   tools/campaign campaign third create /games/kit --disable level-cap-100 --disable simultaneous-turns
 
 Keep the source folder mounted and unchanged. To change rules, create a new
@@ -316,15 +360,14 @@ def main():
     new = actions.add_parser('create', help='choose rules and prepare a new campaign', allow_abbrev=False,
                              epilog=HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
     new.add_argument('kit', type=Path, help='read-only game folder or assembled UAP kit')
-    new.add_argument('--enable', action='append', default=[], metavar='RULE', help='add one optional rule')
-    new.add_argument('--disable', action='append', default=[], metavar='RULE', help='omit one preset rule')
+    add_rule_arguments(new)
     play = actions.add_parser('play', help='launch with the saved rules')
     play.add_argument('engine', type=Path)
     play.add_argument('args', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     root = args.directory.resolve()
     if args.action == 'create':
-        create(args.profile, root, args.kit.resolve(strict=True), args.enable, args.disable)
+        create(args.profile, root, args.kit.resolve(strict=True), args.preset, args.enable, args.disable)
         return
     for arg in args.args:
         require(re.fullmatch(r'-(nosound|window|fullscreen|newgame(:[0-9]+)?|autoload(:Slot(Auto|[0-9]{4}))?|runframes=[0-9]+)', arg),

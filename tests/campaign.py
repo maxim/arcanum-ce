@@ -207,9 +207,22 @@ def main():
                 run(command, refusal='changed its overrides')
                 print('profile and override refusals OK', flush=True)
 
+        # Inspect the rules actually written into saves on both data sets.
+        for profile, base in profiles:
+            if profile == 'campaign':
+                continue  # Legacy combination, not a data choice.
+            restored = base | {'grenade caution'}
+            enhanced = restored | {'harm limit', 'follower healing', 'follower casting', 'simultaneous npc turns'}
+            if profile == 'uap':
+                enhanced.add('uap level cap 100')
+            for preset, expected in [('restored', restored), ('enhanced', enhanced)]:
+                root = Path(work) / f'{profile}-{preset}'
+                run([LAUNCH, profile, root, 'create', args.kit, '--preset', preset])
+                round_trip(root, profile, engine, expected)
+
         # Exercise both paths to the simultaneous-turns feature: the switch
         # alone, and opting out of the bundle that normally overrides it.
-        cases = [('stock', ['--enable', 'harm-limit', '--enable', 'simultaneous-turns',
+        cases = [('stock', ['--preset', 'custom', '--enable', 'harm-limit', '--enable', 'simultaneous-turns',
                             '--enable', 'follower-casting', '--enable', 'follower-healing',
                             '--enable', 'music-shuffle'],
                   STOCK | {'harm limit', 'simultaneous npc turns', 'follower casting',
