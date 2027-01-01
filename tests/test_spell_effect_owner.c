@@ -19,6 +19,7 @@
 
 // test_imports.c: every picture exists, without the game's archives.
 extern bool test_all_art_exists;
+extern bool test_obj_find_move_off;
 // Globalized out of object.c (tests/CMakeLists.txt).
 extern IsoInvalidateRectFunc* object_iso_invalidate_rect;
 
@@ -37,6 +38,7 @@ static int saved_high_water;
 static int saved_allocated;
 static int saved_active;
 static IsoInvalidateRectFunc* saved_invalidate_rect;
+static int64_t prototype;
 static int64_t first;
 static int64_t second;
 
@@ -69,8 +71,13 @@ static bool set_up(void)
     saved_invalidate_rect = object_iso_invalidate_rect;
     object_iso_invalidate_rect = invalidate_nothing;
 
-    first = obj_harness_create_proto(OBJ_TYPE_NPC);
-    second = obj_harness_create_proto(OBJ_TYPE_NPC);
+    // Overlay cleanup writes transient render flags. Only instances have
+    // storage for those fields; never animate the prototype itself.
+    prototype = obj_harness_create_proto(OBJ_TYPE_NPC);
+    test_obj_find_move_off = true;
+    obj_create_inst(prototype, 1, &first);
+    obj_create_inst(prototype, 1, &second);
+    test_obj_find_move_off = false;
 
     animfx_list_init(&effects);
     effects.entries = entries;
@@ -105,6 +112,7 @@ static void tear_down(void)
     object_iso_invalidate_rect = saved_invalidate_rect;
     obj_harness_destroy(first);
     obj_harness_destroy(second);
+    obj_harness_destroy(prototype);
 }
 
 // What a spell does to a character it reaches. Takes the lowest free slot.
