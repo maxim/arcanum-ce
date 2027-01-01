@@ -146,6 +146,7 @@ target_sources(arcanum-tests PRIVATE
     "test_compare_fixes.c"
     "test_imports.c"
     "test_blackroot.c"
+    "test_thorvald.c"
     "test_dialog_conditions.c"
     "test_dialog_options.c"
     "test_out_of_range_lines.c"
@@ -694,6 +695,8 @@ set(DIALOG_TEST_STATICS
     dialog_parse_second_number
     # test_dialog_options: the greeting's scan (porting bug #391).
     dialog_build_greeting
+    # test_thorvald: a line shown for the first time, and redrawn.
+    dialog_build_exchange
 )
 set(DIALOG_TEST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/dialog_globalized.o")
 set(_dialog_globalize_args "")

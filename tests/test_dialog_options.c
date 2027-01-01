@@ -360,7 +360,7 @@ TEST(a_bare_at_sign_links_nothing_to_node_zero)
 
 int __real_ai_can_speak(int64_t npc_obj, int64_t pc_obj, bool a3);
 
-static bool armed_speak;
+bool armed_speak;
 
 // Building a line asks whether the NPC can speak, which reads its spells; the
 // harness has no magictech, so the armed answer is yes.

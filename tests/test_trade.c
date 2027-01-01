@@ -33,7 +33,7 @@ static void mark_as_carried(int64_t item_obj)
 }
 
 // The things of these tests lie nowhere, so there's nothing to take them from.
-static bool without_world;
+bool without_world;
 
 void __real_object_pickup(int64_t obj, int64_t parent_obj);
 void __wrap_object_pickup(int64_t obj, int64_t parent_obj)

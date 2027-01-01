@@ -10,6 +10,8 @@
 #include "game/area.h"
 #include "game/blackroot.h"
 #include "game/critter.h"
+#include "game/feature.h"
+#include "game/gamelib.h"
 #include "game/item.h"
 #include "game/magictech.h"
 #include "game/map.h"
@@ -2525,6 +2527,47 @@ int dialog_parse_second_number(const char* str)
     return atoi(str);
 }
 
+// Finds a line by number and compares everything but its text, so that a
+// translation still matches and a mod's own version doesn't.
+static bool dialog_line_matches(int dlg, int num, int iq, int response_val, const char* actions, DialogFileEntry* entry)
+{
+    entry->num = num;
+    return dialog_search(dlg, entry)
+        && entry->iq == iq
+        && entry->response_val == response_val
+        && strcmp(entry->actions != NULL ? entry->actions : "", actions) == 0;
+}
+
+// The actions of an NPC line: its own, except for `thorvald spectacles`.
+//
+// Thorvald (script 1066) gives up his spectacles at 235 and 674 with `in-2806`,
+// which moves the pair he carries and does nothing once it's gone. At 681 he
+// gives them up too, when threatened, but the line has no action. Borrow
+// 235's: 674 would also start a quest. The lines around it have to be the
+// shipped ones, or a mod may already hand them over in its own way. How the
+// player gets from 675 to 677 is left open, as that differs between versions.
+//
+// From adraenor's arcanum-modern 464865fa.
+static char* dialog_npc_line_actions(DialogState* state, const DialogFileEntry* line)
+{
+    DialogFileEntry handover;
+    DialogFileEntry other;
+
+    if (line->num == 681
+        && state->script_num == 1066
+        && feature_enabled(FEATURE_THORVALD_SPECTACLES)
+        && strcmp(gamelib_current_module_name_get(), "Arcanum") == 0
+        && dialog_line_matches(state->dlg, 681, 0, 0, "", &other)
+        && dialog_line_matches(state->dlg, 674, -4, 0, "in-2806, qu1042 2", &other)
+        && dialog_line_matches(state->dlg, 677, -4, 681, "", &other)
+        && dialog_line_matches(state->dlg, 682, -4, 0, "", &other)
+        && dialog_line_matches(state->dlg, 235, 0, 0, "in-2806", &handover)) {
+        return handover.actions;
+    }
+
+    return line->actions;
+}
+
 /**
  * Fetches the NPC line in status_num and renders its reply text, running the
  * line's {Result} actions (skipped on replay) and capturing its voice-over
@@ -2549,7 +2592,7 @@ bool dialog_build_npc_reply(DialogState* a1, bool a2)
     a1->speech_id = dialog_speech_id_pack(entry.conditions, a1->script_num);
 
     if (!a2) {
-        dialog_perform_actions(a1, entry.actions, 0);
+        dialog_perform_actions(a1, dialog_npc_line_actions(a1, &entry), 0);
     }
 
     if (tig_strncasecmp(entry.str, "g:", 2) == 0) {

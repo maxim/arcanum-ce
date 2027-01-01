@@ -373,4 +373,10 @@ FEATURE(SPELL_EFFECT_OWNER, "spell effect owner", false)
 // arcanum-ce c5ab4560.
 FEATURE(SINGLE_TURN_START, "single turn start", false)
 
+// When threatened by a strong character of low Intelligence, Thorvald
+// promises his spectacles but keeps them. Use his other handover action
+// without changing quests or the strength check. Dergachev's UAP hotfixes
+// make this branch reachable. Based on adraenor's arcanum-modern 464865fa.
+FEATURE(THORVALD_SPECTACLES, "thorvald spectacles", false)
+
 // clang-format on
