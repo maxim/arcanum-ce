@@ -367,4 +367,10 @@ FEATURE(GRENADE_CAUTION, "grenade caution", false)
 // Peter Dowdy's arcanum-ce b6e4f851 and javicacheiro's arcanum-modern 8a19be20.
 FEATURE(SPELL_EFFECT_OWNER, "spell effect owner", false)
 
+// When everyone left in the round is skipped, the original starts the
+// next round's first actor twice. Keep just the first start, so e.g. a
+// one-turn AP penalty isn't overwritten. Based on javicacheiro's
+// arcanum-ce c5ab4560.
+FEATURE(SINGLE_TURN_START, "single turn start", false)
+
 // clang-format on

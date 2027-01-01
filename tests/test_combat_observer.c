@@ -5,14 +5,20 @@
 
 #include <tig/timer.h>
 
+#include "game/ci.h"
 #include "game/combat.h"
 #include "game/combat_observer.h"
 #include "game/crit_effects.h"
+#include "game/critter.h"
 #include "game/damage_type.h"
+#include "game/feature.h"
 #include "game/item.h"
+#include "game/object_node.h"
+#include "game/player.h"
 #include "game/random.h"
 #include "game/skill.h"
 #include "ui/called_shot.h"
+#include "ui/combat_ui.h"
 #include "ui/replay_ui.h"
 
 #include "test_harness.h"
@@ -2258,6 +2264,115 @@ TEST(parts_are_kept_when_nothing_can_be_made_of_them)
     obj_harness_destroy(hero_obj);
 }
 
+// Stage an encounter just before End Turn. Count starts only during the
+// button press, not the opening handover. The real walk skips unconscious
+// followers, rebuilds the next round and assigns its first actor's AP.
+extern ObjectList combat_critter_list;
+extern ObjectNode* combat_whos_turn_node;
+extern int64_t combat_whos_turn_obj;
+extern int combat_turn_based_active;
+extern int combat_turn_based_turn;
+extern int combat_action_points;
+extern CombatCallbacks combat_callbacks;
+extern DateTime timeevent_time[TIME_TYPE_COUNT];
+
+static void ignore_ap_display(int ap)
+{
+    (void)ap;
+}
+
+static void check_round_end(int followers, bool staggered, int starts, int ap)
+{
+    char trace[TRACE_SIZE] = { 0 };
+    CombatCallbacks saved_callbacks = combat_callbacks;
+    DateTime saved_time[TIME_TYPE_COUNT];
+    int64_t previous_pc = player_get_local_pc_obj();
+    int64_t pc = obj_harness_create_proto(OBJ_TYPE_PC);
+    int64_t tail[2];
+
+    clean();
+    stub_environment = true;
+    memcpy(saved_time, timeevent_time, sizeof(saved_time));
+    player_pc_obj_set(pc);
+    stat_base_set(pc, STAT_DEXTERITY, 9);
+    CHECK(critter_is_active(pc));
+    object_list_party(pc, &combat_critter_list);
+    combat_callbacks.field_C = ignore_ap_display;
+    combat_turn_based_active = true;
+    combat_turn_based_turn = 1;
+    combat_whos_turn_node = combat_critter_list.head;
+    combat_turn_based_whos_turn_set(pc);
+    CHECK_INT(combat_action_points_get(), 9);
+    for (int i = 0; i < followers; i++) {
+        tail[i] = obj_harness_create_proto(OBJ_TYPE_NPC);
+        critter_leader_set(tail[i], pc);
+        CHECK(critter_is_active(tail[i]));
+        critter_fatigue_damage_set(tail[i], critter_fatigue_max(tail[i]));
+        CHECK(critter_is_unconscious(tail[i]));
+        combat_turn_based_add_critter(tail[i]);
+    }
+
+    feature_override(FEATURE_CRITICAL_EFFECTS, staggered);
+    if (staggered) {
+        crit_effects_apply(pc, CRIT_EFFECT_STAGGERED);
+    }
+
+    CHECK(combat_observer_open(TRACE_FILE));
+    CHECK(combat_ui_end_turn_action());
+    combat_observer_close();
+    CHECK(read_trace(trace, sizeof(trace)));
+    CHECK_INT(count_events(trace, "\"event\":\"turn.started\""), starts);
+    CHECK_INT(combat_turn_based_turn_get(), 2);
+    CHECK(combat_turn_based_whos_turn_get() == pc);
+    CHECK_INT(combat_action_points_get(), ap);
+
+    if (followers == 2) {
+        // Now the walk must skip one follower but hand off to the next
+        // without starting another round. Don't run the NPC's next tick.
+        critter_fatigue_damage_set(tail[1], 0);
+        CHECK(critter_is_active(tail[1]));
+        CHECK(combat_ui_end_turn_action());
+        CHECK_INT(combat_turn_based_turn_get(), 2);
+        CHECK(combat_turn_based_whos_turn_get() == tail[1]);
+        timeevent_clear_all_typed(TIMEEVENT_TYPE_TB_COMBAT);
+    }
+
+    combat_reset();
+    combat_critter_list.head = NULL;
+    combat_whos_turn_node = NULL;
+    combat_whos_turn_obj = OBJ_HANDLE_NULL;
+    combat_action_points = 0;
+    combat_turn_based_turn = 0;
+    combat_callbacks = saved_callbacks;
+    memcpy(timeevent_time, saved_time, sizeof(saved_time));
+    if (ci_lock_count()) {
+        ci_unlock();
+    }
+    player_pc_obj_set(previous_pc);
+    for (int i = 0; i < followers; i++) {
+        obj_harness_destroy(tail[i]);
+    }
+    obj_harness_destroy(pc);
+    stub_environment = false;
+}
+
+TEST(single_turn_start_only_changes_a_skipped_tail)
+{
+    CHECK(obj_harness_init());
+    CHECK(!feature_default(FEATURE_SINGLE_TURN_START));
+    for (int on = 0; on <= 1; on++) {
+        feature_override(FEATURE_SINGLE_TURN_START, on);
+        check_round_end(0, false, 1, 9);
+        check_round_end(1, false, on ? 1 : 2, 9);
+        check_round_end(2, false, on ? 1 : 2, 9);
+
+        // Stagger halves the first grant. A second start overwrites it.
+        check_round_end(0, true, 1, 4);
+        check_round_end(1, true, on ? 1 : 2, on ? 4 : 9);
+    }
+    feature_clear_overrides();
+}
+
 void test_combat_observer_suite(void)
 {
     RUN(parts_are_kept_when_nothing_can_be_made_of_them);
@@ -2337,6 +2452,7 @@ void test_combat_observer_suite(void)
     RUN(observing_a_real_attack_changes_neither_its_outcome_nor_the_rng);
     RUN(the_observed_run_records_that_same_attack);
     RUN(one_extra_observer_rng_draw_is_detected);
+    RUN(single_turn_start_only_changes_a_skipped_tail);
     // The harness registers "." as a repository; later file-listing suites
     // enumerate repositories and would see this one. Hand it back.
     obj_harness_exit();

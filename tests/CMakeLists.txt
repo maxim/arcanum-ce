@@ -815,6 +815,8 @@ set(COMBAT_TEST_STATICS
 set(COMBAT_TEST_DATA
     combat_critter_list
     combat_whos_turn_node
+    combat_whos_turn_obj
+    combat_turn_based_turn
     combat_turn_based_active
     combat_fumble_falls
     combat_callbacks

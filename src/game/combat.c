@@ -5172,6 +5172,11 @@ void combat_turn_based_next_subturn(void)
         }
         if (combat_whos_turn_node == NULL) {
             combat_turn_based_end_turn();
+            // End-turn already starts the new round's first subturn.
+            // Unlike the direct end of the list, stock falls through here.
+            if (feature_enabled(FEATURE_SINGLE_TURN_START)) {
+                return;
+            }
         }
     }
 
