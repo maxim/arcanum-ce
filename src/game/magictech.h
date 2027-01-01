@@ -273,6 +273,9 @@ typedef unsigned int MagicTechRunFlags;
 // CE (`missile spells paid at launch`): a missile whose fatigue was charged as
 // it left the caster; its begin and its release charge nothing more.
 #define MAGICTECH_RUN_CE_PREPAID 0x00040000u
+// The blast has no source item. Remember that the launcher's damage
+// trigger cast it, without granting the broader CE_ON_HIT exemptions.
+#define MAGICTECH_RUN_CE_LAUNCHER_BLAST 0x00080000u
 #define MAGICTECH_RUN_DISPELLED 0x80000000u
 
 typedef struct MagicTechRunInfo {
@@ -302,6 +305,7 @@ typedef unsigned int MagicTechInvocationFlags;
 #define MAGICTECH_INVOCATION_UNRESISTABLE 0x04u
 // CE: becomes `MAGICTECH_RUN_CE_ON_HIT` on the run.
 #define MAGICTECH_INVOCATION_CE_ON_HIT 0x08u
+#define MAGICTECH_INVOCATION_CE_LAUNCHER_BLAST 0x10u
 
 typedef struct MagicTechInvocation {
     /* 0000 */ int spell;
@@ -417,6 +421,8 @@ bool magictech_charge_fatigue(int64_t obj, int cost, bool a3, int magictech);
 void magictech_charge_wmap_spell_fatigue(int64_t obj, int magictech);
 bool magictech_can_charge_spell_fatigue(int64_t obj, int magictech);
 bool magictech_charge_run_fatigue(int mt_id);
+// Whether the weapon attack already paid this step of the explosion.
+bool magictech_launcher_shot(const MagicTechRunInfo* run_info);
 int magictech_maintain_capacity_remaining(int64_t obj);
 void magictech_effect_summon(MagicTechSummonInfo* summon_info);
 void magictech_process_run_info(MagicTechRunInfo* a1);

@@ -24,8 +24,14 @@
 
 #include <stdlib.h>
 
+#include "game/anim.h"
+#include "game/descriptions.h"
+#include "game/feature.h"
 #include "game/magictech.h"
+#include "game/mt_item.h"
 #include "game/obj.h"
+#include "game/object_node.h"
+#include "game/spell_rules.h"
 
 #include "obj_harness.h"
 #include "test_harness.h"
@@ -208,6 +214,106 @@ extern bool magictech_id_new_lock(MagicTechRunInfo** run_info_ptr);
 
 #define TEST_MAGICTECH_RUNS 512
 
+extern int combat_turn_based_active;
+extern ObjectNode* combat_whos_turn_node;
+extern int combat_action_points;
+extern bool test_obj_find_move_off;
+void proto_init_properties(int64_t obj, int description);
+
+// Stock pays for both item spells at step 4 of the friendly spell goal.
+// Test that step with the AP remaining after an attack, not a preview.
+static int after_spell(int points)
+{
+    AnimRunInfo anim = { 0 };
+    anim.params[0].obj = combat_whos_turn_node->obj;
+    anim.cur_stack_data = &anim.goals[0];
+    anim.cur_stack_data->params[AGDATA_SPELL_DATA].data = 0;
+    combat_action_points = points;
+    CHECK(anim_goal_nodes[AG_THROW_SPELL_FRIENDLY]->subnodes[3].func(&anim));
+    return combat_action_points;
+}
+
+TEST(only_the_launchers_own_blast_is_part_of_the_shot)
+{
+    MagicTechInfo* saved_spells = magictech_spells;
+    MagicTechRunInfo* saved_runs = magictech_run_info;
+    MagicTechInfo spells[MT_SPELL_COUNT] = { 0 };
+    MagicTechRunInfo run = { 0 };
+    MagicTechInfo* hit = &spells[SPELL_LAUNCHER_HIT];
+    MagicTechInfo* blast = &spells[SPELL_BLAST_LAUNCHER];
+    MagicTechComponentInfo cast = { 0 };
+    ObjectNode turn = { 0 };
+    int64_t prototype = make_proto(OBJ_TYPE_WEAPON);
+    int64_t launcher;
+
+    CHECK(!feature_default(FEATURE_GRENADE_LAUNCHER_BLAST));
+    obj_assign_perm_id_a(prototype, BP_GRENADE_LAUNCHER + 20);
+    proto_init_properties(prototype, BP_GRENADE_LAUNCHER);
+    test_obj_find_move_off = true;
+    obj_create_inst(prototype, 1, &launcher);
+    test_obj_find_move_off = false;
+    turn.obj = make_proto(OBJ_TYPE_NPC);
+    combat_whos_turn_node = &turn;
+    combat_turn_based_active = true;
+    magictech_run_info = &run;
+    magictech_spells = spells;
+    hit->target_params[MAGICTECH_ACTION_BEGIN].tgt = TGT_OBJECT | TGT_OBJ_NO_INVULNERABLE;
+    hit->item_triggers = MT_ITEM_TRIG_PARENT_DMGS_OPPONENT_W_ITEM | MT_ITEM_TRIG_TARGET_ATTACKER;
+    cast.type = MTC_CAST;
+    cast.item_triggers = hit->item_triggers;
+    cast.data.cast.spell = SPELL_BLAST_LAUNCHER;
+    hit->components[MAGICTECH_ACTION_BEGIN].cnt = 1;
+    hit->components[MAGICTECH_ACTION_BEGIN].entries = &cast;
+    blast->flags = MAGICTECH_HAVE_DAMAGE;
+    blast->target_params[MAGICTECH_ACTION_BEGIN].tgt = TGT_OBJ_RADIUS;
+    blast->target_params[MAGICTECH_ACTION_BEGIN].radius = 2;
+    run.spell = obj_field_int32_get(launcher, OBJ_F_ITEM_SPELL_1);
+    CHECK_INT(run.spell, SPELL_LAUNCHER_HIT);
+    run.source_obj.obj = launcher;
+    run.source_obj.type = OBJ_TYPE_WEAPON;
+    run.trigger = MT_ITEM_TRIG_PARENT_DMGS_OPPONENT_W_ITEM;
+    feature_override(FEATURE_GRENADE_LAUNCHER_BLAST, false);
+    CHECK_INT(after_spell(11), 7);
+    feature_override(FEATURE_GRENADE_LAUNCHER_BLAST, true);
+    CHECK_INT(after_spell(11), 11);
+    CHECK_INT(after_spell(4), 4);
+
+    blast->target_params[MAGICTECH_ACTION_BEGIN].radius = 0;
+    CHECK_INT(after_spell(11), 7);
+    blast->target_params[MAGICTECH_ACTION_BEGIN].radius = 2;
+    hit->target_params[MAGICTECH_ACTION_BEGIN].tgt |= TGT_OBJ_RADIUS;
+    CHECK_INT(after_spell(11), 7);
+    hit->target_params[MAGICTECH_ACTION_BEGIN].tgt &= ~TGT_OBJ_RADIUS;
+    cast.data.cast.spell = SPELL_BLAST_EXPLOSIVE;
+    CHECK_INT(after_spell(11), 7);
+    cast.data.cast.spell = SPELL_BLAST_LAUNCHER;
+    run.trigger = MT_ITEM_TRIG_ITEM_USED;
+    CHECK_INT(after_spell(11), 7);
+    run.trigger = MT_ITEM_TRIG_PARENT_DMGS_OPPONENT_W_ITEM;
+    obj_assign_perm_id_a(prototype, BP_ARCANE_BOW + 20);
+    CHECK_INT(after_spell(11), 7);
+
+    run.source_obj.obj = OBJ_HANDLE_NULL;
+    run.trigger = 0;
+    run.spell = SPELL_BLAST_LAUNCHER;
+    CHECK_INT(after_spell(11), 7);
+    run.flags = MAGICTECH_RUN_CE_LAUNCHER_BLAST;
+    CHECK_INT(after_spell(11), 11);
+    CHECK_INT(after_spell(4), 4);
+    feature_override(FEATURE_GRENADE_LAUNCHER_BLAST, false);
+    CHECK_INT(after_spell(11), 7);
+
+    feature_clear_overrides();
+    magictech_run_info = saved_runs;
+    magictech_spells = saved_spells;
+    combat_action_points = 0;
+    combat_whos_turn_node = NULL;
+    combat_turn_based_active = false;
+    obj_harness_destroy(turn.obj);
+    obj_harness_destroy(launcher);
+    obj_harness_destroy(prototype);
+}
+
 TEST(a_full_spell_pool_refuses_the_run_instead_of_quitting)
 {
     MagicTechRunInfo* saved = magictech_run_info;
@@ -237,6 +343,7 @@ void test_magitech_suite(void)
 {
 #if ARCANUM_TESTS_GNU_LINK
     RUN(a_full_spell_pool_refuses_the_run_instead_of_quitting);
+    RUN(only_the_launchers_own_blast_is_part_of_the_shot);
 #endif
     RUN(null_parent_resolves_to_null);
     RUN(every_item_type_resolves_to_parent_when_in_inventory);

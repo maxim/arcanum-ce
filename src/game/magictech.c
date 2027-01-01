@@ -2847,11 +2847,12 @@ void magictech_process(void)
         combat_observer_object_id(magictech_cur_run_info->parent_obj.obj, caster);
         combat_observer_object_id(magictech_cur_run_info->source_obj.obj, source);
         combat_observer_object_id(magictech_cur_run_info->target_obj.obj, target);
+        bool paid_by_attack = (magictech_cur_run_info->flags & MAGICTECH_RUN_CE_ON_HIT) != 0
+            || magictech_launcher_shot(magictech_cur_run_info);
         combat_observer_spell_cast(caster, source, target,
             magictech_cur_run_info->spell,
             (magictech_cur_run_info->flags & MAGICTECH_RUN_FREE) != 0,
-            (magictech_cur_run_info->flags & MAGICTECH_RUN_CE_ON_HIT) != 0
-                ? 0
+            paid_by_attack ? 0
                 : combat_spell_cast_cost(magictech_cur_run_info->parent_obj.obj,
                       magictech_cur_run_info->spell,
                       magictech_cur_run_info->source_obj.obj));
@@ -3031,6 +3032,48 @@ void MTComponentAIRedirect_ProcFunc(void)
     ai_redirect_perform(&ai_redirect);
 }
 
+// In stock and UAP, spell 203 only casts the radius-two blast, 205,
+// when this weapon damages an opponent. Neither is a separate action.
+// Recognize the actual chain: a mod can give 203 to a different weapon,
+// change what it casts, or invoke 205 directly.
+bool magictech_launcher_shot(const MagicTechRunInfo* run_info)
+{
+    if (run_info == NULL
+        || (run_info->spell != SPELL_LAUNCHER_HIT && run_info->spell != SPELL_BLAST_LAUNCHER)
+        || run_info->action != MAGICTECH_ACTION_BEGIN
+        || !feature_enabled(FEATURE_GRENADE_LAUNCHER_BLAST)
+        || !combat_turn_based_is_active()) {
+        return false;
+    }
+
+    const int blast_radius = 2;
+    const MagicTechInfo* blast = &magictech_spells[SPELL_BLAST_LAUNCHER];
+    if (blast->cost != 0
+        || (blast->flags & MAGICTECH_HAVE_DAMAGE) == 0
+        || (blast->target_params[MAGICTECH_ACTION_BEGIN].tgt & TGT_OBJ_RADIUS) == 0
+        || blast->target_params[MAGICTECH_ACTION_BEGIN].radius != blast_radius) {
+        return false;
+    }
+
+    if (run_info->spell == SPELL_BLAST_LAUNCHER) {
+        return (run_info->flags & MAGICTECH_RUN_CE_LAUNCHER_BLAST) != 0;
+    }
+
+    const MagicTechInfo* hit = &magictech_spells[SPELL_LAUNCHER_HIT];
+    const MagicTechComponentList* begin = &hit->components[MAGICTECH_ACTION_BEGIN];
+    return run_info->trigger == MT_ITEM_TRIG_PARENT_DMGS_OPPONENT_W_ITEM
+        && run_info->source_obj.obj != OBJ_HANDLE_NULL
+        && run_info->source_obj.type == OBJ_TYPE_WEAPON
+        && proto_get_description(run_info->source_obj.obj) == BP_GRENADE_LAUNCHER
+        && hit->cost == 0
+        && hit->target_params[MAGICTECH_ACTION_BEGIN].tgt == (TGT_OBJECT | TGT_OBJ_NO_INVULNERABLE)
+        && hit->item_triggers == (MT_ITEM_TRIG_PARENT_DMGS_OPPONENT_W_ITEM | MT_ITEM_TRIG_TARGET_ATTACKER)
+        && begin->cnt == 1
+        && begin->entries[0].type == MTC_CAST
+        && begin->entries[0].item_triggers == hit->item_triggers
+        && begin->entries[0].data.cast.spell == SPELL_BLAST_LAUNCHER;
+}
+
 // 0x451740
 void MTComponentCast_ProcFunc(void)
 {
@@ -3047,6 +3090,10 @@ void MTComponentCast_ProcFunc(void)
     // its spell 203 - so it inherits the mark.
     if ((magictech_cur_run_info->flags & MAGICTECH_RUN_CE_ON_HIT) != 0) {
         mt_invocation.flags |= MAGICTECH_INVOCATION_CE_ON_HIT;
+    } else if (magictech_cur_run_info->spell == SPELL_LAUNCHER_HIT
+        && mt_invocation.spell == SPELL_BLAST_LAUNCHER
+        && magictech_launcher_shot(magictech_cur_run_info)) {
+        mt_invocation.flags |= MAGICTECH_INVOCATION_CE_LAUNCHER_BLAST;
     }
 
     if (mt_invocation.parent_obj.obj != OBJ_HANDLE_NULL) {
@@ -5855,6 +5902,10 @@ void magictech_invocation_process(MagicTechInvocation* mt_invocation)
 
     if ((mt_invocation->flags & MAGICTECH_INVOCATION_CE_ON_HIT) != 0) {
         run_info->flags |= MAGICTECH_RUN_CE_ON_HIT;
+    }
+
+    if ((mt_invocation->flags & MAGICTECH_INVOCATION_CE_LAUNCHER_BLAST) != 0) {
+        run_info->flags |= MAGICTECH_RUN_CE_LAUNCHER_BLAST;
     }
 
     run_info->field_138 = 0;

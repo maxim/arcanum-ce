@@ -402,4 +402,11 @@ FEATURE(WILLOUGHSBY_REWARD, "willoughsby reward", false)
 // dialogue instead of sending it to a nonexistent script instruction.
 FEATURE(PANARII_GREETING, "panarii greeting", false)
 
+// The Grenade Launcher's shot already paid for its explosion. In turns,
+// charging separately for both steps of the blast can leave a hit without
+// one. Only this weapon's damage trigger and its direct blast are included;
+// unlike `on-hit spells free`, no other weapon or spell inherits the rule.
+// Based on zsogg's arcanum-ce.combat a6d4cd36.
+FEATURE(GRENADE_LAUNCHER_BLAST, "grenade launcher blast", false)
+
 // clang-format on

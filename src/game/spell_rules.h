@@ -136,6 +136,7 @@ int spell_rules_scaled_damage(int min, int max, int aptitude, int percent);
 #define SPELL_BLAST_EXPLOSIVE 175
 #define SPELL_BLAST_ELECTRICAL 199
 #define SPELL_BLAST_CONCUSSION 201
+#define SPELL_LAUNCHER_HIT 203
 #define SPELL_BLAST_LAUNCHER 205
 // A blast critical's damage bonus, percent; it knocks down too.
 #define SPELL_BLAST_CRITICAL_BONUS 20

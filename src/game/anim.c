@@ -7689,7 +7689,7 @@ bool anim_pay_spell_cost(AnimRunInfo* run_info)
         // FIX (`on-hit spells free`, zsogg 2026-10-02): the original charges
         // the wielder 4 AP for every spell a weapon casts on a hit, as if he
         // had cast it. In turn-based the Grenade Launcher's explosion is a
-        // second such cast and is refused for want of AP, so it never lands -
+        // second such cast and can be refused for want of AP -
         // a bug in the original game. Off by default, so CE matches the
         // original unless a player opts in. The mark is set only while the
         // feature is on.
@@ -7714,7 +7714,10 @@ bool anim_pay_spell_cost(AnimRunInfo* run_info)
         }
 
         // CE (magic, milestone MG-1): an item that casts pays the item cost.
-        if (!on_hit && !combat_consume_action_points(obj, combat_spell_cast_cost(obj, spell, source_obj))) {
+        // The launcher option changes only the AP charge, not the spell
+        // restrictions above or the fatigue check below.
+        if (!on_hit && !magictech_launcher_shot(mt_run_info)
+            && !combat_consume_action_points(obj, combat_spell_cast_cost(obj, spell, source_obj))) {
             return false;
         }
     }
