@@ -4251,11 +4251,9 @@ int item_weapon_aoe_radius(int64_t obj)
         // CE (`grenade caution`): a real spell's own radius, and none without
         // one. The original, below, has the two cases the other way around.
         int spell = mt_item_spell(obj, 0);
-        if (spell == -1) {
-            return 0;
-        }
-        int id = mt_item_spell_to_magictech_spell(spell);
-        return id < MT_SPELL_COUNT ? magictech_aoe_radius_get(id) : 0;
+        // Check the raw ID: mt_item_spell_to_magictech_spell would mask
+        // malformed values into unrelated spells. Real IDs fit in a byte.
+        return spell >= 0 && spell < MT_SPELL_COUNT ? magictech_aoe_radius_get(spell) : 0;
     }
 
     if (obj_field_int32_get(obj, OBJ_F_ITEM_SPELL_1) != 10000) {

@@ -197,6 +197,11 @@ TEST(grenade_caution_reads_the_radius_of_the_spell)
         // A malformed item must not index past the spell table.
         obj_field_int32_set(grenade, OBJ_F_ITEM_SPELL_1, MT_SPELL_COUNT);
         CHECK_INT(item_weapon_aoe_radius(grenade), 0);
+        // Nor turn a corrupt ID into a real spell by dropping the high bits.
+        obj_field_int32_set(grenade, OBJ_F_ITEM_SPELL_1, EXPLOSIVE + 256);
+        CHECK_INT(item_weapon_aoe_radius(grenade), 0);
+        obj_field_int32_set(grenade, OBJ_F_ITEM_SPELL_1, EXPLOSIVE - 256);
+        CHECK_INT(item_weapon_aoe_radius(grenade), 0);
     }
 
     end();
