@@ -1404,6 +1404,14 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=timeevent_add_delay"
     "-Wl,--wrap=anim_play_blood_splotch_fx"
 )
+
+# Needs local game data and a display; run manually, not through ctest.
+add_executable(arcanum-cast-test EXCLUDE_FROM_ALL
+    "../src/main.c"
+    "test_interrupted_cast_game.c"
+)
+target_link_libraries(arcanum-cast-test PRIVATE arcanum-game)
+target_link_options(arcanum-cast-test PRIVATE "-Wl,--wrap=replay_ui_tick")
 endif() # ARCANUM_TESTS_GNU_LINK
 
 # The CE half of the archive differential. `arcanum-work/scripts/verify_dbmaker.py`

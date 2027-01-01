@@ -1150,13 +1150,19 @@ void anim_interrupted_cast_end(AnimRunInfo* run_info, int goal)
 
     if (!feature_enabled(FEATURE_INTERRUPTED_CASTS_END)
         || (run_info->goals[goal].type != AG_THROW_SPELL
-            && run_info->goals[goal].type != AG_THROW_SPELL_W_CAST_ANIM)
-        || (run_info->flags & 0x08) != 0) {
+            && run_info->goals[goal].type != AG_THROW_SPELL_W_CAST_ANIM)) {
         return;
     }
 
     spell = run_info->goals[goal].params[AGDATA_SPELL_DATA].data;
     if (spell == -1) {
+        return;
+    }
+
+    // The action-frame bit belongs to the current cast. A second spell
+    // queued below it by anim_subgoal_add_func hasn't started yet.
+    if ((run_info->flags & 0x08) != 0
+        && run_info->goals[run_info->current_goal].params[AGDATA_SPELL_DATA].data == spell) {
         return;
     }
 

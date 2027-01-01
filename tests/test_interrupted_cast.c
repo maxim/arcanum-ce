@@ -50,8 +50,22 @@ void __wrap_magictech_missile_cancelled(int mt_id)
     cancelled_id = mt_id;
 }
 
-// One goal on a run slot, carrying spell run 7.
 static AnimRunInfo cast_run;
+
+static bool cancel_goal(int index, bool on)
+{
+    settings_init(&settings, "unused");
+    feature_init();
+    release_armed = true;
+    released_id = -1;
+    released_flags = 0xFF;
+    released_count = 0;
+    settings_set_value(&settings, feature_key(FEATURE_INTERRUPTED_CASTS_END), on ? 1 : 0);
+    anim_interrupted_cast_end(&cast_run, index);
+    release_armed = false;
+    settings_exit(&settings);
+    return released_count > 0;
+}
 
 static bool interrupt(int goal, unsigned int extra_flags, bool on)
 {
@@ -62,18 +76,25 @@ static bool interrupt(int goal, unsigned int extra_flags, bool on)
     cast_run.goals[0].params[AGDATA_SPELL_DATA].data = 7;
     cast_run.goals[1].type = goal;
     cast_run.goals[1].params[AGDATA_SPELL_DATA].data = 7;
+    return cancel_goal(1, on);
+}
 
-    settings_init(&settings, "unused");
-    feature_init();
-    release_armed = true;
-    released_id = -1;
-    released_flags = 0xFF;
-    released_count = 0;
-    settings_set_value(&settings, feature_key(FEATURE_INTERRUPTED_CASTS_END), on ? 1 : 0);
-    anim_interrupted_cast_end(&cast_run, 1);
-    release_armed = false;
-    settings_exit(&settings);
-    return released_count > 0;
+TEST(a_paid_cast_does_not_protect_the_spell_queued_behind_it)
+{
+    // The waiting goal goes at the bottom of the stack.
+    memset(&cast_run, 0, sizeof(cast_run));
+    cast_run.flags = 0x01 | 0x08;
+    cast_run.current_goal = 1;
+    cast_run.goals[0].type = AG_THROW_SPELL;
+    cast_run.goals[0].params[AGDATA_SPELL_DATA].data = 8;
+    cast_run.goals[1].type = AG_ATTEMPT_SPELL;
+    cast_run.goals[1].params[AGDATA_SPELL_DATA].data = 7;
+
+    CHECK(!cancel_goal(0, false));
+    CHECK(cancel_goal(0, true));
+    CHECK_INT(released_id, 8);
+    CHECK_INT((int)released_flags, 0);
+    CHECK_INT(cast_run.goals[1].params[AGDATA_SPELL_DATA].data, 7);
 }
 
 TEST(an_interrupted_throw_spell_keeps_its_run_stock_and_releases_it_under_the_switch)
@@ -228,4 +249,5 @@ void test_interrupted_cast_suite(void)
     RUN(a_freed_spell_run_is_forgotten_by_the_cast_goals_naming_it_under_the_switch);
     RUN(an_interrupted_throw_spell_keeps_its_run_stock_and_releases_it_under_the_switch);
     RUN(a_begun_spell_and_an_attempt_are_left_to_their_own_cleanup);
+    RUN(a_paid_cast_does_not_protect_the_spell_queued_behind_it);
 }
