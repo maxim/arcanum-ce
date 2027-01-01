@@ -68,6 +68,8 @@ set(SRCS
     "src/game/background.h"
     "src/game/blackroot.c"
     "src/game/blackroot.h"
+    "src/game/campaign_fixes.c"
+    "src/game/campaign_fixes.h"
     "src/game/bless.c"
     "src/game/bless.h"
     "src/game/brightness.c"

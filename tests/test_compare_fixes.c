@@ -855,6 +855,11 @@ void __wrap_object_list_location(int64_t loc, unsigned int flags, ObjectList* li
 {
     extern bool test_trap_tile(int64_t loc, ObjectList* list);
     if ((flags == OBJ_TM_TRAP || flags == OBJ_TM_CRITTER) && test_trap_tile(loc, list)) return;
+    extern int64_t raised_off_map; // test_campaign_fixes.c
+    if (raised_off_map != OBJ_HANDLE_NULL) {
+        object_list_followers(raised_off_map, list);
+        return;
+    }
     if (sleeper == OBJ_HANDLE_NULL || flags != OBJ_TM_SCENERY) {
         __real_object_list_location(loc, flags, list);
         return;

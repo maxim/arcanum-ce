@@ -12,6 +12,7 @@
 #include "game/anim.h"
 #include "game/animfx.h"
 #include "game/armor_rules.h"
+#include "game/campaign_fixes.h"
 #include "game/ci.h"
 #include "game/combat_feedback.h"
 #include "game/creature_rules.h"
@@ -2978,6 +2979,11 @@ void combat_heal(CombatContext* combat)
 
     if (v2 && type != OBJ_TYPE_PC) {
         ai_timeevent_schedule(combat->target_obj);
+    }
+
+    // CE: see `loghaire resurrection`.
+    if (v2 && (combat->dam_flags & CDF_REANIMATE) == 0 && !critter_is_dead(combat->target_obj)) {
+        campaign_raised(combat->target_obj);
     }
 
     if (type == OBJ_TYPE_NPC) {

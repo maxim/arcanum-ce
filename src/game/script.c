@@ -334,7 +334,6 @@ static void script_set_obj(ScriptFocusObject type, int index, ScriptState* state
 static int script_get_value(ScriptValueType type, int index, ScriptState* state);
 static void script_set_value(ScriptValueType type, int index, ScriptState* state, int value);
 static int script_skip_to_loop_end(ScriptState* state);
-static bool script_entry_get(Script* scr, unsigned int index, ScriptCondition* entry);
 static bool script_file_entry_get(ScriptFile* script_file, unsigned int index, ScriptCondition* entry);
 static ScriptFile* script_lock(int script_id);
 static void script_unlock(int script_id);

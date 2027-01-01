@@ -379,4 +379,9 @@ FEATURE(SINGLE_TURN_START, "single turn start", false)
 // make this branch reachable. Based on adraenor's arcanum-modern 464865fa.
 FEATURE(THORVALD_SPECTACLES, "thorvald spectacles", false)
 
+// Raising King Loghaire runs a "flag reset" that marks him dead again, where
+// the same resets for others clear the mark. The ending then mourns a living
+// king. Clear it once he's alive. Based on adraenor's arcanum-modern 783c78af.
+FEATURE(LOGHAIRE_RESURRECTION, "loghaire resurrection", false)
+
 // clang-format on

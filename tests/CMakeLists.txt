@@ -146,6 +146,7 @@ target_sources(arcanum-tests PRIVATE
     "test_compare_fixes.c"
     "test_imports.c"
     "test_blackroot.c"
+    "test_campaign_fixes.c"
     "test_thorvald.c"
     "test_dialog_conditions.c"
     "test_dialog_options.c"
@@ -1386,6 +1387,9 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=item_transfer"
     "-Wl,--wrap=object_drop"
     "-Wl,--wrap=object_set_current_aid"
+    # test_campaign_fixes: raise somebody who isn't on a map.
+    "-Wl,--wrap=object_flags_unset"
+    "-Wl,--wrap=magictech_error_unressurectable"
     "-Wl,--wrap=object_set_offset"
     "-Wl,--wrap=item_find_free_inv_loc_for_insertion"
     "-Wl,--wrap=object_list_vicinity"

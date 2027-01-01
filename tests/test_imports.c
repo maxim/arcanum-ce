@@ -110,6 +110,8 @@ TEST(a_dead_target_and_our_own_follower_do_not_lock_combat)
 void __real_object_set_current_aid(int64_t obj, tig_art_id_t aid);
 void __wrap_object_set_current_aid(int64_t obj, tig_art_id_t aid)
 {
+    extern int64_t raised_off_map; // test_campaign_fixes.c
+    if (raised_off_map && raised_off_map == obj) return;
     if (!actor || actor != obj) __real_object_set_current_aid(obj, aid);
 }
 

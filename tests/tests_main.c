@@ -112,6 +112,7 @@ void test_effect_parse_suite(void);
 #if ARCANUM_TESTS_GNU_LINK
 void test_blackroot_suite(void);
 void test_thorvald_suite(void);
+void test_campaign_fixes_suite(void);
 void test_dialog_conditions_suite(void);
 void test_out_of_range_lines_suite(void);
 #endif
@@ -255,6 +256,7 @@ int main(void)
 #if ARCANUM_TESTS_GNU_LINK
     test_blackroot_suite();
     test_thorvald_suite();
+    test_campaign_fixes_suite();
     test_dialog_conditions_suite();
     test_out_of_range_lines_suite();
 #endif
