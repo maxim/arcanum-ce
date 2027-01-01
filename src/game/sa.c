@@ -321,6 +321,7 @@ void sa_read_mem(SizeableArray** sa_ptr, uint8_t** data)
 bool sa_read_no_dealloc(SizeableArray** sa_ptr, TigFile* stream)
 {
     SizeableArray sa;
+    SizeableArray* loaded;
     int size;
 
     if (tig_file_fread(&sa, sizeof(sa), 1, stream) != 1) {
@@ -348,18 +349,23 @@ bool sa_read_no_dealloc(SizeableArray** sa_ptr, TigFile* stream)
 
     size = sa_byte_size(&sa);
 
-    *sa_ptr = (SizeableArray*)MALLOC(size);
-    (*sa_ptr)->size = sa.size;
-    (*sa_ptr)->count = sa.count;
-    (*sa_ptr)->bitset_id = sa.bitset_id;
+    loaded = (SizeableArray*)MALLOC(size);
+    loaded->size = sa.size;
+    loaded->count = sa.count;
+    loaded->bitset_id = sa.bitset_id;
 
-    if (size - sizeof(SizeableArray) != 0) {
-        if (tig_file_fread(sa_data(*sa_ptr), size - sizeof(SizeableArray), 1, stream) != 1) {
-            return false;
-        }
+    // CE: the stored bitset index is from whoever wrote the file. Keep the
+    // array back until it has a bitset of its own, or freeing an object that
+    // was read halfway frees some other object's bitset.
+    if ((size - sizeof(SizeableArray) != 0
+            && tig_file_fread(sa_data(loaded), size - sizeof(SizeableArray), 1, stream) != 1)
+        || !bitset_read_file(&(loaded->bitset_id), stream)) {
+        FREE(loaded);
+        return false;
     }
 
-    return bitset_read_file(&((*sa_ptr)->bitset_id), stream);
+    *sa_ptr = loaded;
+    return true;
 }
 
 /**

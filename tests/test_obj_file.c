@@ -14,12 +14,15 @@
 
 #include "game/obj.h"
 #include "game/obj_file.h"
+#include "game/obj_private.h"
+#include "game/sa.h"
 
 #include "obj_harness.h"
 #include "test_harness.h"
 
 #define FIXTURE_PROTO_PATH "./arcanum_test_malformed.pro"
 #define FIXTURE_INST_PATH "./arcanum_test_malformed.mob"
+#define FIXTURE_ARRAY_PATH "./arcanum_test_cut_off.arr"
 
 static void put_i16(uint8_t* dst, int16_t value)
 {
@@ -162,8 +165,58 @@ TEST(file_reader_rejects_instance_negative_field_count)
     remove_fixture(FIXTURE_INST_PATH);
 }
 
+// The file names the bitset its writer used. An array that's cut off must not
+// be left behind with that name, which is somebody else's here.
+TEST(file_reader_leaves_no_array_behind_when_cut_off)
+{
+    uint8_t data[256];
+    SizeableArray* array = NULL;
+    SizeableArray* loaded = NULL;
+    TigFile* stream;
+    FILE* file;
+    size_t size;
+    size_t cut;
+    int value = 7;
+
+    CHECK(obj_harness_init());
+
+    sa_allocate(&array, sizeof(value));
+    sa_set(&array, 3, &value);
+
+    stream = tig_file_fopen(FIXTURE_ARRAY_PATH, "wb");
+    CHECK(stream != NULL);
+    CHECK(sa_write_file(&array, stream));
+    tig_file_fclose(stream);
+
+    file = fopen(FIXTURE_ARRAY_PATH, "rb");
+    CHECK(file != NULL);
+    size = fread(data, 1, sizeof(data), file);
+    fclose(file);
+    CHECK(size > sizeof(SizeableArray) && size < sizeof(data));
+
+    for (cut = 0; cut <= size; cut++) {
+        CHECK(write_fixture(FIXTURE_ARRAY_PATH, data, cut));
+        stream = tig_file_fopen(FIXTURE_ARRAY_PATH, "rb");
+        CHECK(stream != NULL);
+        CHECK(sa_read_file(&loaded, stream) == (cut == size));
+        CHECK((loaded != NULL) == (cut == size));
+        tig_file_fclose(stream);
+    }
+
+    value = 0;
+    sa_get(&loaded, 3, &value);
+    CHECK_INT(value, 7);
+    CHECK(loaded->bitset_id != array->bitset_id);
+
+    sa_deallocate(&loaded);
+    CHECK(sa_has(&array, 3));
+    sa_deallocate(&array);
+    remove_fixture(FIXTURE_ARRAY_PATH);
+}
+
 void test_obj_file_suite(void)
 {
+    RUN(file_reader_leaves_no_array_behind_when_cut_off);
     RUN(file_reader_rejects_instance_negative_field_count);
     RUN(file_reader_rejects_prototype_type_out_of_range);
     RUN(memory_reader_rejects_instance_negative_field_count);
@@ -175,4 +228,5 @@ void test_obj_file_suite(void)
     memory_reader_rejects_instance_type_out_of_range();
     file_reader_rejects_prototype_type_out_of_range();
     file_reader_rejects_instance_negative_field_count();
+    file_reader_leaves_no_array_behind_when_cut_off();
 }

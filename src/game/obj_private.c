@@ -588,14 +588,14 @@ bool obj_data_read_file_slow(ObjDataDescriptor* descr, TigFile* stream)
         }
 
         // Always free any existing string before reading a new value.
+        // CE: and forget it, or it's freed again with the object if the length
+        // can't be read.
         if (*(char**)descr->ptr != NULL) {
             FREE(*(char**)descr->ptr);
+            *(char**)descr->ptr = NULL;
         }
 
         if (!presence) {
-            // Not present: previous pointer is already freed, just nullify the
-            // pointer.
-            *(char**)descr->ptr = NULL;
             return true;
         }
 
