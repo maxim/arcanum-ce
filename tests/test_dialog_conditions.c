@@ -23,6 +23,9 @@
 
 #include "game/critter.h"
 #include "game/dialog.h"
+#include "game/feature.h"
+#include "game/gamelib.h"
+#include "game/quest.h"
 #include "game/item.h"
 #include "game/obj.h"
 #include "game/script.h"
@@ -438,8 +441,73 @@ TEST(bad_numbers_do_not_change_an_unrelated_flag_or_wrap_a_limit)
     direct_teardown();
 }
 
+void dialog_build_exchange(DialogState* state, bool replay);
+
+// An interrupted report can have a completed quest but no local farewell
+// flag. Re-enter the paid lines with a real purse and the quest as saved.
+TEST(willoughsby_still_offers_training_without_a_second_reward)
+{
+    char old_module[TIG_MAX_PATH];
+    const char* path = "./arcanum_test_willoughsby.dlg";
+    FILE* stream = fopen(path, "wb");
+    CHECK(stream != NULL);
+    if (stream == NULL) return;
+    fputs("{5}{a}{}{5}{in 5658}{-16}{in 5658}\r\n"
+          "{6}{a}{}{5}{ni 5658}{-16}{}\r\n"
+          "{50}{a}{b}{}{}{}{$$7000, qu1098 4}\r\n"
+          "{51}{a}{}{5}{}{80}{}\r\n"
+          "{56}{a}{}{5}{}{0}{lf4 1}\r\n"
+          "{71}{a}{}{5}{}{73}{}\r\n"
+          "{73}{a}{b}{}{}{}{$$11000, rp 1044, qu1098 4}\r\n"
+          "{74}{a}{}{5}{}{80}{lf5 1}\r\n"
+          "{80}{a}{b}{}{}{}{tr 11 3, rq 2157, rp 1018}\r\n", stream);
+    fclose(stream);
+    CHECK(direct_setup());
+    bool loaded = dialog_load(path, &direct.dlg);
+    remove(path);
+    CHECK(loaded);
+    if (!loaded) {
+        direct_teardown();
+        return;
+    }
+
+    snprintf(old_module, sizeof(old_module), "%s", gamelib_current_module_name_get());
+    gamelib_current_mode_name_set("Arcanum");
+    direct.script_num = 1565;
+    obj_arrayfield_int32_set(direct.pc_obj, OBJ_F_CRITTER_STAT_BASE_IDX, STAT_INTELLIGENCE, 8);
+    PcQuestState quest = { 0 };
+    quest.state = QUEST_STATE_COMPLETED;
+    obj_arrayfield_pc_quest_set(direct.pc_obj, OBJ_F_PC_QUEST_IDX, 1098, &quest);
+    int64_t wallet = purse(direct.pc_obj, 10);
+    CHECK(!feature_default(FEATURE_WILLOUGHSBY_REWARD));
+    feature_override(FEATURE_WILLOUGHSBY_REWARD, true);
+    direct.status_num = 50;
+    dialog_build_exchange(&direct, false);
+    CHECK_INT(item_gold_get(direct.pc_obj), 10);
+    CHECK_INT(direct.option_response_nums[0], 80);
+    direct.status_num = 73;
+    dialog_build_exchange(&direct, false);
+    CHECK_INT(item_gold_get(direct.pc_obj), 10);
+    CHECK_INT(direct.option_response_nums[0], 80);
+
+    gamelib_current_mode_name_set("Vormantown");
+    dialog_build_exchange(&direct, false);
+    CHECK_INT(item_gold_get(direct.pc_obj), 11010);
+    gamelib_current_mode_name_set("Arcanum");
+    feature_override(FEATURE_WILLOUGHSBY_REWARD, false);
+    direct.status_num = 50;
+    dialog_build_exchange(&direct, false);
+    CHECK_INT(item_gold_get(direct.pc_obj), 18010);
+    feature_clear_overrides();
+    gamelib_current_mode_name_set(old_module);
+    obj_harness_destroy(wallet);
+    dialog_unload(direct.dlg);
+    direct_teardown();
+}
+
 void test_dialog_conditions_suite(void)
 {
+    RUN(willoughsby_still_offers_training_without_a_second_reward);
     RUN(bad_numbers_do_not_change_an_unrelated_flag_or_wrap_a_limit);
     RUN(at_most_n_gold_passes_for_a_party_short_of_money);
     RUN(dialogue_only_charges_the_party_for_a_complete_payment);

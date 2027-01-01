@@ -2538,7 +2538,44 @@ static bool dialog_line_matches(int dlg, int num, int iq, int response_val, cons
         && strcmp(entry->actions != NULL ? entry->actions : "", actions) == 0;
 }
 
-// The actions of an NPC line: its own, except for `thorvald spectacles`.
+// Match dialogue mechanics, not translated text. A replacement condition,
+// gender restriction or parent link can change which path this is.
+static bool dialog_path_matches(int dlg, int num, int iq, const char* conditions, int response, const char* actions)
+{
+    DialogFileEntry entry;
+
+    return dialog_line_matches(dlg, num, iq, response, actions, &entry)
+        && entry.parent == -1
+        && (iq == 0 || entry.data.gender == -1)
+        && strcmp(entry.conditions != NULL ? entry.conditions : "", conditions) == 0;
+}
+
+// An Essence of Intellect can wear off between showing and choosing a
+// reply. The diplomat gets the reward, but not the INT 5 training option
+// that leads to the local farewell flag. On return, skip only the completed
+// reward bundle, not training. The smaller fee at 37/41 is paid *after*
+// completion and is not part of either bundle. Lead: adraenor, arcanum-modern.
+static bool willoughsby_already_paid(DialogState* state, int line)
+{
+    int dlg = state->dlg;
+
+    return (line == 50 || line == 73)
+        && state->script_num == 1565
+        && feature_enabled(FEATURE_WILLOUGHSBY_REWARD)
+        && strcmp(gamelib_current_module_name_get(), "Arcanum") == 0
+        && quest_state_get(state->pc_obj, 1098) == QUEST_STATE_COMPLETED
+        && dialog_path_matches(dlg, 5, 5, "in 5658", -16, "in 5658")
+        && dialog_path_matches(dlg, 6, 5, "ni 5658", -16, "")
+        && dialog_path_matches(dlg, 50, 0, "", 0, "$$7000, qu1098 4")
+        && dialog_path_matches(dlg, 51, 5, "", 80, "")
+        && dialog_path_matches(dlg, 56, 5, "", 0, "lf4 1")
+        && dialog_path_matches(dlg, 71, 5, "", 73, "")
+        && dialog_path_matches(dlg, 73, 0, "", 0, "$$11000, rp 1044, qu1098 4")
+        && dialog_path_matches(dlg, 74, 5, "", 80, "lf5 1")
+        && dialog_path_matches(dlg, 80, 0, "", 0, "tr 11 3, rq 2157, rp 1018");
+}
+
+// The actions of an NPC line, with optional campaign repairs.
 //
 // Thorvald (script 1066) gives up his spectacles at 235 and 674 with `in-2806`,
 // which moves the pair he carries and does nothing once it's gone. At 681 he
@@ -2552,6 +2589,10 @@ static char* dialog_npc_line_actions(DialogState* state, const DialogFileEntry* 
 {
     DialogFileEntry handover;
     DialogFileEntry other;
+
+    if (willoughsby_already_paid(state, line->num)) {
+        return NULL;
+    }
 
     if (line->num == 681
         && state->script_num == 1066

@@ -394,4 +394,8 @@ FEATURE(VOLLINGER_RESURRECTION, "vollinger resurrection", false)
 // game's own unused voice. Based on adraenor's arcanum-modern 783c78af.
 FEATURE(SHROUDED_HILLS_ENDING, "shrouded hills ending", false)
 
+// A temporary Intelligence boost can expire mid-report, leaving the
+// diplomat paid but not trained. Let them finish without paying twice.
+FEATURE(WILLOUGHSBY_REWARD, "willoughsby reward", false)
+
 // clang-format on
