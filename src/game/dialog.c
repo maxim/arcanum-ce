@@ -1468,6 +1468,21 @@ static bool dialog_option_qualifies(DialogState* a1, DialogFileEntry* entry,
         return !dialog_check_conditions(a1, other.conditions);
     }
 
+    // Thorvald's 533 requires the Wheel Clan to be both marked and unmarked.
+    // 320 asks the same question, and both answers record the explanation.
+    // Borrow 320's test: marked (1040), not yet explained (1035).
+    const char* explanation = "gf1035 1, gf2526 1, ru2027, gf2701 1";
+    if (entry->num == 533 && a1->script_num == 1066 && a1->status_num == 526
+        && feature_enabled(FEATURE_THORVALD_QUESTION)
+        && strcmp(gamelib_current_module_name_get(), "Arcanum") == 0
+        && dialog_reply_matches(a1->dlg, 533, "gf1040 0,gf1040 1", 152, "", &check)
+        && dialog_reply_matches(a1->dlg, 320, "gf1035 0,gf1040 1", 325, "", &other)
+        && dialog_line_matches(a1->dlg, 526, 0, 0, "", &check)
+        && dialog_line_matches(a1->dlg, 152, 0, 0, explanation, &check)
+        && dialog_line_matches(a1->dlg, 325, 0, 0, explanation, &check)) {
+        return dialog_check_conditions(a1, other.conditions);
+    }
+
     return entry->conditions == NULL || dialog_check_conditions(a1, entry->conditions);
 }
 

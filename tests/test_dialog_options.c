@@ -28,6 +28,7 @@
 #include "game/feature.h"
 #include "game/gamelib.h"
 #include "game/obj.h"
+#include "game/script.h"
 #include "game/stat.h"
 
 #include "obj_harness.h"
@@ -556,9 +557,40 @@ TEST(mcpherson_offers_one_of_two_replies_to_each_race)
     check_reply(MCPHERSON("ra -1, ra -7, ra -8, ra -11", "re-1"), 1510, 17, RACE_HUMAN, FEATURE_MCPHERSON_REPLY, 0, 0);
 }
 
+#define THORVALD(conditions, target)                               \
+    "{152}{a}{b}{}{}{}{gf1035 1, gf2526 1, ru2027, gf2701 1}\r\n" \
+    "{317}{a}{b}{}{}{}{}\r\n"                                     \
+    "{320}{a}{}{5}{" conditions "}{325}{}\r\n"                    \
+    "{325}{a}{b}{}{}{}{gf1035 1, gf2526 1, ru2027, gf2701 1}\r\n" \
+    "{526}{a}{b}{}{}{}{}\r\n"                                     \
+    "{533}{a}{}{5}{gf1040 0,gf1040 1}{" target "}{}\r\n"
+
+TEST(thorvald_only_answers_after_marking_and_before_explaining)
+{
+    extern int* script_global_flags;
+    int* previous = script_global_flags;
+    int flags[MAX_GLOBAL_FLAGS] = { 0 };
+    const char* body = THORVALD("gf1035 0,gf1040 1", "152");
+
+    CHECK(!feature_default(FEATURE_THORVALD_QUESTION));
+    script_global_flags = flags;
+    for (int explained = 0; explained <= 1; explained++) {
+        for (int marked = 0; marked <= 1; marked++) {
+            script_global_flag_set(1035, explained);
+            script_global_flag_set(1040, marked);
+            check_reply(body, 1066, 526, RACE_HUMAN, FEATURE_THORVALD_QUESTION, marked && !explained ? 533 : 0, 0);
+        }
+    }
+    script_global_flag_set(1035, 0);
+    check_reply(THORVALD("gf1040 1", "152"), 1066, 526, RACE_HUMAN, FEATURE_THORVALD_QUESTION, 0, 0);
+    check_reply(THORVALD("gf1035 0,gf1040 1", "325"), 1066, 526, RACE_HUMAN, FEATURE_THORVALD_QUESTION, 0, 0);
+    script_global_flags = previous;
+}
+
 void test_dialog_options_suite(void)
 {
     RUN(mcpherson_offers_one_of_two_replies_to_each_race);
+    RUN(thorvald_only_answers_after_marking_and_before_explaining);
     RUN(a_high_byte_is_not_the_end_of_dialogue);
     RUN(expanded_player_name_stays_in_its_option);
     RUN(the_first_of_twelve_dialogue_files_is_still_parsed);

@@ -413,4 +413,8 @@ FEATURE(GRENADE_LAUNCHER_BLAST, "grenade launcher blast", false)
 // race checks on one reply. Offer it to the races his other reply excludes.
 FEATURE(MCPHERSON_REPLY, "mcpherson reply", false)
 
+// Once the Wheel Clan is marked, let the player ask Thorvald what else is
+// needed until he's explained it. From adraenor's arcanum-modern 464865fa.
+FEATURE(THORVALD_QUESTION, "thorvald question", false)
+
 // clang-format on
