@@ -5339,6 +5339,17 @@ bool combat_check_move_to(int64_t source_obj, int64_t target_loc)
     return combat_check_action_points(source_obj, combat_move_cost(source_obj, target_loc, false));
 }
 
+// Preview the restored attack click as the throw it dispatches. The dagger's
+// ordinary weapon skill and speed still apply outside this branch.
+bool combat_preview_wielded_throw(int64_t weapon_obj)
+{
+    return feature_enabled(FEATURE_THROWN_WEAPON_TARGET)
+        && weapon_obj != OBJ_HANDLE_NULL
+        && obj_field_int32_get(weapon_obj, OBJ_F_TYPE) == OBJ_TYPE_WEAPON
+        && (obj_field_int32_get(weapon_obj, OBJ_F_WEAPON_FLAGS) & OWF_DEFAULT_THROWS) != 0
+        && item_check_remove(weapon_obj) == ITEM_CANNOT_OK;
+}
+
 // 0x4B78D0
 bool combat_check_attack(int64_t source_obj, int64_t target_obj)
 {
@@ -5351,9 +5362,12 @@ bool combat_check_attack(int64_t source_obj, int64_t target_obj)
         return combat_check_action_points(source_obj, 0);
     }
 
-    action_points = combat_attack_cost(source_obj);
-
     weapon_obj = item_wield_get(source_obj, ITEM_INV_LOC_WEAPON);
+    if (combat_preview_wielded_throw(weapon_obj)) {
+        return combat_check_action_points(source_obj, combat_throw_cost(source_obj));
+    }
+
+    action_points = combat_weapon_attack_cost(source_obj, weapon_obj);
     if (weapon_obj == OBJ_HANDLE_NULL
         || item_weapon_range(weapon_obj, source_obj) <= 1) {
         source_loc = obj_field_int64_get(source_obj, OBJ_F_LOCATION);

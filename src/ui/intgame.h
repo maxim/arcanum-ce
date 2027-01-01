@@ -126,6 +126,7 @@ void intgame_spell_maintain_refresh(int slot, bool active);
 void intgame_refresh_cursor(void);
 void intgame_item_mode_cursor_set(int art_num);
 void intgame_examine_object(int64_t pc_obj, int64_t target_obj, char* str);
+int intgame_combat_target_chance(int64_t pc_obj, int64_t target_obj, unsigned int* flags);
 bool intgame_examine_portrait(int64_t pc_obj, int64_t target_obj, int* portrait_ptr);
 tig_art_id_t intgame_item_icon_art_id_get(int64_t obj);
 void intgame_message_window_display_attack(int64_t obj);

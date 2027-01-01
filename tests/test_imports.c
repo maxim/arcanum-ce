@@ -449,6 +449,77 @@ TEST(wielded_throws_keep_the_opponent_only_when_enabled)
     check_wielded_throw(OBJ_TYPE_NPC, true, 4);
 }
 
+static void check_attack_preview(int chance, int cost)
+{
+    unsigned int flags;
+    CHECK_INT(intgame_combat_target_chance(actor, opponent, &flags), chance);
+    intgame_target_interact(actor, opponent);
+    CHECK_INT(combat_required_action_points_get(), cost);
+    CHECK_INT(combat_action_points, 10);
+    CHECK_INT(item_wield_get(actor, ITEM_INV_LOC_WEAPON), dagger);
+}
+
+TEST(wielded_throw_preview_matches_release)
+{
+    int previous_cost = combat_required_action_points_get();
+    int64_t x, y;
+    location_limits_get(&x, &y);
+    location_limits_set(200, 200);
+    for (int uap = 0; uap <= 1; uap++) {
+        for (int aimed = 0; aimed <= 1; aimed++) {
+            equip_dagger(OBJ_TYPE_PC, 10);
+            basic_skill_points_set(actor, BASIC_SKILL_THROWING, 2);
+            feature_override(FEATURE_UAP_FIXES, uap);
+            feature_override(FEATURE_CALLED_SHOT_UI, true);
+            feature_override(FEATURE_CALLED_SHOT_THROWS, aimed);
+            called_shot_select(HIT_LOC_HEAD);
+
+            // Melee starts at 37, Throwing at 121. The observer recorded
+            // 30 for light and another 50 only on the aimed throw.
+            feature_override(FEATURE_THROWN_WEAPON_TARGET, false);
+            check_attack_preview(7, 5);
+            feature_override(FEATURE_THROWN_WEAPON_TARGET, true);
+            check_attack_preview(aimed ? 41 : 91, uap ? 4 : 0);
+
+            // Seed 41 rolls 18 unaimed and 81 aimed (no random location).
+            int cost = combat_required_action_points_get();
+            click_opponent();
+            release_dagger(opponent, aimed ? HIT_LOC_HEAD : HIT_LOC_TORSO, 10 - cost, !aimed);
+            combat_check_action_points(actor, previous_cost);
+            finish_throw();
+        }
+    }
+    location_limits_set(x, y);
+}
+
+TEST(only_removable_default_throws_get_the_throw_preview)
+{
+    int previous_cost = combat_required_action_points_get();
+    equip_dagger(OBJ_TYPE_PC, 10);
+    obj_field_int32_set(dagger, OBJ_F_ITEM_FLAGS, OIF_NO_DROP);
+    check_attack_preview(7, 5);
+    obj_field_int32_set(dagger, OBJ_F_ITEM_FLAGS, 0);
+    int flags = obj_field_int32_get(dagger, OBJ_F_WEAPON_FLAGS);
+    obj_field_int32_set(dagger, OBJ_F_WEAPON_FLAGS, flags & ~OWF_DEFAULT_THROWS);
+    check_attack_preview(7, 5);
+
+    // The click throws a matching spare first. Give it enough weight to
+    // put the target out of throwing range for that dagger alone.
+    obj_field_int32_set(dagger, OBJ_F_WEAPON_FLAGS, flags);
+    int64_t spare = obj_harness_create_proto(OBJ_TYPE_WEAPON);
+    proto_init_properties(spare, BP_THROWING_DAGGER);
+    obj_field_int32_set(spare, OBJ_F_ITEM_WEIGHT, 10000);
+    obj_arrayfield_obj_set(actor, OBJ_F_CRITTER_INVENTORY_LIST_IDX, 1, spare);
+    obj_field_int32_set(actor, OBJ_F_CRITTER_INVENTORY_NUM, 2);
+    CHECK_INT(item_find_first_matching_prototype(actor, dagger), spare);
+    unsigned int penalties;
+    CHECK_INT(intgame_combat_target_chance(actor, opponent, &penalties), 0);
+    CHECK((penalties & SKILL_INVOCATION_PENALTY_RANGE) != 0);
+    obj_harness_destroy(spare);
+    combat_check_action_points(actor, previous_cost);
+    finish_throw();
+}
+
 TEST(explicit_throw_commands_do_not_need_wielded_targeting)
 {
     for (int enabled = 0; enabled <= 1; enabled++) {
@@ -999,6 +1070,8 @@ void test_imports_suite(void)
     RUN(an_empty_ammo_stack_is_not_an_ingredient);
     RUN(a_cancelled_throw_returns_one_item_without_spending_ap);
     RUN(wielded_throws_keep_the_opponent_only_when_enabled);
+    RUN(wielded_throw_preview_matches_release);
+    RUN(only_removable_default_throws_get_the_throw_preview);
     RUN(explicit_throw_commands_do_not_need_wielded_targeting);
     RUN(a_wielded_throw_commits_aim_independently_of_targeting);
     RUN(a_missed_dagger_scatters_but_still_costs_ap);

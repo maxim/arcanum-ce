@@ -7504,46 +7504,41 @@ void intgame_draw_progress_bar(int a1, int a2, TigRect* rect, int value)
     }
 }
 
-// 0x554830
-// The combat branch of examining a critter: instead of a description, the
-// message window gets the chance to hit it. Effectiveness is the wielded
-// weapon's skill less the invocation's difficulty and any magic/tech penalty,
-// floored at zero when the shot is blocked or out of range, and drawn as a
-// percentage with an icon for each penalty that applies.
-//
-// Reached from `intgame_examine_critter` only when the PC is in combat mode and
-// the target is someone else and still alive.
-void intgame_examine_combat_target(int64_t pc_obj, int64_t target_obj)
+// The percentage and penalty icons for the combat target under the cursor.
+int intgame_combat_target_chance(int64_t pc_obj, int64_t target_obj, unsigned int* flags)
 {
-    tig_window_handle_t window_handle;
     int64_t weapon_obj;
     int skill;
     int effectiveness;
     SkillInvocation skill_invocation;
     int v3;
-    TigRect rect;
-    char str[20];
-    int penalty;
-    int slot;
-    MesFileEntry mes_file_entry;
 
-    window_handle = intgame_rotwin_text_frame[intgame_iso_window_type].window_handle;
-    if (intgame_is_compact_interface()) {
-        window_handle = compact_ui_message_window_acquire();
+    skill_invocation_init(&skill_invocation);
+    weapon_obj = item_wield_get(pc_obj, ITEM_INV_LOC_WEAPON);
+    if (combat_preview_wielded_throw(weapon_obj)
+        && intgame_mode_get() == INTGAME_MODE_MAIN
+        && inven_ui_drag_item_obj_get() == OBJ_HANDLE_NULL) {
+        // The click uses a matching spare before the equipped dagger. Its
+        // weight and hit bonuses are the ones that matter for this roll.
+        int64_t spare = item_find_first_matching_prototype(pc_obj, weapon_obj);
+        if (spare != OBJ_HANDLE_NULL) {
+            weapon_obj = spare;
+        }
+        skill = SKILL_THROWING;
+        skill_invocation.hit_loc = called_shot_throw_aim(called_shot_aim_now());
+        if (skill_invocation.hit_loc != HIT_LOC_TORSO) {
+            skill_invocation.flags |= SKILL_INVOCATION_AIM;
+        }
+    } else {
+        skill = item_weapon_skill(weapon_obj);
     }
 
-    // UAP (0x554863): the icon drops two pixels, from y 57 to 59.
-    intgame_message_window_draw_art(window_handle, 582, 207, uap_fixes_enabled() ? 59 : 57);
-
-    weapon_obj = item_wield_get(pc_obj, ITEM_INV_LOC_WEAPON);
-    skill = item_weapon_skill(weapon_obj);
     if (IS_TECH_SKILL(skill)) {
         effectiveness = tech_skill_effectiveness(pc_obj, GET_TECH_SKILL(skill), target_obj);
     } else {
         effectiveness = basic_skill_effectiveness(pc_obj, GET_BASIC_SKILL(skill), target_obj);
     }
 
-    skill_invocation_init(&skill_invocation);
     object_ref_init(pc_obj, &(skill_invocation.source));
     object_ref_init(target_obj, &(skill_invocation.target));
     object_ref_init(weapon_obj, &(skill_invocation.item));
@@ -7570,7 +7565,40 @@ void intgame_examine_combat_target(int64_t pc_obj, int64_t target_obj)
         effectiveness = 0;
     }
 
-    if ((skill_invocation.flags & SKILL_INVOCATION_PENALTY_MASK) != 0) {
+    *flags = skill_invocation.flags;
+    return effectiveness;
+}
+
+// 0x554830
+// The combat branch of examining a critter: instead of a description, the
+// message window gets the chance to hit it. Effectiveness is the attack's
+// skill less the invocation's difficulty and any magic/tech penalty,
+// floored at zero when the shot is blocked or out of range, and drawn as a
+// percentage with an icon for each penalty that applies.
+//
+// Reached from `intgame_examine_critter` only when the PC is in combat mode and
+// the target is someone else and still alive.
+void intgame_examine_combat_target(int64_t pc_obj, int64_t target_obj)
+{
+    tig_window_handle_t window_handle;
+    int effectiveness;
+    unsigned int flags;
+    TigRect rect;
+    char str[20];
+    int penalty;
+    int slot;
+    MesFileEntry mes_file_entry;
+
+    window_handle = intgame_rotwin_text_frame[intgame_iso_window_type].window_handle;
+    if (intgame_is_compact_interface()) {
+        window_handle = compact_ui_message_window_acquire();
+    }
+
+    // UAP (0x554863): the icon drops two pixels, from y 57 to 59.
+    intgame_message_window_draw_art(window_handle, 582, 207, uap_fixes_enabled() ? 59 : 57);
+
+    effectiveness = intgame_combat_target_chance(pc_obj, target_obj, &flags);
+    if ((flags & SKILL_INVOCATION_PENALTY_MASK) != 0) {
         rect.x = 215;
         rect.y = 66;
         rect.width = 64;
@@ -7589,7 +7617,7 @@ void intgame_examine_combat_target(int64_t pc_obj, int64_t target_obj)
                 break;
             }
 
-            if ((intgame_penalty_flags[penalty] & skill_invocation.flags) != 0) {
+            if ((intgame_penalty_flags[penalty] & flags) != 0) {
                 intgame_message_window_draw_art(window_handle,
                     intgame_penalty_icons[penalty],
                     intgame_penalty_slot_x[slot],
