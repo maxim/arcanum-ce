@@ -58,6 +58,7 @@ RULES = {
     'willoughsby-fee': ('willoughsby fee', "Complete Willoughsby's quest whichever way his small fee is offered."),
     'quest-handovers': ('quest handovers', 'Let people take what you hand over and close a quest once you report back.'),
     'agreed-prices': ('agreed prices', 'Hold both sides to an agreed price. Makes a few things dearer.'),
+    'armor-class-once': ('armor class once', 'Count magic armor class once, as described, not twice.'),
     'harm-limit': ('harm limit', "Cap Harm's initial roll at 30 instead of 40."),
     'follower-healing': ('follower healing', 'Prioritize badly hurt allies and avoid ineffective heals.'),
     'follower-casting': ('follower casting', 'Change spell choices and keep fatigue in reserve.'),
@@ -79,7 +80,7 @@ CHOICES = 'desktop-choices.json'
 RESTORED = ('grenade-caution', 'throwing-daggers', 'spell-effects', 'single-turn-start', 'thorvald-spectacles',
             'interrupted-casts', 'launcher-blast', 'mcpherson-reply', 'thorvald-question', 'panarii-greeting',
             'willoughsby-reward', 'loghaire-resurrection', 'vollinger-resurrection', 'shrouded-hills-ending',
-            'willoughsby-fee', 'quest-handovers', 'agreed-prices')
+            'willoughsby-fee', 'quest-handovers', 'agreed-prices', 'armor-class-once')
 ENHANCEMENTS = ('harm-limit', 'follower-healing', 'follower-casting', 'simultaneous-turns', 'level-cap-100')
 PRESETS = {'original': (), 'restored': RESTORED, 'enhanced': RESTORED + ENHANCEMENTS, 'custom': ()}
 

@@ -68,7 +68,7 @@ Choose your **data** first (`stock` or `uap`), then your **rules**. These are th
 | `custom` | Start with Original and choose individual rules. |
 
 ```sh
-# Use the inferred fixes without rebalancing combat.
+# Use the inferred fixes without the rebalances.
 tools/campaign stock "$HOME/Games/Arcanum-restored" create "$game" --preset restored
 # Take the recommended gameplay changes but keep the original grenade decisions.
 tools/campaign stock "$HOME/Games/Arcanum-enhanced" create "$game" \
@@ -77,7 +77,7 @@ tools/campaign stock "$HOME/Games/Arcanum-enhanced" create "$game" \
 
 Repeat `--enable NAME` or `--disable NAME` to adjust a preset at **creation**. Music, extra races and the dialogue bundle are separate choices. The launcher saves the exact selection, not a reference to future versions of a preset. Use the same data profile and directory to `play` without repeating the flags. Pick new rules in a new directory, not halfway through a save. `tools/campaign --help` lists the choices.
 
-**Already playing?** Your saved choices stay as they were. That includes the first Restored preset (grenade caution alone) and the later ones without `willoughsby-fee`, `quest-handovers` or `agreed-prices`. For a new game with an earlier selection, use `--preset custom` and `--enable` each name in the old campaign's `desktop-choices.json`.
+**Already playing?** Your saved choices stay as they were. That includes the first Restored preset (grenade caution alone) and the later ones without `willoughsby-fee`, `quest-handovers`, `agreed-prices` or `armor-class-once`. For a new game with an earlier selection, use `--preset custom` and `--enable` each name in the old campaign's `desktop-choices.json`.
 
 **Why are these restorations optional?** These are inferences about intent, not claims that the original already worked this way.
 
@@ -107,6 +107,7 @@ Repeat `--enable NAME` or `--disable NAME` to adjust a preset at **creation**. M
 | `willoughsby-fee` | If Willoughsby's criticism of a poor treaty offends you, his 3,000 gold still completes the quest, as it does for a polite diplomat. Otherwise you lose the experience and the ending leaves Caladon out. |
 | `quest-handovers` | People take what you hand over and close the quest. Radcliffe keeps his ring, Randver rewards you for bringing Thorvald home, and D'ak Taan accepts a statue or poison you already have. Winde and Thrayne close the quest as failed once you tell them their man is dead. |
 | `agreed-prices` | Hold both sides to an agreed price. **This makes a few things dearer.** Thorvald, Bens, Bingham, Almstead and Hallaway collect what you promised, and won't deal if you can't pay. Parnell no longer pays you to take his pelt, but does sell Gar at the price you settled on. Farad buys the same news once. |
+| `armor-class-once` | Magic that changes armor class counts once, not twice. **Protection gets weaker, yours and your enemies'.** The Sword of Defense gives the 15 it promises instead of 30, Shield of Protection 10 instead of 20, and Blur Sight 30 instead of 60. Curses that take points off armor class are half as bad. |
 | `harm-limit` | Limit Harm's initial damage roll to 30 instead of 40, before modifiers. |
 | `simultaneous-turns` | Allow NPCs outside your party to act together in turn-based combat. |
 | `follower-healing` | Prioritize injured allies and avoid ineffective heals. |

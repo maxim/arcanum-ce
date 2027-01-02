@@ -38,6 +38,7 @@ RESTORATIONS = {
     'willoughsby-fee': 'willoughsby fee',
     'quest-handovers': 'quest handovers',
     'agreed-prices': 'agreed prices',
+    'armor-class-once': 'armor class once',
 }
 PATCH_ONLY = {'thorvald-spectacles', 'mcpherson-reply'}
 CAMPAIGN = UAP | (set(OPTIONS.values()) - {'simultaneous npc turns'}) | {
@@ -156,7 +157,8 @@ esac
                           'panarii-greeting', 'willoughsby-reward', 'loghaire-resurrection',
                           'vollinger-resurrection', 'shrouded-hills-ending']
         fourth = third + ['willoughsby-fee']
-        for count, preset in ((5, second), (14, third), (15, fourth)):
+        fifth = fourth + ['quest-handovers', 'agreed-prices']
+        for count, preset in ((5, second), (14, third), (15, fourth), (17, fifth)):
             self.assertEqual(launcher['RESTORED'][:count], tuple(preset))
             for profile, base in (('stock', STOCK), ('uap', UAP)):
                 names = [name for name in preset if profile == 'uap' or name not in PATCH_ONLY]

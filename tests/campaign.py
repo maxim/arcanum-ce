@@ -25,7 +25,7 @@ RESTORATIONS = {'grenade-caution': 'grenade caution', 'throwing-daggers': 'throw
                 'willoughsby-reward': 'willoughsby reward', 'loghaire-resurrection': 'loghaire resurrection',
                 'vollinger-resurrection': 'vollinger resurrection', 'shrouded-hills-ending': 'shrouded hills ending',
                 'willoughsby-fee': 'willoughsby fee', 'quest-handovers': 'quest handovers',
-                'agreed-prices': 'agreed prices'}
+                'agreed-prices': 'agreed prices', 'armor-class-once': 'armor class once'}
 
 
 def check(value, message):
