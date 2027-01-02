@@ -77,7 +77,7 @@ tools/campaign stock "$HOME/Games/Arcanum-enhanced" create "$game" \
 
 Repeat `--enable NAME` or `--disable NAME` to adjust a preset at **creation**. Music, extra races and the dialogue bundle are separate choices. The launcher saves the exact selection, not a reference to future versions of a preset. Use the same data profile and directory to `play` without repeating the flags. Pick new rules in a new directory, not halfway through a save. `tools/campaign --help` lists the choices.
 
-**Already playing?** Your saved choices stay as they were. That includes the first Restored preset (grenade caution alone) and the later ones without `willoughsby-fee`. For a new game with an earlier selection, use `--preset custom` and `--enable` each name in the old campaign's `desktop-choices.json`.
+**Already playing?** Your saved choices stay as they were. That includes the first Restored preset (grenade caution alone) and the later ones without `willoughsby-fee`, `quest-handovers` or `agreed-prices`. For a new game with an earlier selection, use `--preset custom` and `--enable` each name in the old campaign's `desktop-choices.json`.
 
 **Why are these restorations optional?** These are inferences about intent, not claims that the original already worked this way.
 
@@ -105,6 +105,8 @@ Repeat `--enable NAME` or `--disable NAME` to adjust a preset at **creation**. M
 | `vollinger-resurrection` | Let Vollinger's existing post-resurrection dialogue run after he's raised, instead of vetoing the attempt while he's dead. |
 | `shrouded-hills-ending` | If the bridge dispute is unresolved, use the game's unused narration and the town's ruins picture in the ending instead of a page of credits. |
 | `willoughsby-fee` | If Willoughsby's criticism of a poor treaty offends you, his 3,000 gold still completes the quest, as it does for a polite diplomat. Otherwise you lose the experience and the ending leaves Caladon out. |
+| `quest-handovers` | People take what you hand over and close the quest. Radcliffe keeps his ring, Randver rewards you for bringing Thorvald home, and D'ak Taan accepts a statue or poison you already have. Winde and Thrayne close the quest as failed once you tell them their man is dead. |
+| `agreed-prices` | Hold both sides to an agreed price. **This makes a few things dearer.** Thorvald, Bens, Bingham, Almstead and Hallaway collect what you promised, and won't deal if you can't pay. Parnell no longer pays you to take his pelt, but does sell Gar at the price you settled on. Farad buys the same news once. |
 | `harm-limit` | Limit Harm's initial damage roll to 30 instead of 40, before modifiers. |
 | `simultaneous-turns` | Allow NPCs outside your party to act together in turn-based combat. |
 | `follower-healing` | Prioritize injured allies and avoid ineffective heals. |
