@@ -3090,7 +3090,9 @@ void MTComponentCast_ProcFunc(void)
     // its spell 203 - so it inherits the mark.
     if ((magictech_cur_run_info->flags & MAGICTECH_RUN_CE_ON_HIT) != 0) {
         mt_invocation.flags |= MAGICTECH_INVOCATION_CE_ON_HIT;
-    } else if (magictech_cur_run_info->spell == SPELL_LAUNCHER_HIT
+    }
+
+    if (magictech_cur_run_info->spell == SPELL_LAUNCHER_HIT
         && mt_invocation.spell == SPELL_BLAST_LAUNCHER
         && magictech_launcher_shot(magictech_cur_run_info)) {
         mt_invocation.flags |= MAGICTECH_INVOCATION_CE_LAUNCHER_BLAST;

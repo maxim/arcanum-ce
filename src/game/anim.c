@@ -3877,6 +3877,22 @@ bool anim_timeevent_process(TimeEvent* timeevent)
 
         anim_subnode_pre_callback(run_info);
 
+        // Without a casting overlay, Begin terminates the goal. An NPC
+        // would pay its last movement requirement again for each half of
+        // the explosion. Identify the shot before Begin frees the spell.
+        bool launcher_shot = false;
+        if (goal_subnode->func == anim_begin_spell
+            && goal_subnode->success_state == ANIM_FLOW_TERMINATE
+            && feature_enabled(FEATURE_GRENADE_LAUNCHER_BLAST)
+            && combat_turn_based_is_active()
+            && !player_is_local_pc_obj(run_info->anim_obj)
+            && combat_required_action_points_of(run_info->anim_obj) > 0) {
+            MagicTechRunInfo* spell;
+            launcher_shot = magictech_id_to_run_info(run_info->params[0].data, &spell)
+                && spell->parent_obj.obj == run_info->anim_obj
+                && magictech_launcher_shot(spell);
+        }
+
         bool rc = goal_subnode->func(run_info);
 
         anim_subnode_post_callback(run_info, rc);
@@ -3951,7 +3967,7 @@ bool anim_timeevent_process(TimeEvent* timeevent)
 
             if ((state_change & ANIM_FLOW_TERMINATE) == ANIM_FLOW_TERMINATE) {
                 run_info->flags |= 0x02;
-                if (combat_turn_based_is_active() && !player_is_local_pc_obj(run_info->anim_obj)) {
+                if (!launcher_shot && combat_turn_based_is_active() && !player_is_local_pc_obj(run_info->anim_obj)) {
                     combat_consume_action_points(run_info->anim_obj, combat_required_action_points_of(run_info->anim_obj));
                 }
 
