@@ -539,9 +539,9 @@ static void check_reply(const char* body, int script, int node, int race, Featur
     dialog_unload(state.dlg);
 }
 
-#define MCPHERSON(exclusions, action)                             \
-    "{17}{a}{b}{}{}{}{}\r\n"                                     \
-    "{21}{a}{}{5}{" exclusions "}{28}{re -5}\r\n"                \
+#define MCPHERSON(exclusions, action)                           \
+    "{17}{a}{b}{}{}{}{}\r\n"                                    \
+    "{21}{a}{}{5}{" exclusions "}{28}{re -5}\r\n"               \
     "{22}{a}{}{5}{ra 1, ra 7, ra 8, ra 11}{28}{" action "}\r\n" \
     "{28}{a}{b}{}{}{}{}\r\n"
 
@@ -557,7 +557,7 @@ TEST(mcpherson_offers_one_of_two_replies_to_each_race)
     check_reply(MCPHERSON("ra -1, ra -7, ra -8, ra -11", "re-1"), 1510, 17, RACE_HUMAN, FEATURE_MCPHERSON_REPLY, 0, 0);
 }
 
-#define THORVALD(conditions, target)                               \
+#define THORVALD(conditions, target)                              \
     "{152}{a}{b}{}{}{}{gf1035 1, gf2526 1, ru2027, gf2701 1}\r\n" \
     "{317}{a}{b}{}{}{}{}\r\n"                                     \
     "{320}{a}{}{5}{" conditions "}{325}{}\r\n"                    \

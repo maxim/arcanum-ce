@@ -1233,7 +1233,8 @@ TEST(panarii_greeting_reaches_the_matching_dialogue_not_script)
           "{8}{a}{b}{}{}{}{}\r\n"
           "{9}{a}{}{5}{}{14}{}\r\n"
           "{11}{a}{}{-4}{}{14}{}\r\n"
-          "{14}{a}{b}{}{}{}{}\r\n", stream);
+          "{14}{a}{b}{}{}{}{}\r\n",
+        stream);
     fclose(stream);
     DialogState state = { 0 };
     state.script_num = 2025;

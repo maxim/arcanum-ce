@@ -25,9 +25,9 @@
 #include "game/dialog.h"
 #include "game/feature.h"
 #include "game/gamelib.h"
-#include "game/quest.h"
 #include "game/item.h"
 #include "game/obj.h"
+#include "game/quest.h"
 #include "game/script.h"
 #include "game/stat.h"
 
@@ -448,16 +448,16 @@ void test_release_dialog_script(void);
 // Successful negotiations lead to report 4. Reply -16 dispatches by score.
 static void setup_report(ScriptCondition* lines)
 {
-    lines[10] = (ScriptCondition){ SCT_EQ, { SVT_GL_FLAG, SVT_NUMBER }, { 2227, 1 },
+    lines[10] = (ScriptCondition) { SCT_EQ, { SVT_GL_FLAG, SVT_NUMBER }, { 2227, 1 },
         { SAT_GOTO, { SVT_NUMBER }, { 14 } } };
-    lines[14].action = (ScriptAction){ SAT_DIALOG, { SVT_NUMBER }, { 4 } };
-    lines[16] = (ScriptCondition){ SCT_LE, { SVT_GL_VAR, SVT_NUMBER }, { 1028, 1 },
+    lines[14].action = (ScriptAction) { SAT_DIALOG, { SVT_NUMBER }, { 4 } };
+    lines[16] = (ScriptCondition) { SCT_LE, { SVT_GL_VAR, SVT_NUMBER }, { 1028, 1 },
         { SAT_DIALOG, { SVT_NUMBER }, { 10 } }, { SAT_GOTO, { SVT_NUMBER }, { 18 } } };
-    lines[18] = (ScriptCondition){ SCT_LE, { SVT_GL_VAR, SVT_NUMBER }, { 1028, 25 },
+    lines[18] = (ScriptCondition) { SCT_LE, { SVT_GL_VAR, SVT_NUMBER }, { 1028, 25 },
         { SAT_DIALOG, { SVT_NUMBER }, { 30 } }, { SAT_GOTO, { SVT_NUMBER }, { 20 } } };
-    lines[20] = (ScriptCondition){ SCT_LE, { SVT_GL_VAR, SVT_NUMBER }, { 1028, 37 },
+    lines[20] = (ScriptCondition) { SCT_LE, { SVT_GL_VAR, SVT_NUMBER }, { 1028, 37 },
         { SAT_DIALOG, { SVT_NUMBER }, { 50 } }, { SAT_GOTO, { SVT_NUMBER }, { 22 } } };
-    lines[22].action = (ScriptAction){ SAT_DIALOG, { SVT_NUMBER }, { 70 } };
+    lines[22].action = (ScriptAction) { SAT_DIALOG, { SVT_NUMBER }, { 70 } };
 }
 
 // An interrupted report can have a completed quest but no local farewell
@@ -479,7 +479,8 @@ TEST(willoughsby_still_offers_training_without_a_second_reward)
           "{71}{a}{}{5}{}{73}{}\r\n"
           "{73}{a}{b}{}{}{}{$$11000, rp 1044, qu1098 4}\r\n"
           "{74}{a}{}{5}{}{80}{lf5 1}\r\n"
-          "{80}{a}{b}{}{}{}{tr 11 3, rq 2157, rp 1018}\r\n", stream);
+          "{80}{a}{b}{}{}{}{tr 11 3, rq 2157, rp 1018}\r\n",
+        stream);
     fclose(stream);
     CHECK(direct_setup());
     bool loaded = dialog_load(path, &direct.dlg);
@@ -529,7 +530,7 @@ TEST(willoughsby_still_offers_training_without_a_second_reward)
     // A replacement script completes the quest on entry, *before* paying
     // either award. The entire dialogue, including the training, is intact.
     feature_override(FEATURE_WILLOUGHSBY_REWARD, true);
-    lines[0].action = (ScriptAction){ SAT_SET_PC_QUEST_STATE,
+    lines[0].action = (ScriptAction) { SAT_SET_PC_QUEST_STATE,
         { SFO_TRIGGERER, SVT_NUMBER, SVT_NUMBER }, { 0, 1098, QUEST_STATE_COMPLETED } };
     dialog_build_exchange(&direct, false);
     CHECK_INT(item_gold_get(direct.pc_obj), 25010);

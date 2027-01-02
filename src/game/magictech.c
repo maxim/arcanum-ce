@@ -2850,9 +2850,9 @@ void magictech_process(void)
             magictech_cur_run_info->spell,
             (magictech_cur_run_info->flags & MAGICTECH_RUN_FREE) != 0,
             paid_by_attack ? 0
-                : combat_spell_cast_cost(magictech_cur_run_info->parent_obj.obj,
-                      magictech_cur_run_info->spell,
-                      magictech_cur_run_info->source_obj.obj));
+                           : combat_spell_cast_cost(magictech_cur_run_info->parent_obj.obj,
+                                 magictech_cur_run_info->spell,
+                                 magictech_cur_run_info->source_obj.obj));
     }
 
     magictech_cur_target_ctx_init();

@@ -19,7 +19,8 @@
 #include "ui/skill_ui.h"
 #include "ui/spell_ui.h"
 
-enum { PROWL_BUTTON = 0, FRAME_LIMIT = 180 };
+enum { PROWL_BUTTON = 0,
+    FRAME_LIMIT = 180 };
 
 static int frame;
 static int64_t pc;
@@ -29,12 +30,12 @@ static int wounded_hp;
 static int heal_cost;
 static int buff_cost;
 
-#define CHECK(expr)                                                         \
-    do {                                                                    \
-        if (!(expr)) {                                                      \
-            fprintf(stderr, "Cast test, frame %d: %s\n", frame, #expr);      \
-            exit(EXIT_FAILURE);                                             \
-        }                                                                   \
+#define CHECK(expr)                                                     \
+    do {                                                                \
+        if (!(expr)) {                                                  \
+            fprintf(stderr, "Cast test, frame %d: %s\n", frame, #expr); \
+            exit(EXIT_FAILURE);                                         \
+        }                                                               \
     } while (0)
 
 static AnimRunInfo* cast_goal(int64_t caster)
@@ -130,7 +131,10 @@ static void reuse_slot(AnimRunInfo* attempt)
 
 void __wrap_replay_ui_tick(void)
 {
-    static enum { START, HEAL, ATTEMPT, BUFF } phase;
+    static enum { START,
+        HEAL,
+        ATTEMPT,
+        BUFF } phase;
     AnimRunInfo* run;
 
     frame++;
