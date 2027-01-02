@@ -2804,6 +2804,7 @@ void combat_heal(CombatContext* combat)
     unsigned int critter_flags;
     bool unressurectable = false;
     bool v2 = false;
+    bool king_rises = false;
     tig_art_id_t art_id;
 
     type = obj_field_int32_get(combat->target_obj, OBJ_F_TYPE);
@@ -2833,8 +2834,11 @@ void combat_heal(CombatContext* combat)
             unressurectable = true;
         }
 
-        // CE: not with a script that's there by mistake (`vollinger resurrection`).
-        bool allowed = campaign_raise_script_misplaced(combat->target_obj)
+        // CE: see `loghaire resurrection`, and `vollinger resurrection` for a
+        // script that's there by mistake. Raising an undead stays as it was.
+        bool resurrects = (combat->dam_flags & CDF_REANIMATE) == 0;
+        king_rises = resurrects && campaign_king_rises(combat->target_obj);
+        bool allowed = (resurrects && campaign_raise_script_misplaced(combat->target_obj))
             || object_script_execute(combat->attacker_obj, combat->target_obj, combat->weapon_obj, SAP_RESURRECT, 0);
         if (!allowed || unressurectable) {
             magictech_error_unressurectable(combat->target_obj);
@@ -2984,9 +2988,8 @@ void combat_heal(CombatContext* combat)
         ai_timeevent_schedule(combat->target_obj);
     }
 
-    // CE: see `loghaire resurrection`.
-    if (v2 && (combat->dam_flags & CDF_REANIMATE) == 0 && !critter_is_dead(combat->target_obj)) {
-        campaign_raised(combat->target_obj);
+    if (king_rises && !critter_is_dead(combat->target_obj)) {
+        campaign_unmark_king();
     }
 
     if (type == OBJ_TYPE_NPC) {

@@ -28,6 +28,8 @@ enum {
     LOGHAIRE_DEAD = 2690,
     VOLLINGER_DYING = 2274,
     VOLLINGER_AFTER_RAISE = 2273,
+    MODDED_RAISE = 9001,
+    MODDED_FLAG = 9,
     HIT_POINTS = 10,
 };
 
@@ -70,8 +72,9 @@ void __wrap_magictech_error_unressurectable(int64_t obj)
 
 static ScriptCondition loghaire_raised[2];
 static ScriptCondition after_raise[12];
-static ScriptFile files[2];
-static TestScriptCacheEntry cache[2];
+static ScriptCondition modded_raise[2];
+static ScriptFile files[3];
+static TestScriptCacheEntry cache[3];
 static TestScriptCacheEntry* old_cache;
 static int old_cache_capacity;
 static int flags[MAX_GLOBAL_FLAGS];
@@ -116,15 +119,23 @@ static void begin(FeatureId feature)
 
     files[0] = (ScriptFile) { .num_entries = 2, .max_entries = 2, .entries = loghaire_raised };
     files[1] = (ScriptFile) { .num_entries = 12, .max_entries = 12, .entries = after_raise };
+    // A mod's own script, which leaves the king's for the next time.
+    memset(modded_raise, 0, sizeof(modded_raise));
+    modded_raise[0].action = action(SAT_CHANGE_THIS_SCRIPT_TO_SCRIPT, LOGHAIRE_RAISED);
+    modded_raise[1].action = action(SAT_RETURN_AND_RUN_DEFAULT, 0);
+    files[2] = (ScriptFile) { .num_entries = 2, .max_entries = 2, .entries = modded_raise };
+
     memset(cache, 0, sizeof(cache));
     cache[0].script_id = LOGHAIRE_RAISED;
     cache[0].file = &(files[0]);
     cache[1].script_id = VOLLINGER_AFTER_RAISE;
     cache[1].file = &(files[1]);
+    cache[2].script_id = MODDED_RAISE;
+    cache[2].file = &(files[2]);
     old_cache = script_cache_entries;
     old_cache_capacity = script_cache_capacity;
     script_cache_entries = cache;
-    script_cache_capacity = 2;
+    script_cache_capacity = 3;
 
     memset(flags, 0, sizeof(flags));
     old_flags = script_global_flags;
@@ -147,6 +158,7 @@ static void end(void)
 {
     CHECK_INT(cache[0].ref_count, 0);
     CHECK_INT(cache[1].ref_count, 0);
+    CHECK_INT(cache[2].ref_count, 0);
     free(magictech_run_info);
     magictech_run_info = spells_before;
     feature_clear_overrides();
@@ -171,10 +183,12 @@ static int64_t corpse(int dying, int raised)
 }
 
 // Raises `obj` and returns whether he lives. The script or the engine may refuse.
+static int64_t caster;
 static bool raise_with(int64_t obj, unsigned int dam_flags)
 {
     CombatContext combat;
     memset(&combat, 0, sizeof(combat));
+    combat.attacker_obj = caster;
     combat.target_obj = obj;
     combat.dam_flags = dam_flags;
     refusals = 0;
@@ -215,31 +229,55 @@ TEST(a_living_king_is_no_longer_marked_dead)
     CHECK_INT(mark_after(FEATURE_LOGHAIRE_RESURRECTION, resurrect | CDF_REANIMATE, 0, true), 1);
 }
 
+// Raises `king` with the mark set, and returns what's left of it.
+static int mark_after_raising(int64_t king)
+{
+    script_global_flag_set(LOGHAIRE_DEAD, 1);
+    obj_field_int32_set(king, OBJ_F_HP_DAMAGE, 10000);
+    raise(king);
+    return script_global_flag_get(LOGHAIRE_DEAD);
+}
+
 TEST(only_the_shipped_reset_is_corrected)
 {
     begin(FEATURE_LOGHAIRE_RESURRECTION);
-    script_global_flag_set(LOGHAIRE_DEAD, 1);
-
-    // Somebody else with a raise script of his own.
-    int64_t other = corpse(VOLLINGER_DYING, VOLLINGER_AFTER_RAISE);
-    campaign_raised(other);
-    CHECK_INT(script_global_flag_get(LOGHAIRE_DEAD), 1);
-    obj_harness_destroy(other);
-
     int64_t king = corpse(LOGHAIRE_DYING, LOGHAIRE_RAISED);
+    CHECK_INT(mark_after_raising(king), 0);
+
     gamelib_current_mode_name_set("Vormantown");
-    campaign_raised(king);
-    CHECK_INT(script_global_flag_get(LOGHAIRE_DEAD), 1);
+    CHECK_INT(mark_after_raising(king), 1);
     gamelib_current_mode_name_set("Arcanum");
 
-    // A mod uses the script for a flag of its own.
-    loghaire_raised[0].action.op_value[0] = LOGHAIRE_DEAD + 1;
-    campaign_raised(king);
-    CHECK_INT(script_global_flag_get(LOGHAIRE_DEAD), 1);
+    // A mod's 3054 ends in another way.
+    loghaire_raised[1].action.type = SAT_DO_NOTHING;
+    CHECK(!campaign_king_rises(king));
+    loghaire_raised[1].action.type = SAT_RETURN_AND_RUN_DEFAULT;
 
+    // Or is about a flag of its own.
+    loghaire_raised[0].action.op_value[0] = LOGHAIRE_DEAD + 1;
+    CHECK_INT(mark_after_raising(king), 1);
     loghaire_raised[0].action.op_value[0] = LOGHAIRE_DEAD;
-    campaign_raised(king);
-    CHECK_INT(script_global_flag_get(LOGHAIRE_DEAD), 0);
+    CHECK_INT(mark_after_raising(king), 0);
+    obj_harness_destroy(king);
+
+    // Somebody whose death isn't the king's.
+    int64_t other = corpse(VOLLINGER_DYING, LOGHAIRE_RAISED);
+    CHECK_INT(mark_after_raising(other), 1);
+    obj_harness_destroy(other);
+    end();
+}
+
+// What counts is the script that ran, not the one it leaves behind.
+TEST(a_reset_left_for_the_next_raise_does_not_count_yet)
+{
+    begin(FEATURE_LOGHAIRE_RESURRECTION);
+    int64_t king = corpse(LOGHAIRE_DYING, MODDED_RAISE);
+    CHECK_INT(mark_after_raising(king), 1);
+    CHECK(!critter_is_dead(king));
+    Script left;
+    obj_arrayfield_script_get(king, OBJ_F_SCRIPTS_IDX, SAP_RESURRECT, &left);
+    CHECK_INT(left.num, LOGHAIRE_RAISED);
+    CHECK_INT(mark_after_raising(king), 0);
     obj_harness_destroy(king);
     end();
 }
@@ -281,6 +319,47 @@ TEST(other_raise_scripts_still_decide)
     // A mod lets the raise through by itself.
     after_raise[8].action.type = SAT_RETURN_AND_RUN_DEFAULT;
     CHECK(!campaign_raise_script_misplaced(vollinger));
+    CHECK(raise(vollinger));
+    obj_harness_destroy(vollinger);
+    end();
+}
+
+// The same script, but it asks about the caster, who lives, and goes its own way.
+TEST(a_raise_script_about_somebody_else_runs)
+{
+    begin(FEATURE_VOLLINGER_RESURRECTION);
+    after_raise[0].op_type[0] = SFO_TRIGGERER;
+    after_raise[1].action = (ScriptAction) {
+        .type = SAT_ASSIGN_NUM,
+        .op_type = { SVT_GL_FLAG, SVT_NUMBER },
+        .op_value = { MODDED_FLAG, 1 },
+    };
+    after_raise[2].action = action(SAT_RETURN_AND_RUN_DEFAULT, 0);
+
+    int64_t vollinger = corpse(VOLLINGER_DYING, VOLLINGER_AFTER_RAISE);
+    caster = obj_harness_create_proto(OBJ_TYPE_NPC);
+    obj_field_int32_set(caster, OBJ_F_HP_PTS, HIT_POINTS);
+    CHECK(!critter_is_dead(caster));
+    CHECK(raise(vollinger));
+    CHECK_INT(script_global_flag_get(MODDED_FLAG), 1);
+    after_raise[0].op_type[0] = SFO_ATTACHEE;
+    CHECK(campaign_raise_script_misplaced(vollinger));
+
+    // Somebody else would speak.
+    after_raise[7].action.op_type[1] = SFO_TRIGGERER;
+    CHECK(!campaign_raise_script_misplaced(vollinger));
+    obj_harness_destroy(caster);
+    caster = OBJ_HANDLE_NULL;
+    obj_harness_destroy(vollinger);
+    end();
+}
+
+TEST(vollinger_is_still_not_raised_as_an_undead)
+{
+    begin(FEATURE_VOLLINGER_RESURRECTION);
+    int64_t vollinger = corpse(VOLLINGER_DYING, VOLLINGER_AFTER_RAISE);
+    CHECK(!raise_with(vollinger, CDF_RESURRECT | CDF_REANIMATE | CDF_FULL));
+    CHECK_INT(refusals, 1);
     CHECK(raise(vollinger));
     obj_harness_destroy(vollinger);
     end();
@@ -364,7 +443,10 @@ void test_campaign_fixes_suite(void)
 {
     RUN(a_living_king_is_no_longer_marked_dead);
     RUN(only_the_shipped_reset_is_corrected);
+    RUN(a_reset_left_for_the_next_raise_does_not_count_yet);
     RUN(vollinger_can_be_raised);
     RUN(other_raise_scripts_still_decide);
+    RUN(a_raise_script_about_somebody_else_runs);
+    RUN(vollinger_is_still_not_raised_as_an_undead);
     RUN(the_ending_tells_of_an_unsettled_bridge);
 }

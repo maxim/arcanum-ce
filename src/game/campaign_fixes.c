@@ -14,6 +14,7 @@
 #include "game/script.h"
 
 enum {
+    LOGHAIRE_DYING = 2263,
     LOGHAIRE_RAISED = 3054,
     LOGHAIRE_DEAD_FLAG = 2690,
     VOLLINGER_DYING = 2274,
@@ -63,7 +64,7 @@ bool campaign_raise_script_misplaced(int64_t obj)
         return false;
     }
 
-    // The refusal: if dead, go to 7, say the spirit's line, skip the default.
+    // The refusal: if he's dead, go to 7, say the spirit's line, skip the default.
     ScriptCondition dead;
     ScriptCondition speak;
     ScriptCondition refuse;
@@ -71,43 +72,55 @@ bool campaign_raise_script_misplaced(int64_t obj)
         && script_entry_get(&raised, 7, &speak)
         && script_entry_get(&raised, 8, &refuse)
         && dead.type == SCT_OBJ_IS_DEAD
+        && dead.op_type[0] == SFO_ATTACHEE
         && dead.action.type == SAT_GOTO
         && is_number(&(dead.action), 0, 7)
         && speak.type == SCT_TRUE
         && speak.action.type == SAT_FLOAT_LINE
         && is_number(&(speak.action), 0, SPIRIT_LINE)
+        && speak.action.op_type[1] == SFO_ATTACHEE
         && refuse.type == SCT_TRUE
         && refuse.action.type == SAT_RETURN_AND_SKIP_DEFAULT;
 }
 
-// `loghaire resurrection`: `obj` is alive again, and not as an undead.
+// `loghaire resurrection`: whether raising `obj` is about to run the king's
+// faulty reset. Ask before the raise, as a script can put another in its place.
 //
 // King Loghaire's death sets a flag that only the ending reads (script 2922),
 // to tell of his reign or of his death. Script 3054, "Loghaire resurrect flag
 // reset", runs when he's raised, but sets the flag again. The resets for
 // Magnus (3000), Thorvald (3082) and Arronax (3075) all clear theirs.
 //
-// Scripts run before the engine knows whether the raise works, so clear the
-// flag here, afterwards, rather than change what 3054 assigns.
+// It runs before the engine knows whether the raise works, so the flag is
+// cleared afterwards (`campaign_unmark_king`), not by changing what 3054 assigns.
 //
 // Based on adraenor's arcanum-modern 783c78af.
-void campaign_raised(int64_t obj)
+bool campaign_king_rises(int64_t obj)
 {
     if (!in_campaign_with(FEATURE_LOGHAIRE_RESURRECTION)) {
-        return;
+        return false;
     }
 
     Script raised = attached_script(obj, SAP_RESURRECT);
     ScriptCondition reset;
-    if (raised.num == LOGHAIRE_RAISED
+    ScriptCondition done;
+    return raised.num == LOGHAIRE_RAISED
+        && attached_script(obj, SAP_DYING).num == LOGHAIRE_DYING
         && script_entry_get(&raised, 0, &reset)
+        && script_entry_get(&raised, 1, &done)
         && reset.type == SCT_TRUE
         && reset.action.type == SAT_ASSIGN_NUM
         && reset.action.op_type[0] == SVT_GL_FLAG
         && reset.action.op_value[0] == LOGHAIRE_DEAD_FLAG
-        && is_number(&(reset.action), 1, 1)) {
-        script_global_flag_set(LOGHAIRE_DEAD_FLAG, 0);
-    }
+        && is_number(&(reset.action), 1, 1)
+        && done.type == SCT_TRUE
+        && done.action.type == SAT_RETURN_AND_RUN_DEFAULT;
+}
+
+// The king is alive again, and not as an undead.
+void campaign_unmark_king(void)
+{
+    script_global_flag_set(LOGHAIRE_DEAD_FLAG, 0);
 }
 
 // `shrouded hills ending`: swaps the files of an ending slide.
