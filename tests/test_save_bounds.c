@@ -21,6 +21,7 @@
 #include "game/anim_private.h"
 #include "game/gamelib.h"
 #include "game/magictech.h"
+#include "game/mt_obj_node.h"
 #include "game/sector.h"
 #include "game/timeevent.h"
 #include "test_harness.h"
@@ -464,6 +465,30 @@ TEST(an_archive_directory_name_longer_than_a_path_is_refused)
     CHECK(!tig_file_unarchive("save\\Bad", "unpacked"));
 }
 
+// -- a spell's objects --------------------------------------------------------
+
+TEST(a_spell_saved_without_objects_keeps_none_from_the_game_before)
+{
+    // Unlike the cases above this is a stream every save holds. Loading over
+    // a running game reads it into the slot of a spell that had objects.
+    MagicTechObjectNode before = { 0 };
+    MagicTechObjectNode* head = &before;
+    TigFile* stream;
+
+    put_int(0);
+    write_fixture(FIXTURE);
+    stream = tig_file_fopen(FIXTURE, "rb");
+    CHECK(stream != NULL);
+    if (stream == NULL) {
+        return;
+    }
+
+    CHECK(mt_obj_node_load_list(&head, stream));
+    CHECK(head == NULL);
+    CHECK_INT(tig_file_ftell(stream), 4);
+    tig_file_fclose(stream);
+}
+
 // -- suite -------------------------------------------------------------------
 
 static void erase_fixture_dir(void)
@@ -500,6 +525,7 @@ void test_save_bounds_suite(void)
     RUN(a_well_formed_gsi_loads);
     RUN(a_gsi_with_an_oversized_player_name_is_refused);
     RUN(a_gsi_with_an_oversized_description_is_refused);
+    RUN(a_spell_saved_without_objects_keeps_none_from_the_game_before);
     RUN(an_archive_entry_name_longer_than_a_path_is_refused);
     RUN(an_archive_directory_name_longer_than_a_path_is_refused);
 

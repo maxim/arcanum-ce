@@ -190,6 +190,11 @@ bool mt_obj_node_load_list(MagicTechObjectNode** head_ptr, TigFile* stream)
         return false;
     }
 
+    // CE: the original leaves the head alone when there's nothing to read, so
+    // a loaded spell kept the objects of whichever spell had its slot in the
+    // game before. They don't exist anymore, and its first use then failed.
+    *head_ptr = NULL;
+
     // Read the number of nodes.
     if (tig_file_fread(&cnt, sizeof(cnt), 1, stream) != 1) {
         return false;
