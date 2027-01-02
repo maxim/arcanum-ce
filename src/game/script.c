@@ -4169,6 +4169,76 @@ bool script_is_dialog_stub(int script_id, int dialog_line)
     return matches;
 }
 
+static bool report_action_matches(const ScriptAction* action, int type, int target)
+{
+    return action->type == type
+        && action->op_type[0] == SVT_NUMBER
+        && action->op_value[0] == target;
+}
+
+// The shipped script only routes conversation. A replacement could
+// complete the quest itself (even via another script) before the award.
+static bool report_action_only_routes(int type)
+{
+    return type == SAT_DO_NOTHING || type == SAT_RETURN_AND_SKIP_DEFAULT
+        || type == SAT_GOTO || type == SAT_DIALOG || type == SAT_FLOAT_LINE;
+}
+
+static bool report_route_matches(const ScriptFile* file)
+{
+    if (file->num_entries != 24) {
+        return false;
+    }
+
+    const ScriptCondition* lines = file->entries;
+    for (int i = 0; i < file->num_entries; i++) {
+        if (!report_action_only_routes(lines[i].action.type)
+            || !report_action_only_routes(lines[i].els.type)) {
+            return false;
+        }
+    }
+
+    // Flag 2227 opens report 4. Its -16 replies dispatch by the terms
+    // negotiated (global 1028): rejection, small fee, 7,000 or 11,000.
+    if (lines[10].type != SCT_EQ
+        || lines[10].op_type[0] != SVT_GL_FLAG || lines[10].op_value[0] != 2227
+        || lines[10].op_type[1] != SVT_NUMBER || lines[10].op_value[1] != 1
+        || !report_action_matches(&lines[10].action, SAT_GOTO, 14)
+        || lines[14].type != SCT_TRUE
+        || !report_action_matches(&lines[14].action, SAT_DIALOG, 4)) {
+        return false;
+    }
+
+    static const struct {
+        int limit;
+        int reply;
+    } scores[] = { { 1, 10 }, { 25, 30 }, { 37, 50 } };
+    for (int i = 0; i < (int)SDL_arraysize(scores); i++) {
+        int line = 16 + 2 * i;
+        const ScriptCondition* test = &lines[line];
+        if (test->type != SCT_LE
+            || test->op_type[0] != SVT_GL_VAR || test->op_value[0] != 1028
+            || test->op_type[1] != SVT_NUMBER || test->op_value[1] != scores[i].limit
+            || !report_action_matches(&test->action, SAT_DIALOG, scores[i].reply)
+            || !report_action_matches(&test->els, SAT_GOTO, line + 2)) {
+            return false;
+        }
+    }
+    return lines[22].type == SCT_TRUE
+        && report_action_matches(&lines[22].action, SAT_DIALOG, 70);
+}
+
+bool script_is_willoughsby_report(int script_id)
+{
+    ScriptFile* file = script_lock(script_id);
+    if (file == NULL) {
+        return false;
+    }
+    bool matches = report_route_matches(file);
+    script_unlock(script_id);
+    return matches;
+}
+
 // 0x44C390
 ScriptFile* script_lock(int script_id)
 {

@@ -392,6 +392,7 @@ bool script_file_load_hdr(TigFile* stream, ScriptHeader* hdr);
 bool script_file_load_code(TigFile* stream, ScriptFile* script_file);
 bool script_flags(Script* scr, ScriptFlags* flags_ptr);
 bool script_is_dialog_stub(int script_id, int dialog_line);
+bool script_is_willoughsby_report(int script_id);
 bool script_entry_get(Script* scr, unsigned int index, ScriptCondition* entry);
 void script_play_explosion_fx(int64_t obj);
 

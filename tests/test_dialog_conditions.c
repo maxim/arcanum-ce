@@ -442,6 +442,23 @@ TEST(bad_numbers_do_not_change_an_unrelated_flag_or_wrap_a_limit)
 }
 
 void dialog_build_exchange(DialogState* state, bool replay);
+void test_cache_dialog_script(int num, ScriptFile* script);
+void test_release_dialog_script(void);
+
+// Successful negotiations lead to report 4. Reply -16 dispatches by score.
+static void setup_report(ScriptCondition* lines)
+{
+    lines[10] = (ScriptCondition){ SCT_EQ, { SVT_GL_FLAG, SVT_NUMBER }, { 2227, 1 },
+        { SAT_GOTO, { SVT_NUMBER }, { 14 } } };
+    lines[14].action = (ScriptAction){ SAT_DIALOG, { SVT_NUMBER }, { 4 } };
+    lines[16] = (ScriptCondition){ SCT_LE, { SVT_GL_VAR, SVT_NUMBER }, { 1028, 1 },
+        { SAT_DIALOG, { SVT_NUMBER }, { 10 } }, { SAT_GOTO, { SVT_NUMBER }, { 18 } } };
+    lines[18] = (ScriptCondition){ SCT_LE, { SVT_GL_VAR, SVT_NUMBER }, { 1028, 25 },
+        { SAT_DIALOG, { SVT_NUMBER }, { 30 } }, { SAT_GOTO, { SVT_NUMBER }, { 20 } } };
+    lines[20] = (ScriptCondition){ SCT_LE, { SVT_GL_VAR, SVT_NUMBER }, { 1028, 37 },
+        { SAT_DIALOG, { SVT_NUMBER }, { 50 } }, { SAT_GOTO, { SVT_NUMBER }, { 22 } } };
+    lines[22].action = (ScriptAction){ SAT_DIALOG, { SVT_NUMBER }, { 70 } };
+}
 
 // An interrupted report can have a completed quest but no local farewell
 // flag. Re-enter the paid lines with a real purse and the quest as saved.
@@ -452,11 +469,13 @@ TEST(willoughsby_still_offers_training_without_a_second_reward)
     FILE* stream = fopen(path, "wb");
     CHECK(stream != NULL);
     if (stream == NULL) return;
-    fputs("{5}{a}{}{5}{in 5658}{-16}{in 5658}\r\n"
+    fputs("{4}{a}{b}{}{}{}{}\r\n"
+          "{5}{a}{}{5}{in 5658}{-16}{in 5658}\r\n"
           "{6}{a}{}{5}{ni 5658}{-16}{}\r\n"
           "{50}{a}{b}{}{}{}{$$7000, qu1098 4}\r\n"
           "{51}{a}{}{5}{}{80}{}\r\n"
           "{56}{a}{}{5}{}{0}{lf4 1}\r\n"
+          "{70}{a}{b}{}{}{}{}\r\n"
           "{71}{a}{}{5}{}{73}{}\r\n"
           "{73}{a}{b}{}{}{}{$$11000, rp 1044, qu1098 4}\r\n"
           "{74}{a}{}{5}{}{80}{lf5 1}\r\n"
@@ -474,6 +493,14 @@ TEST(willoughsby_still_offers_training_without_a_second_reward)
     snprintf(old_module, sizeof(old_module), "%s", gamelib_current_module_name_get());
     gamelib_current_mode_name_set("Arcanum");
     direct.script_num = 1565;
+    Script handler = { { 0, 0 }, direct.script_num };
+    obj_arrayfield_script_set(direct.npc_obj, OBJ_F_SCRIPTS_IDX, SAP_DIALOG, &handler);
+    ScriptCondition lines[24] = { 0 };
+    setup_report(lines);
+    ScriptFile script = { 0 };
+    script.entries = lines;
+    script.num_entries = 24;
+    test_cache_dialog_script(handler.num, &script);
     obj_arrayfield_int32_set(direct.pc_obj, OBJ_F_CRITTER_STAT_BASE_IDX, STAT_INTELLIGENCE, 8);
     PcQuestState quest = { 0 };
     quest.state = QUEST_STATE_COMPLETED;
@@ -498,6 +525,24 @@ TEST(willoughsby_still_offers_training_without_a_second_reward)
     direct.status_num = 50;
     dialog_build_exchange(&direct, false);
     CHECK_INT(item_gold_get(direct.pc_obj), 18010);
+
+    // A replacement script completes the quest on entry, *before* paying
+    // either award. The entire dialogue, including the training, is intact.
+    feature_override(FEATURE_WILLOUGHSBY_REWARD, true);
+    lines[0].action = (ScriptAction){ SAT_SET_PC_QUEST_STATE,
+        { SFO_TRIGGERER, SVT_NUMBER, SVT_NUMBER }, { 0, 1098, QUEST_STATE_COMPLETED } };
+    dialog_build_exchange(&direct, false);
+    CHECK_INT(item_gold_get(direct.pc_obj), 25010);
+    direct.status_num = 73;
+    dialog_build_exchange(&direct, false);
+    CHECK_INT(item_gold_get(direct.pc_obj), 36010);
+
+    // A routing-only script can also use a different score table.
+    lines[0].action.type = SAT_DO_NOTHING;
+    lines[20].op_value[0]++;
+    dialog_build_exchange(&direct, false);
+    CHECK_INT(item_gold_get(direct.pc_obj), 47010);
+    test_release_dialog_script();
     feature_clear_overrides();
     gamelib_current_mode_name_set(old_module);
     obj_harness_destroy(wallet);

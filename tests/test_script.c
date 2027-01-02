@@ -1204,6 +1204,20 @@ static void cache_test_clear(void)
     script_editor = false;
 }
 
+// Let dialogue tests use the same native script cache without game files.
+void test_cache_dialog_script(int num, ScriptFile* script)
+{
+    cache_test_fill();
+    script_cache_entries[0].script_id = num;
+    script_cache_entries[0].file = script;
+}
+
+void test_release_dialog_script(void)
+{
+    CHECK_INT(script_cache_entries[0].ref_count, 0);
+    cache_test_clear();
+}
+
 bool dialog_build_pc_option(int entry_num, int slot, DialogState* state);
 
 TEST(panarii_greeting_reaches_the_matching_dialogue_not_script)
@@ -1237,9 +1251,11 @@ TEST(panarii_greeting_reaches_the_matching_dialogue_not_script)
     ScriptFile script = { 0 };
     script.entries = lines;
     script.num_entries = 2;
-    cache_test_fill();
-    script_cache_entries[0].script_id = state.script_num;
-    script_cache_entries[0].file = &script;
+    CHECK(obj_harness_init());
+    state.npc_obj = obj_harness_create_proto(OBJ_TYPE_NPC);
+    Script handler = { { 0, 0 }, state.script_num };
+    obj_arrayfield_script_set(state.npc_obj, OBJ_F_SCRIPTS_IDX, SAP_DIALOG, &handler);
+    test_cache_dialog_script(state.script_num, &script);
     char old_module[TIG_MAX_PATH];
     snprintf(old_module, sizeof(old_module), "%s", gamelib_current_module_name_get());
     gamelib_current_mode_name_set("Arcanum");
@@ -1253,6 +1269,16 @@ TEST(panarii_greeting_reaches_the_matching_dialogue_not_script)
     CHECK_INT(state.option_response_nums[0], 8);
     CHECK_INT(script_cache_entries[0].ref_count, 0);
 
+    // Another handler can call the intact 2025 stub. Negative responses
+    // go back to that handler, which may implement instruction 8.
+    handler.num = 1000;
+    obj_arrayfield_script_set(state.npc_obj, OBJ_F_SCRIPTS_IDX, SAP_DIALOG, &handler);
+    CHECK(dialog_build_pc_option(4, 0, &state));
+    CHECK_INT(state.option_response_types[0], DIALOG_RESPONSE_RUN_SCRIPT_LINE);
+    CHECK_INT(state.option_response_nums[0], 8);
+    handler.num = state.script_num;
+    obj_arrayfield_script_set(state.npc_obj, OBJ_F_SCRIPTS_IDX, SAP_DIALOG, &handler);
+
     // A mod really does have an instruction at 8. The cached dialogue
     // must still hold the original negative target.
     script.num_entries = 9;
@@ -1262,7 +1288,8 @@ TEST(panarii_greeting_reaches_the_matching_dialogue_not_script)
     CHECK_INT(script_cache_entries[0].ref_count, 0);
     feature_clear_overrides();
     gamelib_current_mode_name_set(old_module);
-    cache_test_clear();
+    test_release_dialog_script();
+    obj_harness_destroy(state.npc_obj);
     dialog_unload(state.dlg);
 }
 

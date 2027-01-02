@@ -2593,6 +2593,19 @@ static bool dialog_path_matches(int dlg, int num, int iq, const char* conditions
         && strcmp(entry.conditions != NULL ? entry.conditions : "", conditions) == 0;
 }
 
+// SAT_CALL_SCRIPT can open a different script's dialogue. Negative
+// responses resume the NPC's attached handler, not the nested script.
+static bool dialog_uses_own_handler(const DialogState* state)
+{
+    Script handler;
+
+    if (state->npc_obj == OBJ_HANDLE_NULL) {
+        return false;
+    }
+    obj_arrayfield_script_get(state->npc_obj, OBJ_F_SCRIPTS_IDX, SAP_DIALOG, &handler);
+    return handler.num == state->script_num;
+}
+
 // The Panarii acolyte's two-line script cannot handle -8. Both first
 // meetings ask the same question, and dialogue 8 has the matching low-INT
 // follow-up at 11. Leave repeat visits alone. Lead: adraenor, arcanum-modern.
@@ -2612,14 +2625,15 @@ static bool panarii_first_meeting(DialogState* state, int line)
         && dialog_path_matches(dlg, 9, 5, "", 14, "")
         && dialog_path_matches(dlg, 11, -4, "", 14, "")
         && dialog_path_matches(dlg, 14, 0, "", 0, "")
+        && dialog_uses_own_handler(state)
         && script_is_dialog_stub(state->script_num, 1);
 }
 
 // An Essence of Intellect can wear off between showing and choosing a
 // reply. The diplomat gets the reward, but not the INT 5 training option
 // that leads to the local farewell flag. On return, skip only the completed
-// reward bundle, not training. The smaller fee at 37/41 is paid *after*
-// completion and is not part of either bundle. Lead: adraenor, arcanum-modern.
+// reward bundle, not training. Leave the smaller fees at 37/41 alone:
+// 37 pays *after* completion at 35. Lead: adraenor, arcanum-modern.
 static bool willoughsby_already_paid(DialogState* state, int line)
 {
     int dlg = state->dlg;
@@ -2629,15 +2643,19 @@ static bool willoughsby_already_paid(DialogState* state, int line)
         && feature_enabled(FEATURE_WILLOUGHSBY_REWARD)
         && strcmp(gamelib_current_module_name_get(), "Arcanum") == 0
         && quest_state_get(state->pc_obj, 1098) == QUEST_STATE_COMPLETED
+        && dialog_path_matches(dlg, 4, 0, "", 0, "")
         && dialog_path_matches(dlg, 5, 5, "in 5658", -16, "in 5658")
         && dialog_path_matches(dlg, 6, 5, "ni 5658", -16, "")
         && dialog_path_matches(dlg, 50, 0, "", 0, "$$7000, qu1098 4")
         && dialog_path_matches(dlg, 51, 5, "", 80, "")
         && dialog_path_matches(dlg, 56, 5, "", 0, "lf4 1")
+        && dialog_path_matches(dlg, 70, 0, "", 0, "")
         && dialog_path_matches(dlg, 71, 5, "", 73, "")
         && dialog_path_matches(dlg, 73, 0, "", 0, "$$11000, rp 1044, qu1098 4")
         && dialog_path_matches(dlg, 74, 5, "", 80, "lf5 1")
-        && dialog_path_matches(dlg, 80, 0, "", 0, "tr 11 3, rq 2157, rp 1018");
+        && dialog_path_matches(dlg, 80, 0, "", 0, "tr 11 3, rq 2157, rp 1018")
+        && dialog_uses_own_handler(state)
+        && script_is_willoughsby_report(state->script_num);
 }
 
 // The actions of an NPC line, with optional campaign repairs.
