@@ -68,7 +68,12 @@ bool campaign_raise_script_misplaced(int64_t obj)
     ScriptCondition dead;
     ScriptCondition speak;
     ScriptCondition refuse;
-    return script_entry_get(&raised, 0, &dead)
+    // The shipped handler has no flags. Even identical instructions
+    // can be a one-time refusal if the script removes itself.
+    ScriptFlags flags;
+    return script_flags(&raised, &flags)
+        && flags == 0
+        && script_entry_get(&raised, 0, &dead)
         && script_entry_get(&raised, 7, &speak)
         && script_entry_get(&raised, 8, &refuse)
         && dead.type == SCT_OBJ_IS_DEAD

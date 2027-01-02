@@ -316,6 +316,18 @@ TEST(other_raise_scripts_still_decide)
     CHECK(!raise(vollinger));
     gamelib_current_mode_name_set("Arcanum");
 
+    // A one-shot refusal has to run and detach itself, even if the
+    // instructions otherwise match the usual permanent refusal.
+    files[1].flags = SF_AUTO_REMOVING;
+    CHECK(!campaign_raise_script_misplaced(vollinger));
+    CHECK(!raise(vollinger));
+    Script left;
+    obj_arrayfield_script_get(vollinger, OBJ_F_SCRIPTS_IDX, SAP_RESURRECT, &left);
+    CHECK_INT(left.num, 0);
+    obj_harness_destroy(vollinger);
+    files[1].flags = 0;
+    vollinger = corpse(VOLLINGER_DYING, VOLLINGER_AFTER_RAISE);
+
     // A mod lets the raise through by itself.
     after_raise[8].action.type = SAT_RETURN_AND_RUN_DEFAULT;
     CHECK(!campaign_raise_script_misplaced(vollinger));
