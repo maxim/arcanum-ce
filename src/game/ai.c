@@ -143,6 +143,8 @@ static bool ai_should_flee(int64_t source_obj, int64_t target_obj);
 static bool ai_holds_ground(int64_t obj);
 static bool ai_follower_conduct_applies(int64_t obj);
 static int64_t ai_find_target(int64_t a1);
+bool ai_noticing_matters(int64_t critter_obj, int64_t other_obj);
+bool ai_cross_loaded_ground(int64_t from, int64_t to);
 static bool ai_is_valid_target(int64_t a1, int64_t a2);
 static void ai_choose_action(Ai* ai);
 static bool ai_choose_magictech_action(Ai* ai);
@@ -3005,6 +3007,78 @@ static int ai_source_perception(int64_t obj)
         : stat_level_get(obj, STAT_PERCEPTION);
 }
 
+// CE: Whether it makes any difference to `ai_find_target` if `critter_obj`
+// notices `other_obj`. Seeing and hearing take a line to everybody around, for
+// every critter, a few times a second, and most of them are neither enemies
+// nor in a fight.
+bool ai_noticing_matters(int64_t critter_obj, int64_t other_obj)
+{
+    Script scr;
+    int danger_type;
+
+    // Critters turn to a concealed player character they notice.
+    if (obj_field_int32_get(other_obj, OBJ_F_TYPE) != OBJ_TYPE_NPC) {
+        return true;
+    }
+
+    // Noticing somebody who sneaks also looks at the light and the scenery
+    // around them, so leave that as it was.
+    if (critter_is_concealed(other_obj)
+        || (obj_field_int32_get(other_obj, OBJ_F_CRITTER_FLAGS) & OCF_MOVING_SILENTLY) != 0) {
+        return true;
+    }
+
+    // The script can do anything, and runs only for those who are noticed.
+    obj_arrayfield_script_get(critter_obj, OBJ_F_SCRIPTS_IDX, SAP_WILL_KOS, &scr);
+    if (scr.num != 0) {
+        return true;
+    }
+
+    ai_danger_source(other_obj, &danger_type, NULL);
+    if (danger_type != AI_DANGER_SOURCE_TYPE_NONE) {
+        return true;
+    }
+
+    return ai_check_kos(critter_obj, other_obj) != AI_KOS_NO;
+}
+
+// CE: Stands in for tracing a line between two places. Tracing loads the
+// ground under the line, which also wakes those who stand there, and marks it
+// as recently used, so that it stays in memory longer. Only lines within one
+// sector that is in memory can be left out without changing that. Returns
+// `false` for all others.
+bool ai_cross_loaded_ground(int64_t from, int64_t to)
+{
+    int64_t min_x = SDL_min(LOCATION_GET_X(from), LOCATION_GET_X(to));
+    int64_t max_x = SDL_max(LOCATION_GET_X(from), LOCATION_GET_X(to));
+    int64_t min_y = SDL_min(LOCATION_GET_Y(from), LOCATION_GET_Y(to));
+    int64_t max_y = SDL_max(LOCATION_GET_Y(from), LOCATION_GET_Y(to));
+    int64_t sector_id;
+    Sector* sector;
+
+    // There's no line to trace.
+    if (from == to) {
+        return true;
+    }
+
+    // Sectors are 64 tiles wide. A step also looks at the tiles around it.
+    if ((min_x - 1) >> 6 != (max_x + 1) >> 6
+        || (min_y - 1) >> 6 != (max_y + 1) >> 6) {
+        return false;
+    }
+
+    sector_id = sector_id_from_loc(from);
+    if (!sector_loaded(sector_id)) {
+        return false;
+    }
+
+    if (sector_lock(sector_id, &sector)) {
+        sector_unlock(sector_id);
+    }
+
+    return true;
+}
+
 // 0x4AB460
 int64_t ai_find_target(int64_t critter_obj)
 {
@@ -3091,8 +3165,11 @@ int64_t ai_find_target(int64_t critter_obj)
         }
 
         for (idx = 0; idx < cnt; idx++) {
-            if (ai_can_hear(critter_obj, handles[idx], ai_presence_loudness(handles[idx])) == 0
-                || ai_can_see(critter_obj, handles[idx]) == 0) {
+            if ((ai_noticing_matters(critter_obj, handles[idx])
+                    || !ai_cross_loaded_ground(obj_field_int64_get(critter_obj, OBJ_F_LOCATION),
+                        obj_field_int64_get(handles[idx], OBJ_F_LOCATION)))
+                && (ai_can_hear(critter_obj, handles[idx], ai_presence_loudness(handles[idx])) == 0
+                    || ai_can_see(critter_obj, handles[idx]) == 0)) {
                 obj_type = obj_field_int32_get(handles[idx], OBJ_F_TYPE);
                 if (obj_type == OBJ_TYPE_PC
                     && critter_is_concealed(handles[idx])) {

@@ -1,17 +1,24 @@
 // What makes crowds cheaper must not change any answer: bits counted without
-// the table, and effects read at once.
+// the table, effects read at once, and looking only at those who matter.
 
 #include <stdio.h>
 #include <string.h>
 
+#include "game/ai.h"
 #include "game/effect.h"
 #include "game/obj.h"
+#include "game/obj_flags.h"
 #include "game/obj_private.h"
 #include "game/object.h"
+#include "game/script.h"
 #include "game/stat.h"
 
 #include "obj_harness.h"
 #include "test_harness.h"
+#include "tig/file.h"
+
+// Public in ai.c, declared in no header.
+bool ai_noticing_matters(int64_t critter_obj, int64_t other_obj);
 
 #define HEALTHIER 52
 #define HEALTHIEST 53
@@ -124,6 +131,68 @@ TEST(effects_past_the_first_64_still_count)
     end();
 }
 
+TEST(critters_look_only_at_those_who_matter)
+{
+    Script script = { 0 };
+    FILE* stream;
+
+    if (!begin()) return;
+    tig_file_mkdir("rules");
+    stream = fopen("rules/ai_params.mes", "wb");
+    CHECK(stream != NULL);
+    if (stream == NULL) return;
+    fputs("{0}{0 1000 1000 20 6 20 1001 1000 2 0 0 2001 100 50 20 1 1}\n", stream);
+    fclose(stream);
+    CHECK(ai_init(NULL));
+    int64_t other = obj_harness_create_proto(OBJ_TYPE_NPC);
+    int64_t hero = obj_harness_create_proto(OBJ_TYPE_PC);
+    for (int stat = STAT_STRENGTH; stat <= STAT_CHARISMA; stat++) {
+        obj_arrayfield_int32_set(other, OBJ_F_CRITTER_STAT_BASE_IDX, stat, 8);
+    }
+
+    CHECK(!ai_noticing_matters(npc, other));
+    CHECK(ai_noticing_matters(npc, hero));
+
+    // Somebody in a fight, fleeing or giving up may need help.
+    obj_field_int32_set(other, OBJ_F_NPC_FLAGS, ONF_FIGHTING);
+    CHECK(ai_noticing_matters(npc, other));
+    obj_field_int32_set(other, OBJ_F_NPC_FLAGS, 0);
+    obj_field_int32_set(other, OBJ_F_CRITTER_FLAGS, OCF_FLEEING);
+    CHECK(ai_noticing_matters(npc, other));
+    obj_field_int32_set(other, OBJ_F_CRITTER_FLAGS, OCF_SURRENDERED);
+    CHECK(ai_noticing_matters(npc, other));
+    obj_field_int32_set(other, OBJ_F_CRITTER_FLAGS, 0);
+    CHECK(!ai_noticing_matters(npc, other));
+
+    // Somebody who sneaks.
+    obj_field_int32_set(other, OBJ_F_CRITTER_FLAGS, OCF_MOVING_SILENTLY);
+    CHECK(ai_noticing_matters(npc, other));
+    obj_field_int32_set(other, OBJ_F_CRITTER_FLAGS, 0);
+    obj_field_int32_set(other, OBJ_F_CRITTER_FLAGS, OCF_IS_CONCEALED);
+    CHECK(ai_noticing_matters(npc, other));
+    obj_field_int32_set(other, OBJ_F_CRITTER_FLAGS, 0);
+    CHECK(!ai_noticing_matters(npc, other));
+
+    // An enemy on sight, of another faction.
+    obj_field_int32_set(npc, OBJ_F_NPC_FLAGS, ONF_KOS);
+    obj_field_int32_set(npc, OBJ_F_NPC_FACTION, 1);
+    obj_field_int32_set(other, OBJ_F_NPC_FACTION, 2);
+    CHECK(ai_noticing_matters(npc, other));
+    obj_field_int32_set(other, OBJ_F_NPC_FACTION, 1);
+    CHECK(!ai_noticing_matters(npc, other));
+    obj_field_int32_set(npc, OBJ_F_NPC_FLAGS, 0);
+
+    // The critter's own script decides, and it might do anything.
+    script.num = 1;
+    obj_arrayfield_script_set(npc, OBJ_F_SCRIPTS_IDX, SAP_WILL_KOS, &script);
+    CHECK(ai_noticing_matters(npc, other));
+
+    obj_harness_destroy(hero);
+    obj_harness_destroy(other);
+    remove("rules/ai_params.mes");
+    end();
+}
+
 void test_crowd_suite(void)
 {
     RUN(bits_are_counted_up_to_the_last_one_asked_for);
@@ -131,4 +200,5 @@ void test_crowd_suite(void)
     RUN(a_missing_element_reads_as_zero);
     RUN(an_array_of_another_width_is_not_copied);
     RUN(effects_past_the_first_64_still_count);
+    RUN(critters_look_only_at_those_who_matter);
 }

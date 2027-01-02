@@ -11,6 +11,8 @@
 extern IsoInvalidateRectFunc* light_iso_window_invalidate_rect;
 extern void light_anchor_xy(int64_t sx, int64_t sy, int64_t* x, int64_t* y);
 extern unsigned int sector_cache_size;
+extern unsigned int sector_cache_capacity;
+extern bool (*sector_save_func)(Sector*);
 extern bool test_obj_find_move_off;
 
 static void check_map_edge(void)
@@ -119,6 +121,62 @@ static void check_object_lights(Sector* first)
     obj_harness_destroy(proto);
 }
 
+// Public in ai.c, declared in no header.
+extern bool ai_cross_loaded_ground(int64_t from, int64_t to);
+
+// Asking may not load anything, and the tiles beside a line count too.
+static void check_cross_loaded_ground(Sector* first)
+{
+    int64_t here = sector_loc_from_id(first->id);
+    int64_t x = LOCATION_GET_X(here);
+    int64_t y = LOCATION_GET_Y(here);
+
+    CHECK(ai_cross_loaded_ground(LOCATION_MAKE(x + 1, y + 1), LOCATION_MAKE(x + 62, y + 62)));
+    CHECK(ai_cross_loaded_ground(LOCATION_MAKE(x + 62, y + 1), LOCATION_MAKE(x + 1, y + 62)));
+    CHECK(!ai_cross_loaded_ground(LOCATION_MAKE(x + 30, y + 30), LOCATION_MAKE(x + 63, y + 30)));
+    CHECK(!ai_cross_loaded_ground(LOCATION_MAKE(x + 90, y + 30), LOCATION_MAKE(x + 30, y + 30)));
+    CHECK(!ai_cross_loaded_ground(LOCATION_MAKE(x + 30, y + 30), LOCATION_MAKE(x + 30, y + 90)));
+    CHECK(!ai_cross_loaded_ground(LOCATION_MAKE(x + 30, y), LOCATION_MAKE(x + 30, y + 30)));
+    CHECK(ai_cross_loaded_ground(LOCATION_MAKE(x + 90, y), LOCATION_MAKE(x + 90, y)));
+    CHECK(!sector_loaded(first->id + 1));
+}
+
+static bool accept_sector_write(Sector* sector)
+{
+    (void)sector;
+    return true;
+}
+
+// Ground that was crossed stays in memory longer, as after a real line.
+static void check_crossing_keeps_ground(void)
+{
+    int64_t ids[] = { 1, 2, 3, 4 };
+    int64_t here = sector_loc_from_id(ids[0]);
+    unsigned int capacity = sector_cache_capacity;
+    bool (*save)(Sector*) = sector_save_func;
+    Sector* sector;
+
+    CHECK_INT(sector_cache_size, 2);
+    sector_cache_capacity = 3;
+    sector_save_func = accept_sector_write;
+    for (int index = 0; index < 4; index++) {
+        // By now the first one is the oldest. Without crossing it would go.
+        if (index == 3) {
+            CHECK(ai_cross_loaded_ground(here + LOCATION_MAKE(30, 30), here + LOCATION_MAKE(40, 40)));
+            // No line, so this one may not count as used.
+            int64_t alone = sector_loc_from_id(ids[1]);
+            CHECK(ai_cross_loaded_ground(alone, alone));
+        }
+        CHECK(sector_lock(ids[index], &sector));
+        CHECK(sector_unlock(ids[index]));
+    }
+    CHECK(sector_loaded(ids[0]));
+    CHECK(!sector_loaded(ids[1]));
+    CHECK(sector_loaded(ids[2]));
+    sector_save_func = save;
+    sector_cache_capacity = capacity;
+}
+
 // Run before the fixture shrinks its cache to one sector for eviction tests.
 void check_light_sectors(void)
 {
@@ -132,8 +190,10 @@ void check_light_sectors(void)
     }
     light_iso_window_invalidate_rect = ignore_redraw;
     if (sector_lock(1, &first)) {
+        check_cross_loaded_ground(first);
         check_object_lights(first);
         CHECK(sector_unlock(1));
+        check_crossing_keeps_ground();
     } else {
         CHECK(false);
     }
