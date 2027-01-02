@@ -277,6 +277,28 @@ TEST(the_search_reaches_the_last_slot_and_stops_there)
     tear_down();
 }
 
+// Looking for a different spell must stop even with the original search.
+TEST(a_missing_effect_does_not_read_past_the_last_slot)
+{
+    for (int on = 0; on <= 1; on++) {
+        AnimID id;
+
+        CHECK(set_up());
+        feature_override(FEATURE_SPELL_EFFECT_OWNER, on);
+        CHECK(cast(first, SPARKS, OTHER_SPELL));
+        move_slot(0, LAST_SLOT);
+
+        CHECK(anim_find_first_of_type(first, AG_EYE_CANDY, &id));
+        CHECK_INT(id.slot_num, LAST_SLOT);
+        CHECK(!shielded(first));
+        animfx_remove(&effects, first, SHIELD, SPELL);
+        CHECK(!anim_find_next_of_type(first, AG_EYE_CANDY, &id));
+        CHECK_INT(id.slot_num, LAST_SLOT);
+        CHECK(runs(LAST_SLOT, first));
+        tear_down();
+    }
+}
+
 // The same either way.
 
 TEST(one_character_alone_is_unchanged)
@@ -330,6 +352,7 @@ void test_spell_effect_owner_suite(void)
     RUN(the_search_stays_with_its_owner_past_another_spell);
     RUN(an_effect_that_ended_or_is_ending_is_not_found);
     RUN(the_search_reaches_the_last_slot_and_stops_there);
+    RUN(a_missing_effect_does_not_read_past_the_last_slot);
     RUN(one_character_alone_is_unchanged);
     RUN(other_animations_are_searched_as_before);
 }

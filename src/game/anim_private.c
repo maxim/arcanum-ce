@@ -1422,6 +1422,12 @@ bool anim_find_next_of_type(int64_t obj, int type, AnimID* anim_id)
     } else {
         slot = anim_id != NULL ? anim_id->slot_num + 1 : anim_find_first(obj);
     }
+
+    // CE: the original reads one slot too many after a match in the last one.
+    if (slot >= ANIM_RUN_INFO_COUNT) {
+        return false;
+    }
+
     while (slot != -1 && slot != prev_slot) {
         prev_slot = slot;
         run_info = &(anim_run_info[slot]);
