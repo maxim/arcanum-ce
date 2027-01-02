@@ -406,6 +406,27 @@ TEST(the_search_memo_keeps_a_critter_s_state_until_it_closes)
     obj_harness_destroy(obj);
 }
 
+#if ARCANUM_TESTS_GNU_LINK
+extern bool test_obj_find_move_off;
+
+// The engine closes with whatever objects are left, a hovered one's markers
+// for instance. Each takes itself off its sector's list, which has to be there
+// still. This only fails under the address sanitizer.
+TEST(an_object_left_at_exit_still_finds_its_sector_list)
+{
+    int64_t prototype = obj_harness_create_proto(OBJ_TYPE_WEAPON);
+    int64_t left = OBJ_HANDLE_NULL;
+
+    test_obj_find_move_off = true;
+    obj_create_inst(prototype, 1, &left);
+    test_obj_find_move_off = false;
+    CHECK(left != OBJ_HANDLE_NULL);
+
+    obj_harness_exit();
+    CHECK(obj_harness_init());
+}
+#endif
+
 void test_obj_harness_suite(void)
 {
     RUN(the_search_memo_keeps_a_critter_s_state_until_it_closes);
@@ -428,6 +449,9 @@ void test_obj_harness_suite(void)
 
     RUN(a_portal_prototype_gets_the_original_default_art_id);
     RUN(a_wall_prototype_default_is_unaffected_by_the_portal_fix);
+#if ARCANUM_TESTS_GNU_LINK
+    RUN(an_object_left_at_exit_still_finds_its_sector_list);
+#endif
 
     obj_harness_exit();
 }

@@ -635,8 +635,10 @@ bool obj_init(GameInitInfo* init_info)
 void obj_exit(void)
 {
     obj_handle_field_lists_exit();
-    obj_find_exit();
+    // CE: the original frees the find nodes first (0x4051F5), and objects that
+    // are still around then take themselves off a list that's gone.
     obj_pool_exit();
+    obj_find_exit();
     obj_data_exit();
     bitset_pool_exit();
 
