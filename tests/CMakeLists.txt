@@ -1360,8 +1360,10 @@ target_link_options(arcanum-tests PRIVATE
     "-Wl,--wrap=magictech_missile_cancelled"
     # test_compare_fixes: award XP on Hard (porting bug #377).
     "-Wl,--wrap=gamelib_game_difficulty_get"
-    # test_dialog_conditions: count `co`'s attack (porting bug #381).
+    # test_dialog_conditions: count `co`'s attack (porting bug #381), and the
+    # times a talk completes a quest.
     "-Wl,--wrap=ai_attack"
+    "-Wl,--wrap=quest_state_set"
     # test_script: a create-object with no room, a fade-and-teleport's movie
     # (porting bugs #382, #386); and a harness object given a location.
     "-Wl,--wrap=target_find_displacement_loc"

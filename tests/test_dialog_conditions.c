@@ -551,8 +551,147 @@ TEST(willoughsby_still_offers_training_without_a_second_reward)
     direct_teardown();
 }
 
+// Quest data isn't loaded here. Count completions of 1098 instead.
+static bool counting_completions;
+static int completions;
+
+int __real_quest_state_set(int64_t pc_obj, int num, int state, int64_t npc_obj);
+int __wrap_quest_state_set(int64_t pc_obj, int num, int state, int64_t npc_obj)
+{
+    if (!counting_completions) {
+        return __real_quest_state_set(pc_obj, num, state, npc_obj);
+    }
+    completions += num == 1098 && state == QUEST_STATE_COMPLETED;
+    return state;
+}
+
+typedef struct FeeLine {
+    int num;
+    const char* rest; // from the third field on
+} FeeLine;
+
+// Willoughsby's lines about the small fee, with their shipped codes.
+static const FeeLine fee_lines[] = {
+    { 30, "{b}{}{}{}{}" },
+    { 31, "{}{5}{}{35}{}" },
+    { 32, "{}{5}{}{39}{}" },
+    { 35, "{b}{}{}{}{qu1098 4}" },
+    { 36, "{}{5}{}{}{co, fl 43}" },
+    { 37, "{}{5}{}{0}{$$3000, lf3 1}" },
+    { 39, "{b}{}{}{}{}" },
+    { 40, "{}{5}{}{}{co, fl 43}" },
+    { 41, "{}{5}{}{0}{$$3000, lf3 1}" },
+};
+
+// Any other code in the exchange could mean a different arrangement.
+static const FeeLine fee_changes[] = {
+    { 30, "{b}{}{}{}{qu1098 3}" },
+    { 31, "{}{5}{}{30}{}" },
+    { 32, "{}{5}{lf1 1}{39}{}" },
+    { 35, "{b}{}{}{}{}" },
+    { 36, "{}{5}{}{}{}" },
+    { 37, "{}{5}{}{0}{$$3000}" },
+    { 39, "{b}{}{}{}{lf1 0}" },
+    { 40, "{}{1}{}{}{co, fl 43}" },
+    { 41, "{}{5}{}{0}{$$300, lf3 1}" },
+};
+
+static int completions_at(int line)
+{
+    completions = 0;
+    direct.status_num = line;
+    dialog_build_exchange(&direct, false);
+    return completions;
+}
+
+// Loads the lines, or `changed` in place of one.
+static bool load_fee(const FeeLine* changed)
+{
+    static int seq;
+    char path[64];
+
+    snprintf(path, sizeof(path), "./arcanum_test_fee%d.dlg", ++seq);
+    FILE* stream = fopen(path, "wb");
+    if (stream == NULL) return false;
+    for (size_t i = 0; i < SDL_arraysize(fee_lines); i++) {
+        const FeeLine* line = changed != NULL && changed->num == fee_lines[i].num ? changed : &fee_lines[i];
+        fprintf(stream, "{%d}{a}%s\r\n", line->num, line->rest);
+    }
+    fclose(stream);
+    bool loaded = dialog_load(path, &direct.dlg);
+    remove(path);
+    return loaded;
+}
+
+TEST(willoughsbys_small_fee_completes_the_quest_either_way)
+{
+    char old_module[TIG_MAX_PATH];
+
+    CHECK(direct_setup());
+    snprintf(old_module, sizeof(old_module), "%s", gamelib_current_module_name_get());
+    gamelib_current_mode_name_set("Arcanum");
+    direct.script_num = 1565;
+    Script handler = { { 0, 0 }, direct.script_num };
+    obj_arrayfield_script_set(direct.npc_obj, OBJ_F_SCRIPTS_IDX, SAP_DIALOG, &handler);
+    ScriptCondition lines[24] = { 0 };
+    setup_report(lines);
+    ScriptFile script = { 0 };
+    script.entries = lines;
+    script.num_entries = 24;
+    test_cache_dialog_script(handler.num, &script);
+    obj_arrayfield_int32_set(direct.pc_obj, OBJ_F_CRITTER_STAT_BASE_IDX, STAT_INTELLIGENCE, 8);
+    counting_completions = true;
+
+    CHECK(!feature_default(FEATURE_WILLOUGHSBY_FEE));
+    feature_override(FEATURE_WILLOUGHSBY_FEE, true);
+    for (size_t i = 0; i < SDL_arraysize(fee_changes); i++) {
+        CHECK(load_fee(&fee_changes[i]));
+        CHECK_INT(completions_at(39), 0);
+        dialog_unload(direct.dlg);
+    }
+
+    CHECK(load_fee(NULL));
+    CHECK_INT(completions_at(39), 1);
+    CHECK_INT(direct.num_options, 2);
+    CHECK_INT(completions_at(35), 1);
+    CHECK_INT(completions_at(30), 0);
+    feature_override(FEATURE_WILLOUGHSBY_FEE, false);
+    CHECK_INT(completions_at(39), 0);
+    CHECK_INT(completions_at(35), 1);
+    feature_override(FEATURE_WILLOUGHSBY_FEE, true);
+
+    gamelib_current_mode_name_set("Vormantown");
+    CHECK_INT(completions_at(39), 0);
+    gamelib_current_mode_name_set("Arcanum");
+
+    // Another script can borrow his dialogue, or his own can be replaced.
+    handler.num = 1000;
+    obj_arrayfield_script_set(direct.npc_obj, OBJ_F_SCRIPTS_IDX, SAP_DIALOG, &handler);
+    CHECK_INT(completions_at(39), 0);
+    handler.num = direct.script_num;
+    obj_arrayfield_script_set(direct.npc_obj, OBJ_F_SCRIPTS_IDX, SAP_DIALOG, &handler);
+    lines[18].op_value[1]++;
+    CHECK_INT(completions_at(39), 0);
+    lines[18].op_value[1]--;
+    CHECK_INT(completions_at(39), 1);
+    test_release_dialog_script();
+    // Nor is a copy under another number his.
+    direct.script_num = handler.num = 1566;
+    obj_arrayfield_script_set(direct.npc_obj, OBJ_F_SCRIPTS_IDX, SAP_DIALOG, &handler);
+    test_cache_dialog_script(handler.num, &script);
+    CHECK_INT(completions_at(39), 0);
+
+    counting_completions = false;
+    test_release_dialog_script();
+    feature_clear_overrides();
+    gamelib_current_mode_name_set(old_module);
+    dialog_unload(direct.dlg);
+    direct_teardown();
+}
+
 void test_dialog_conditions_suite(void)
 {
+    RUN(willoughsbys_small_fee_completes_the_quest_either_way);
     RUN(willoughsby_still_offers_training_without_a_second_reward);
     RUN(bad_numbers_do_not_change_an_unrelated_flag_or_wrap_a_limit);
     RUN(at_most_n_gold_passes_for_a_party_short_of_money);

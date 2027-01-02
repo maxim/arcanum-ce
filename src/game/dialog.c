@@ -2658,6 +2658,32 @@ static bool willoughsby_already_paid(DialogState* state, int line)
         && script_is_willoughsby_report(state->script_num);
 }
 
+// For a poor treaty Willoughsby offers 3,000 at 35 to a diplomat who takes
+// the blame, and at 39 to one who takes offense. Both can accept it (37/41)
+// or start a fight (36/40), but only 35 completes the quest. After 41 he
+// won't discuss the report again, so it can never be completed, and the
+// ending doesn't say what became of Caladon. Borrow the action from 35.
+static bool willoughsby_offers_fee(DialogState* state, int line, DialogFileEntry* polite)
+{
+    int dlg = state->dlg;
+
+    return line == 39
+        && state->script_num == 1565
+        && feature_enabled(FEATURE_WILLOUGHSBY_FEE)
+        && strcmp(gamelib_current_module_name_get(), "Arcanum") == 0
+        && dialog_path_matches(dlg, 30, 0, "", 0, "")
+        && dialog_path_matches(dlg, 31, 5, "", 35, "")
+        && dialog_path_matches(dlg, 32, 5, "", 39, "")
+        && dialog_path_matches(dlg, 36, 5, "", 0, "co, fl 43")
+        && dialog_path_matches(dlg, 37, 5, "", 0, "$$3000, lf3 1")
+        && dialog_path_matches(dlg, 39, 0, "", 0, "")
+        && dialog_path_matches(dlg, 40, 5, "", 0, "co, fl 43")
+        && dialog_path_matches(dlg, 41, 5, "", 0, "$$3000, lf3 1")
+        && dialog_line_matches(dlg, 35, 0, 0, "qu1098 4", polite)
+        && dialog_uses_own_handler(state)
+        && script_is_willoughsby_report(state->script_num);
+}
+
 // The actions of an NPC line, with optional campaign repairs.
 //
 // Thorvald (script 1066) gives up his spectacles at 235 and 674 with `in-2806`,
@@ -2675,6 +2701,9 @@ static char* dialog_npc_line_actions(DialogState* state, const DialogFileEntry* 
 
     if (willoughsby_already_paid(state, line->num)) {
         return NULL;
+    }
+    if (willoughsby_offers_fee(state, line->num, &other)) {
+        return other.actions;
     }
 
     if (line->num == 681

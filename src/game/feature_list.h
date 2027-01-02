@@ -417,4 +417,9 @@ FEATURE(MCPHERSON_REPLY, "mcpherson reply", false)
 // needed until he's explained it. From adraenor's arcanum-modern 464865fa.
 FEATURE(THORVALD_QUESTION, "thorvald question", false)
 
+// Willoughsby pays 3,000 for a poor treaty however the player takes his
+// criticism, but the quest only completes if they're polite. Complete it
+// either way, or the ending leaves Caladon out.
+FEATURE(WILLOUGHSBY_FEE, "willoughsby fee", false)
+
 // clang-format on
