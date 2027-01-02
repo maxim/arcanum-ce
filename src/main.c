@@ -193,6 +193,12 @@ int main(int argc, char** argv)
                 printf("%s\t%s\n", feature_key(index),
                     feature_default(index) ? "default-on" : "default-off");
             }
+            // An older build already offered "interrupted casts end" but
+            // could cancel another caster's spell. Keep plain -features
+            // unchanged for tools that expect only the switch table.
+            if (value + 1 < argc && strcmp(argv[value + 1], "-capabilities") == 0) {
+                printf("capability pending-cast-ownership\n");
+            }
             return EXIT_SUCCESS;
         }
     }

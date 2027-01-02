@@ -60,7 +60,8 @@ class CampaignRules(unittest.TestCase):
         self.engine = self.work / 'engine'
         self.engine.write_text(f'''#!/bin/sh
 case "$1" in
--features) echo '{report}' ;;
+-features) echo '{report}'
+    if [ "$2" = -capabilities ]; then echo 'capability pending-cast-ownership'; fi ;;
 -check-install) echo '{CONFIG} present
 {SAVES} present' ;;
 *) echo launched ;;
@@ -319,6 +320,12 @@ esac
         self.cli('campaign', root, 'play', self.engine)
         (root / 'ce-mods/main-line-fixes/features.cfg').write_text('harm limit=1\n')
         self.cli('campaign', root, 'play', self.engine, refusal='changed its overrides')
+
+    def test_interruptions_require_the_repaired_engine(self):
+        root = self.create('stock', 'interrupt', STOCK | {'interrupted casts end'}, '--enable', 'interrupted-casts')
+        self.engine.write_text(self.engine.read_text().replace('pending-cast-ownership', 'older'))
+        self.cli('stock', root, 'play', self.engine, refusal='Engine missing required profile features')
+        self.create('stock', 'original', STOCK)
 
     def test_engine_drift(self):
         self.add_kit()

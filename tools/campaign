@@ -287,6 +287,13 @@ def loose_hashes(campaign, root):
             for name in campaign.loose}
 
 
+def supports_rules(rules, report):
+    # Before queued casts were checked against the spell owner, the
+    # same switch existed but it wasn't offered as a campaign rule.
+    return ('interrupted casts end' not in rules
+            or 'capability pending-cast-ownership' in report.splitlines())
+
+
 def check(profile, root, engine):
     campaign = Campaign.load(profile, root)
     expected = campaign.rules
@@ -315,7 +322,7 @@ def check(profile, root, engine):
     # Don't point an unidentified binary at the real campaign. Old builds
     # may not recognize a diagnostic option and start a normal game.
     with TemporaryDirectory() as probe:
-        output = subprocess.check_output([engine, '-features'], cwd=probe, text=True, timeout=10,
+        output = subprocess.check_output([engine, '-features', '-capabilities'], cwd=probe, text=True, timeout=10,
                                          env={**os.environ, 'ARCANUM_CE_GAME_DIR': probe})
     features = dict(line.split('\t') for line in output.splitlines() if '\t' in line)
     require('harm limit' in features and 'ce save folder' not in features,
@@ -329,7 +336,8 @@ def check(profile, root, engine):
     require(set(features.values()) == {'default-off'}, 'Review new engine defaults first.')
     keys = set(features) | {'mod ' + name for name in BUNDLES}
     overrides = {key for bundle in bundles.values() for key in bundle}
-    require(expected.keys() <= keys and overrides <= features.keys(), 'Engine missing required profile features.')
+    require(expected.keys() <= keys and overrides <= features.keys() and supports_rules(expected, output),
+            'Engine missing required profile features.')
     options = settings(root / CONFIG)
     for key in keys:
         require(options.get(key, '0') == str(expected.get(key, 0)),
