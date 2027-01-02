@@ -126,6 +126,8 @@ set(SRCS
     "src/game/determinism.h"
     "src/game/dialog.c"
     "src/game/dialog.h"
+    "src/game/dialog_repairs.c"
+    "src/game/dialog_repairs.h"
     "src/game/effect.c"
     "src/game/effect.h"
     "src/game/facade.c"

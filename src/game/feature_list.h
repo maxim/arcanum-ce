@@ -422,4 +422,13 @@ FEATURE(THORVALD_QUESTION, "thorvald question", false)
 // either way, or the ending leaves Caladon out.
 FEATURE(WILLOUGHSBY_FEE, "willoughsby fee", false)
 
+// Some people thank the player for a ring or for news and then act as if
+// nothing happened, or leave the quest open for good. Let them take what
+// they're given and close the quest. The lines are in dialog_repairs.c.
+FEATURE(QUEST_HANDOVERS, "quest handovers", false)
+
+// Some people agree on a price and then don't take it, pay it themselves or
+// never sell. Hold both sides to the deal. Same file.
+FEATURE(AGREED_PRICES, "agreed prices", false)
+
 // clang-format on

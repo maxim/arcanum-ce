@@ -114,6 +114,7 @@ void test_blackroot_suite(void);
 void test_thorvald_suite(void);
 void test_campaign_fixes_suite(void);
 void test_dialog_conditions_suite(void);
+void test_dialog_repairs_suite(void);
 void test_out_of_range_lines_suite(void);
 #endif
 void test_rules_fixes_suite(void);
@@ -258,6 +259,7 @@ int main(void)
     test_thorvald_suite();
     test_campaign_fixes_suite();
     test_dialog_conditions_suite();
+    test_dialog_repairs_suite();
     test_out_of_range_lines_suite();
 #endif
     test_rules_fixes_suite();

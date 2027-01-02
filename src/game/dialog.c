@@ -10,6 +10,7 @@
 #include "game/area.h"
 #include "game/blackroot.h"
 #include "game/critter.h"
+#include "game/dialog_repairs.h"
 #include "game/feature.h"
 #include "game/gamelib.h"
 #include "game/item.h"
@@ -200,6 +201,7 @@ static int dialog_parse_second_number(const char* str);
 static bool dialog_build_npc_reply(DialogState* a1, bool a2);
 static bool dialog_search(int dlg, DialogFileEntry* entry);
 static bool dialog_line_matches(int dlg, int num, int iq, int response_val, const char* actions, DialogFileEntry* entry);
+static void dialog_repair_codes(const DialogState* state, DialogFileEntry* entry);
 static void dialog_substitute_names(char* dst, char* src, DialogState* a3);
 static bool dialog_build_pc_option(int a1, int a2, DialogState* a3);
 static void dialog_response_val_decode(int response_val, int* type_ptr, int* num_ptr);
@@ -1483,7 +1485,9 @@ static bool dialog_option_qualifies(DialogState* a1, DialogFileEntry* entry,
         return dialog_check_conditions(a1, other.conditions);
     }
 
-    return entry->conditions == NULL || dialog_check_conditions(a1, entry->conditions);
+    other = *entry;
+    dialog_repair_codes(a1, &other);
+    return other.conditions == NULL || dialog_check_conditions(a1, other.conditions);
 }
 
 // 0x414F50
@@ -2606,6 +2610,25 @@ static bool dialog_uses_own_handler(const DialogState* state)
     return handler.num == state->script_num;
 }
 
+// Puts the corrected codes of a shipped line (dialog_repairs.c) in this copy
+// of it. Whatever reads a line's codes has to do this, or a reply could be
+// shown for one price and sold for another. Never pass the cached entry.
+static void dialog_repair_codes(const DialogState* state, DialogFileEntry* entry)
+{
+    const DialogRepair* repair = dialog_repair_find(state->script_num, entry->num,
+        entry->iq, entry->response_val, entry->conditions, entry->actions);
+    if (repair != NULL
+        && feature_enabled(repair->rule)
+        && entry->parent == -1
+        && (entry->iq == 0 || entry->data.gender == -1)
+        && strcmp(gamelib_current_module_name_get(), "Arcanum") == 0
+        && dialog_uses_own_handler(state)
+        && (repair->quest == 0 || quest_state_get(state->pc_obj, repair->quest) == QUEST_STATE_ACCEPTED)) {
+        entry->conditions = (char*)repair->new_conditions;
+        entry->actions = (char*)repair->new_actions;
+    }
+}
+
 // The Panarii acolyte's two-line script cannot handle -8. Both first
 // meetings ask the same question, and dialogue 8 has the matching low-INT
 // follow-up at 11. Leave repeat visits alone. Lead: adraenor, arcanum-modern.
@@ -2718,7 +2741,9 @@ static char* dialog_npc_line_actions(DialogState* state, const DialogFileEntry* 
         return handover.actions;
     }
 
-    return line->actions;
+    other = *line;
+    dialog_repair_codes(state, &other);
+    return other.actions;
 }
 
 /**
@@ -3015,6 +3040,7 @@ bool dialog_build_pc_option(int a1, int a2, DialogState* a3)
         dialog_response_val_decode(entry.response_val, &(a3->option_response_types[a2]), &(a3->option_response_nums[a2]));
     }
 
+    dialog_repair_codes(a3, &entry);
     a3->actions[a2] = entry.actions;
 
     if (dialog_numbers_enabled) {

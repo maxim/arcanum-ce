@@ -149,6 +149,7 @@ target_sources(arcanum-tests PRIVATE
     "test_campaign_fixes.c"
     "test_thorvald.c"
     "test_dialog_conditions.c"
+    "test_dialog_repairs.c"
     "test_dialog_options.c"
     "test_out_of_range_lines.c"
     "test_eye_candy_sound.c"

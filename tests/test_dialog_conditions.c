@@ -555,9 +555,18 @@ TEST(willoughsby_still_offers_training_without_a_second_reward)
 static bool counting_completions;
 static int completions;
 
+// Or list every change: "1098=4 " (test_dialog_repairs.c).
+bool noting_quests;
+char noted_quests[128];
+
 int __real_quest_state_set(int64_t pc_obj, int num, int state, int64_t npc_obj);
 int __wrap_quest_state_set(int64_t pc_obj, int num, int state, int64_t npc_obj)
 {
+    if (noting_quests) {
+        size_t used = strlen(noted_quests);
+        snprintf(noted_quests + used, sizeof(noted_quests) - used, "%d=%d ", num, state);
+        return state;
+    }
     if (!counting_completions) {
         return __real_quest_state_set(pc_obj, num, state, npc_obj);
     }

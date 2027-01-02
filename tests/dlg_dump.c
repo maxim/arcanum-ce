@@ -22,12 +22,19 @@
 // conditions or actions field CE stored as NULL (empty or whitespace-only).
 // Not registered as a test: it needs the game's archives.
 //
+//     arcanum-dlg-dump <repo-list> -repairs
+//
+// checks instead that every line in dialog_repairs.c is the one these archives
+// have. Otherwise its rule would silently do nothing.
+//
 // `dialog.c` is included rather than linked because the loader and its
 // `DialogFile` are static. Nothing in it is changed; this translation unit
 // supplies every dialog.c symbol, so the archive's copy is never pulled.
 // Mount only `.dat` files: mounting a directory deletes its `TIGCache`.
 
 #include "../src/game/dialog.c"
+
+#include "game/script_name.h"
 
 static int read_lines(const char* path, char*** out)
 {
@@ -80,6 +87,32 @@ static void put_hex(const char* str)
     }
 }
 
+static int check_repairs(void)
+{
+    int failed = 0;
+
+    script_name_init(NULL);
+    for (size_t index = 0; index < dialog_repairs_count; index++) {
+        const DialogRepair* repair = &(dialog_repairs[index]);
+        char path[TIG_MAX_PATH];
+        int dlg;
+        DialogFileEntry entry;
+
+        entry.num = repair->line;
+        if (!script_name_build_dlg_name(repair->script, path, sizeof(path))
+            || !dialog_load(path, &dlg)
+            || !dialog_search(dlg, &entry)
+            || entry.parent != -1
+            || (entry.iq != 0 && entry.data.gender != -1)
+            || dialog_repair_find(repair->script, entry.num, entry.iq, entry.response_val, entry.conditions, entry.actions) != repair) {
+            printf("%d line %d is not as expected\n", repair->script, repair->line);
+            failed++;
+        }
+    }
+    printf("%d lines, %d not as expected\n", (int)dialog_repairs_count, failed);
+    return failed != 0;
+}
+
 int main(int argc, char** argv)
 {
     char** repos;
@@ -91,13 +124,12 @@ int main(int argc, char** argv)
     int missing = 0;
 
     if (argc != 3) {
-        fprintf(stderr, "usage: %s <repo-list> <path-list>\n", argv[0]);
+        fprintf(stderr, "usage: %s <repo-list> <path-list>|-repairs\n", argv[0]);
         return 2;
     }
 
     repos_count = read_lines(argv[1], &repos);
-    paths_count = read_lines(argv[2], &paths);
-    if (repos_count < 0 || paths_count < 0) {
+    if (repos_count < 0) {
         return 1;
     }
 
@@ -106,6 +138,15 @@ int main(int argc, char** argv)
             fprintf(stderr, "cannot mount %s\n", repos[index]);
             return 1;
         }
+    }
+
+    if (strcmp(argv[2], "-repairs") == 0) {
+        return check_repairs();
+    }
+
+    paths_count = read_lines(argv[2], &paths);
+    if (paths_count < 0) {
+        return 1;
     }
 
     for (index = 0; index < paths_count; index++) {
