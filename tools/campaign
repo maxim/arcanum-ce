@@ -55,6 +55,7 @@ RULES = {
     'loghaire-resurrection': ('loghaire resurrection', 'Remember a successful resurrection of Loghaire in the ending.'),
     'vollinger-resurrection': ('vollinger resurrection', 'Let a normal resurrection reach Vollinger.'),
     'shrouded-hills-ending': ('shrouded hills ending', 'Use the recorded ending for an unresolved bridge.'),
+    'willoughsby-fee': ('willoughsby fee', "Complete Willoughsby's quest whichever way his small fee is offered."),
     'harm-limit': ('harm limit', "Cap Harm's initial roll at 30 instead of 40."),
     'follower-healing': ('follower healing', 'Prioritize badly hurt allies and avoid ineffective heals.'),
     'follower-casting': ('follower casting', 'Change spell choices and keep fatigue in reserve.'),
@@ -75,7 +76,8 @@ CHOICES = 'desktop-choices.json'
 # extra races and the dialogue bundle remain individual choices, not prerequisites.
 RESTORED = ('grenade-caution', 'throwing-daggers', 'spell-effects', 'single-turn-start', 'thorvald-spectacles',
             'interrupted-casts', 'launcher-blast', 'mcpherson-reply', 'thorvald-question', 'panarii-greeting',
-            'willoughsby-reward', 'loghaire-resurrection', 'vollinger-resurrection', 'shrouded-hills-ending')
+            'willoughsby-reward', 'loghaire-resurrection', 'vollinger-resurrection', 'shrouded-hills-ending',
+            'willoughsby-fee')
 ENHANCEMENTS = ('harm-limit', 'follower-healing', 'follower-casting', 'simultaneous-turns', 'level-cap-100')
 PRESETS = {'original': (), 'restored': RESTORED, 'enhanced': RESTORED + ENHANCEMENTS, 'custom': ()}
 

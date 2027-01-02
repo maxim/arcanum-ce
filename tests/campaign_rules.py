@@ -35,6 +35,7 @@ RESTORATIONS = {
     'loghaire-resurrection': 'loghaire resurrection',
     'vollinger-resurrection': 'vollinger resurrection',
     'shrouded-hills-ending': 'shrouded hills ending',
+    'willoughsby-fee': 'willoughsby fee',
 }
 PATCH_ONLY = {'thorvald-spectacles', 'mcpherson-reply'}
 CAMPAIGN = UAP | (set(OPTIONS.values()) - {'simultaneous npc turns'}) | {
@@ -145,14 +146,21 @@ esac
         self.assertEqual(launcher['Campaign'].load('stock', root).choices,
                          {'enable': ['grenade-caution'], 'disable': []})
 
-    def test_prior_uap_restorations_are_still_an_exact_selection(self):
+    def test_earlier_restorations_are_still_exact_selections(self):
         self.add_kit()
-        names = ['grenade-caution', 'throwing-daggers', 'spell-effects', 'single-turn-start', 'thorvald-spectacles']
-        keys = {RESTORATIONS[name] for name in names}
-        args = [arg for name in names for arg in ('--enable', name)]
-        root = self.create('uap', 'earlier', UAP | keys, *args)
         launcher = runpy.run_path(str(LAUNCH))
-        self.assertEqual(launcher['Campaign'].load('uap', root).choices, {'enable': names, 'disable': []})
+        second = ['grenade-caution', 'throwing-daggers', 'spell-effects', 'single-turn-start', 'thorvald-spectacles']
+        third = second + ['interrupted-casts', 'launcher-blast', 'mcpherson-reply', 'thorvald-question',
+                          'panarii-greeting', 'willoughsby-reward', 'loghaire-resurrection',
+                          'vollinger-resurrection', 'shrouded-hills-ending']
+        for count, preset in ((5, second), (14, third)):
+            self.assertEqual(launcher['RESTORED'][:count], tuple(preset))
+            for profile, base in (('stock', STOCK), ('uap', UAP)):
+                names = [name for name in preset if profile == 'uap' or name not in PATCH_ONLY]
+                keys = {RESTORATIONS[name] for name in names}
+                args = [arg for name in names for arg in ('--enable', name)]
+                root = self.create(profile, f'{profile}-{count}', base | keys, *args)
+                self.assertEqual(launcher['Campaign'].load(profile, root).choices, {'enable': names, 'disable': []})
 
     def test_preset_is_frozen_at_creation(self):
         names = [name for name in RESTORATIONS if name not in PATCH_ONLY]

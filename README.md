@@ -77,7 +77,7 @@ tools/campaign stock "$HOME/Games/Arcanum-enhanced" create "$game" \
 
 Repeat `--enable NAME` or `--disable NAME` to adjust a preset at **creation**. Music, extra races and the dialogue bundle are separate choices. The launcher saves the exact selection, not a reference to future versions of a preset. Use the same data profile and directory to `play` without repeating the flags. Pick new rules in a new directory, not halfway through a save. `tools/campaign --help` lists the choices.
 
-**Already playing?** Your saved choices stay as they were. That includes the first Restored preset (grenade caution alone) and the later one with daggers, spell visuals, turn starts and Thorvald's handover. For a new game with an earlier selection, use `--preset custom` and `--enable` each name in the old campaign's `desktop-choices.json`.
+**Already playing?** Your saved choices stay as they were. That includes the first Restored preset (grenade caution alone) and the later ones without `willoughsby-fee`. For a new game with an earlier selection, use `--preset custom` and `--enable` each name in the old campaign's `desktop-choices.json`.
 
 **Why are these restorations optional?** These are inferences about intent, not claims that the original already worked this way.
 
@@ -104,6 +104,7 @@ Repeat `--enable NAME` or `--disable NAME` to adjust a preset at **creation**. M
 | `loghaire-resurrection` | A successful resurrection clears the king's death flag for the ending. A failed attempt or reanimation doesn't. |
 | `vollinger-resurrection` | Let Vollinger's existing post-resurrection dialogue run after he's raised, instead of vetoing the attempt while he's dead. |
 | `shrouded-hills-ending` | If the bridge dispute is unresolved, use the game's unused narration and the town's ruins picture in the ending instead of a page of credits. |
+| `willoughsby-fee` | If Willoughsby's criticism of a poor treaty offends you, his 3,000 gold still completes the quest, as it does for a polite diplomat. Otherwise you lose the experience and the ending leaves Caladon out. |
 | `harm-limit` | Limit Harm's initial damage roll to 30 instead of 40, before modifiers. |
 | `simultaneous-turns` | Allow NPCs outside your party to act together in turn-based combat. |
 | `follower-healing` | Prioritize injured allies and avoid ineffective heals. |
