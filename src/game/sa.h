@@ -20,6 +20,7 @@ bool sa_read_file(SizeableArray** sa_ptr, TigFile* stream);
 bool sa_enumerate(SizeableArray** sa_ptr, SizeableArrayEnumerateCallback callback);
 void sa_set(SizeableArray** sa_ptr, int key, const void* value);
 void sa_get(SizeableArray** sa_ptr, int key, void* value);
+void sa_get_first(SizeableArray** sa_ptr, int cnt, void* values);
 bool sa_has(SizeableArray** sa_ptr, int key);
 void sa_remove(SizeableArray** sa_ptr, int key);
 int sa_count(SizeableArray** sa_ptr);

@@ -767,21 +767,27 @@ int effect_adjust_func(int64_t obj, int id, int value, Effect* tbl, bool ignore_
     int min = -1;
     int max = -1;
     int percents = 0;
+    // CE: Read at once. Every stat of every critter in sight comes through
+    // here many times a second. Few have more than twenty effects.
+    unsigned int effects[64];
+    int effects_max = (int)SDL_arraysize(effects);
 
     // Ensure the object is a critter.
     if (!obj_type_is_critter(obj_field_int32_get(obj, OBJ_F_TYPE))) {
         return 0;
     }
 
-    // Retrieve the number of effects applied to the critter.
-    cnt = obj_arrayfield_length_get(obj, OBJ_F_CRITTER_EFFECTS_IDX);
+    // Retrieve the effects applied to the critter.
+    cnt = obj_arrayfield_uint32_get_all(obj, OBJ_F_CRITTER_EFFECTS_IDX, effects, effects_max);
     if (cnt <= 0) {
         return value;
     }
 
     // Process each effect.
     for (index = 0; index < cnt; index++) {
-        effect = obj_arrayfield_uint32_get(obj, OBJ_F_CRITTER_EFFECTS_IDX, index);
+        effect = index < effects_max
+            ? (int)effects[index]
+            : (int)obj_arrayfield_uint32_get(obj, OBJ_F_CRITTER_EFFECTS_IDX, index);
 
         // Filter out innate effects.
         if (ignore_innate_effects) {

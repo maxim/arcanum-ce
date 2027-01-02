@@ -208,6 +208,26 @@ void sa_get(SizeableArray** sa_ptr, int key, void* value)
         (*sa_ptr)->size);
 }
 
+/**
+ * CE: Copies the elements with the keys `0` to `cnt - 1` into `values`, the
+ * same as `sa_get` for each.
+ */
+void sa_get_first(SizeableArray** sa_ptr, int cnt, void* values)
+{
+    int size = (*sa_ptr)->size;
+    int key;
+
+    if (cnt <= (*sa_ptr)->count && bitset_rank((*sa_ptr)->bitset_id, cnt) == cnt) {
+        // No key is missing, so the elements lie in a row.
+        memcpy(values, sa_data(*sa_ptr), (size_t)size * cnt);
+        return;
+    }
+
+    for (key = 0; key < cnt; key++) {
+        sa_get(sa_ptr, key, (uint8_t*)values + (size_t)size * key);
+    }
+}
+
 /*
  * Returns `true` if the array contains an element with the given key.
  *

@@ -3644,10 +3644,12 @@ void object_list_rect(LocRect* loc_rect, unsigned int flags, ObjectList* objects
             for (row = 0; row < v2->num_cols; row++) {
                 if (obj_find_walk_first(v2->sector_ids[row], &obj, &iter)) {
                     do {
-                        if (!object_is_static_type(obj)
+                        // CE: The type goes first. It's cheap to read and
+                        // rules out most of a sector.
+                        if (types[obj_field_int32_get(obj, OBJ_F_TYPE)]
+                            && !object_is_static_type(obj)
                             && (obj_field_int32_get(obj, OBJ_F_FLAGS) & OF_INVENTORY) == 0
-                            && (object_skip_flags & obj_field_int32_get(obj, OBJ_F_FLAGS)) == 0
-                            && types[obj_field_int32_get(obj, OBJ_F_TYPE)]) {
+                            && (object_skip_flags & obj_field_int32_get(obj, OBJ_F_FLAGS)) == 0) {
                             loc = obj_field_int64_get(obj, OBJ_F_LOCATION);
                             if (LOCATION_GET_X(loc) >= loc_rect->x1
                                 && LOCATION_GET_X(loc) <= loc_rect->x2

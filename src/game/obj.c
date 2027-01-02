@@ -1908,6 +1908,40 @@ unsigned int obj_arrayfield_uint32_get(int64_t obj, int fld, int index)
     return value;
 }
 
+// CE: Copies the first `max` values of an array and returns its whole length.
+// Like `obj_arrayfield_length_get` and an `obj_arrayfield_uint32_get` for each
+// index, but finds the array only once. A damaged array, with elements of
+// another size, counts as empty rather than running past `values`.
+int obj_arrayfield_uint32_get_all(int64_t obj, int fld, unsigned int* values, int max)
+{
+    Object* object;
+    SizeableArray** sa_ptr;
+    int64_t prototype_obj;
+    bool prototype_locked;
+    int cnt = 0;
+
+    object = obj_lock(obj);
+    if (!object_field_valid(object->type, fld)) {
+        object_field_not_exists(object, fld);
+        obj_unlock(obj);
+        return 0;
+    }
+
+    prototype_locked = obj_field_array_locate(object, fld, &sa_ptr, &prototype_obj);
+    if (*sa_ptr != NULL && (*sa_ptr)->size == (int)sizeof(*values)) {
+        cnt = sa_count(sa_ptr);
+        if (max > 0) {
+            sa_get_first(sa_ptr, cnt < max ? cnt : max, values);
+        }
+    }
+    if (prototype_locked) {
+        obj_unlock(prototype_obj);
+    }
+    obj_unlock(obj);
+
+    return cnt;
+}
+
 // 0x4074E0
 void obj_arrayfield_uint32_set(int64_t obj, int fld, int index, unsigned int value)
 {
