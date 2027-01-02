@@ -1539,8 +1539,14 @@ void bitset_read_mem(int* id_ptr, uint8_t** data)
  */
 int bitset_count_bits(int value, int n)
 {
+#if defined(__GNUC__) || defined(__clang__)
+    // CE: Every read of an object's field counts bits. The original's 64 KB
+    // table pushes everything else out of a small processor's cache.
+    return __builtin_popcount(n >= 32 ? (unsigned int)value : (unsigned int)value & ((1u << n) - 1));
+#else
     return popcount_tbl[popcount_masks[n].lo_mask & (value & 0xFFFF)]
         + popcount_tbl[popcount_masks[n].hi_mask & ((value >> 16) & 0xFFFF)];
+#endif
 }
 
 /**
