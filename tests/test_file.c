@@ -420,6 +420,32 @@ TEST(an_entry_already_read_from_an_archive_ignores_a_later_override)
     remove_fixtures();
 }
 
+TEST(an_archive_that_cannot_be_opened_anymore_has_no_files)
+{
+    // A card error, or no memory left: the archive is listed, but can't be
+    // read. This used to hand out a file without an archive behind it. Nor
+    // may the older copy in the directory stand in for it.
+    char buffer[64];
+    TigFile* stream;
+
+    write_fixtures();
+    tig_file_mkdir(DIR_PATH);
+    tig_file_mkdir(DIR_RULES);
+    CHECK(write_text(DIR_HELLO, "from the directory"));
+    CHECK(tig_file_repository_add(DIR_PATH));
+    CHECK(tig_file_repository_add(MOD_PATH));
+    CHECK(rename(MOD_PATH, MOD_PATH ".away") == 0);
+
+    stream = tig_file_fopen("rules\\hello.txt", "rb");
+    CHECK(stream == NULL);
+
+    CHECK(rename(MOD_PATH ".away", MOD_PATH) == 0);
+    CHECK_STR(read_path("rules\\hello.txt", buffer, sizeof(buffer)),
+        "from the mod archive");
+
+    remove_fixtures();
+}
+
 // `tig_file_exists` walks the list itself rather than sharing a code path with
 // `fopen`, so the two can disagree in principle. Pinned because a file the game
 // checks for and then cannot open, or the reverse, is a nasty class of bug.
@@ -1344,6 +1370,7 @@ void test_file_suite(void)
     RUN(a_directory_mounted_before_an_archive_loses_to_it);
     RUN(an_ignore_sidecar_falls_through_to_the_next_repository);
     RUN(an_entry_already_read_from_an_archive_ignores_a_later_override);
+    RUN(an_archive_that_cannot_be_opened_anymore_has_no_files);
     RUN(exists_agrees_with_fopen);
     RUN(a_listing_merges_every_repository);
     RUN(a_shared_name_appears_once_and_describes_the_copy_that_wins);

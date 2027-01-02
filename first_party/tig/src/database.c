@@ -496,6 +496,10 @@ TigDatabaseFileHandle* tig_database_fopen_entry(TigDatabase* database, TigDataba
     TigDatabaseFileHandle* stream;
 
     stream = (TigDatabaseFileHandle*)MALLOC(sizeof(*stream));
+    if (stream == NULL) {
+        return NULL;
+    }
+
     if (!tig_database_fopen_internal(database, entry, mode, stream)) {
         FREE(stream);
         return NULL;
@@ -1012,6 +1016,7 @@ bool tig_database_fopen_internal(TigDatabase* database, TigDatabaseEntry* entry,
     }
 
     if (fseek(stream->underlying_stream, entry->offset, SEEK_SET) != 0) {
+        fclose(stream->underlying_stream);
         return false;
     }
 
@@ -1023,6 +1028,11 @@ bool tig_database_fopen_internal(TigDatabase* database, TigDatabaseEntry* entry,
 
     if ((entry->flags & TIG_DATABASE_ENTRY_COMPRESSED) != 0) {
         stream->decompression_context = (DecompressionContext*)MALLOC(sizeof(DecompressionContext));
+        if (stream->decompression_context == NULL) {
+            fclose(stream->underlying_stream);
+            return false;
+        }
+
         stream->decompression_context->zstrm.next_in = stream->decompression_context->buffer;
         stream->decompression_context->zstrm.avail_in = 0;
         stream->decompression_context->zstrm.zalloc = Z_NULL;

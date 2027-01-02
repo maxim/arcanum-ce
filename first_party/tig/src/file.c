@@ -1112,17 +1112,22 @@ bool tig_file_extract_native(const char* filename, char* path)
         } else if ((repo->type & TIG_FILE_REPOSITORY_DATABASE) != 0) {
             if ((ignored & TIG_FILE_IGNORE_DATABASE) == 0) {
                 if (tig_database_get_entry(repo->database, filename, &database_entry)) {
+                    in = tig_file_create();
+                    in->impl.database_file_stream = tig_database_fopen_entry(repo->database, database_entry, "rb");
+                    if (in->impl.database_file_stream == NULL) {
+                        tig_file_fclose(in);
+                        return false;
+                    }
+                    in->flags |= TIG_FILE_DATABASE;
+
                     compat_splitpath(path, NULL, tmp, NULL, NULL);
                     tig_file_mkdir_ex_native(tmp);
 
                     out = tig_file_fopen_native(path, "wb");
                     if (out == NULL) {
+                        tig_file_fclose(in);
                         return false;
                     }
-
-                    in = tig_file_create();
-                    in->impl.database_file_stream = tig_database_fopen_entry(repo->database, database_entry, "rb");
-                    in->flags |= TIG_FILE_DATABASE;
 
                     if (!tig_file_copy_internal(out, in)) {
                         tig_file_fclose(out);
@@ -2178,7 +2183,15 @@ int tig_file_open_internal_native(const char* path, const char* mode, TigFile* s
                 if ((stream->flags & TIG_FILE_PLAIN) == 0) {
                     database_entry->flags &= ~(TIG_DATABASE_ENTRY_0x100 | TIG_DATABASE_ENTRY_0x200);
                     stream->impl.database_file_stream = tig_database_fopen_entry(repo->database, database_entry, mode);
-                    stream->flags |= TIG_FILE_DATABASE;
+                    // CE: the original takes this for open either way
+                    // (0x530E37), and the first read of an archive that can't
+                    // be opened was a crash instead of a missing file. Don't
+                    // look further: another copy could be an older version.
+                    if (stream->impl.database_file_stream != NULL) {
+                        stream->flags |= TIG_FILE_DATABASE;
+                    } else if (mode[0] != 'w') {
+                        return 0;
+                    }
                 }
                 break;
             }
