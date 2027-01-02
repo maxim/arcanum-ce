@@ -1126,6 +1126,32 @@ bool anim_interrupt_timeevent_match(TimeEvent* timeevent)
     return timeevent->params[0].integer_value == anim_interrupt_match_slot;
 }
 
+// Saves made with the switch off can still name a slot that was freed and
+// reused. Check what magictech_invocation_process recorded before releasing
+// it. The parent is the actor even when the spell came from an item.
+static bool anim_owns_pending_cast(const AnimGoalData* goal, int id)
+{
+    if (id < 0 || id >= MAGICTECH_RUN_INFO_COUNT || magictech_run_info == NULL) {
+        return false;
+    }
+
+    const MagicTechRunInfo* run = &magictech_run_info[id];
+    if (run->id != id || run->action != MAGICTECH_ACTION_BEGIN
+        || (run->flags & MAGICTECH_RUN_ACTIVE) == 0
+        || (run->flags & (MAGICTECH_RUN_0x04 | MAGICTECH_RUN_CE_PREPAID)) != 0
+        || run->parent_obj.obj == OBJ_HANDLE_NULL
+        || run->parent_obj.obj != goal->params[AGDATA_SELF_OBJ].obj
+        || run->target_obj.obj != goal->params[AGDATA_TARGET_OBJ].obj) {
+        return false;
+    }
+
+    // An object that failed to resolve on load isn't a tile target.
+    return run->target_obj.obj != OBJ_HANDLE_NULL
+        || (run->target_obj.field_8.objid.type == OID_TYPE_NULL
+            && goal->field_B0[AGDATA_TARGET_OBJ].objid.type == OID_TYPE_NULL
+            && run->target_obj.loc == goal->params[AGDATA_TARGET_TILE].loc);
+}
+
 // CE (`interrupted casts end`, quirk 68): the throw-spell goals release their
 // spell's run only on their own failure step (`anim_cleanup_spell`); their
 // cancel entry, the one an interrupt runs, restores the stand animation and
@@ -1163,6 +1189,11 @@ void anim_interrupted_cast_end(AnimRunInfo* run_info, int goal)
     // queued below it by anim_subgoal_add_func hasn't started yet.
     if ((run_info->flags & 0x08) != 0
         && run_info->goals[run_info->current_goal].params[AGDATA_SPELL_DATA].data == spell) {
+        return;
+    }
+
+    if (!anim_owns_pending_cast(&run_info->goals[goal], spell)) {
+        run_info->goals[goal].params[AGDATA_SPELL_DATA].data = -1;
         return;
     }
 

@@ -346,6 +346,8 @@ static_assert(sizeof(MagicTechSummonInfo) == 0xD0, "wrong size");
 #endif
 
 extern MagicTechInfo* magictech_spells;
+
+#define MAGICTECH_RUN_INFO_COUNT 512
 extern MagicTechRunInfo* magictech_run_info;
 
 bool magictech_init(GameInitInfo* init_info);

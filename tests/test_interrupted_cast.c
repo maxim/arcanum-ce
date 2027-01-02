@@ -15,6 +15,7 @@
 #include "game/anim_private.h"
 #include "game/feature.h"
 #include "game/gamelib.h"
+#include "game/magictech.h"
 #include "game/settings.h"
 #include "test_harness.h"
 
@@ -51,9 +52,12 @@ void __wrap_magictech_missile_cancelled(int mt_id)
 }
 
 static AnimRunInfo cast_run;
+static MagicTechRunInfo cast_pool[9];
 
 static bool cancel_goal(int index, bool on)
 {
+    MagicTechRunInfo* saved = magictech_run_info;
+    magictech_run_info = cast_pool;
     settings_init(&settings, "unused");
     feature_init();
     release_armed = true;
@@ -64,7 +68,21 @@ static bool cancel_goal(int index, bool on)
     anim_interrupted_cast_end(&cast_run, index);
     release_armed = false;
     settings_exit(&settings);
+    magictech_run_info = saved;
     return released_count > 0;
+}
+
+static void pending_cast(int goal, int id)
+{
+    cast_run.goals[goal].params[AGDATA_SPELL_DATA].data = id;
+    cast_run.goals[goal].params[AGDATA_SELF_OBJ].obj = 123;
+    cast_run.goals[goal].params[AGDATA_TARGET_OBJ].obj = 456;
+    memset(&cast_pool[id], 0, sizeof(cast_pool[id]));
+    cast_pool[id].id = id;
+    cast_pool[id].flags = MAGICTECH_RUN_ACTIVE;
+    cast_pool[id].action = MAGICTECH_ACTION_BEGIN;
+    cast_pool[id].parent_obj.obj = 123;
+    cast_pool[id].target_obj.obj = 456;
 }
 
 static bool interrupt(int goal, unsigned int extra_flags, bool on)
@@ -75,26 +93,72 @@ static bool interrupt(int goal, unsigned int extra_flags, bool on)
     cast_run.goals[0].type = AG_ANIMATE;
     cast_run.goals[0].params[AGDATA_SPELL_DATA].data = 7;
     cast_run.goals[1].type = goal;
-    cast_run.goals[1].params[AGDATA_SPELL_DATA].data = 7;
+    pending_cast(1, 7);
     return cancel_goal(1, on);
 }
 
-TEST(a_paid_cast_does_not_protect_the_spell_queued_behind_it)
+static void queued_cast(void)
 {
     // The waiting goal goes at the bottom of the stack.
     memset(&cast_run, 0, sizeof(cast_run));
     cast_run.flags = 0x01 | 0x08;
     cast_run.current_goal = 1;
     cast_run.goals[0].type = AG_THROW_SPELL;
-    cast_run.goals[0].params[AGDATA_SPELL_DATA].data = 8;
+    pending_cast(0, 8);
     cast_run.goals[1].type = AG_ATTEMPT_SPELL;
-    cast_run.goals[1].params[AGDATA_SPELL_DATA].data = 7;
+    pending_cast(1, 7);
+}
 
+TEST(a_paid_cast_does_not_protect_the_spell_queued_behind_it)
+{
+    queued_cast();
     CHECK(!cancel_goal(0, false));
     CHECK(cancel_goal(0, true));
     CHECK_INT(released_id, 8);
     CHECK_INT((int)released_flags, 0);
     CHECK_INT(cast_run.goals[1].params[AGDATA_SPELL_DATA].data, 7);
+}
+
+static void check_stale_queue(void)
+{
+    CHECK(!cancel_goal(0, true));
+    CHECK_INT(cast_run.goals[0].params[AGDATA_SPELL_DATA].data, -1);
+    CHECK_INT(cast_run.goals[1].params[AGDATA_SPELL_DATA].data, 7);
+}
+
+TEST(an_old_queue_must_not_release_a_reused_or_paid_run)
+{
+    // The old save contains the queue's slot number but a different run.
+    queued_cast();
+    CHECK(!cancel_goal(0, false));
+    cast_pool[8].parent_obj.obj++;
+    check_stale_queue();
+
+    queued_cast();
+    cast_pool[8].target_obj.obj++;
+    check_stale_queue();
+
+    queued_cast();
+    cast_run.goals[0].params[AGDATA_TARGET_OBJ].obj = OBJ_HANDLE_NULL;
+    cast_pool[8].target_obj.obj = OBJ_HANDLE_NULL;
+    cast_pool[8].target_obj.loc = 1;
+    check_stale_queue();
+
+    queued_cast();
+    cast_pool[8].action = MAGICTECH_ACTION_MAINTAIN;
+    check_stale_queue();
+
+    queued_cast();
+    cast_pool[8].flags |= MAGICTECH_RUN_0x04;
+    check_stale_queue();
+
+    queued_cast();
+    cast_pool[8].flags |= MAGICTECH_RUN_CE_PREPAID;
+    check_stale_queue();
+
+    queued_cast();
+    cast_run.goals[0].params[AGDATA_SPELL_DATA].data = MAGICTECH_RUN_INFO_COUNT;
+    check_stale_queue();
 }
 
 TEST(an_interrupted_throw_spell_keeps_its_run_stock_and_releases_it_under_the_switch)
@@ -250,4 +314,5 @@ void test_interrupted_cast_suite(void)
     RUN(an_interrupted_throw_spell_keeps_its_run_stock_and_releases_it_under_the_switch);
     RUN(a_begun_spell_and_an_attempt_are_left_to_their_own_cleanup);
     RUN(a_paid_cast_does_not_protect_the_spell_queued_behind_it);
+    RUN(an_old_queue_must_not_release_a_reused_or_paid_run);
 }
