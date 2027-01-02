@@ -18,6 +18,7 @@
 #include "game/object.h"
 #include "game/player.h"
 #include "game/rt_budget.h"
+#include "game/script.h"
 #include "game/sector.h"
 #include "game/skill.h"
 #include "game/spell.h"
@@ -535,6 +536,34 @@ int stat_level_get(int64_t obj, int stat)
     return value;
 }
 
+// UAP's Shadow Shield promises half the wearer's evil alignment. Its script
+// (30304) works that out and then halves it, because the original counts it
+// twice. Returns the missing half.
+static int stat_shadow_shield_ac(int64_t obj)
+{
+    int64_t shield_obj = item_wield_get(obj, ITEM_INV_LOC_SHIELD);
+    if (shield_obj == OBJ_HANDLE_NULL) {
+        return 0;
+    }
+
+    Script script;
+    obj_arrayfield_script_get(shield_obj, OBJ_F_SCRIPTS_IDX, SAP_WIELD_ON, &script);
+    if (script.num != 30304) {
+        return 0;
+    }
+
+    // For the good it adds nothing, but keeps the count from before.
+    if (stat_level_get(obj, STAT_ALIGNMENT) >= 0) {
+        return 0;
+    }
+
+    // It counts the effects that it adds, so that it can take them off.
+    int added = script_local_counter_get(shield_obj, SAP_WIELD_ON, 0);
+    int active = effect_count_effects_of_type(obj, 63); // Shield of Protection
+
+    return added < active ? added : active;
+}
+
 /**
  * Retrieves the base stat value for a critter.
  *
@@ -580,6 +609,9 @@ int stat_base_get(int64_t obj, int stat)
             break;
         case STAT_AC_ADJUSTMENT:
             value = stat_level_get(obj, STAT_DEXTERITY) - 10;
+            if (feature_enabled(FEATURE_ARMOR_CLASS_ONCE)) {
+                value += stat_shadow_shield_ac(obj);
+            }
             break;
         case STAT_SPEED:
             value = stat_level_get(obj, STAT_DEXTERITY);

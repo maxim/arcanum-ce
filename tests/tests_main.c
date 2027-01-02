@@ -109,6 +109,7 @@ void test_feature_suite(void);
 void test_obj_id_suite(void);
 void test_reaction_suite(void);
 void test_effect_parse_suite(void);
+void test_armor_class_suite(void);
 #if ARCANUM_TESTS_GNU_LINK
 void test_blackroot_suite(void);
 void test_thorvald_suite(void);
@@ -254,6 +255,7 @@ int main(void)
     test_obj_id_suite();
     test_reaction_suite();
     test_effect_parse_suite();
+    test_armor_class_suite();
 #if ARCANUM_TESTS_GNU_LINK
     test_blackroot_suite();
     test_thorvald_suite();

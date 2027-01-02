@@ -431,4 +431,9 @@ FEATURE(QUEST_HANDOVERS, "quest handovers", false)
 // never sell. Hold both sides to the deal. Same file.
 FEATURE(AGREED_PRICES, "agreed prices", false)
 
+// Magic that changes armor class counts twice: the Sword of Defense promises
+// 15 and gives 30. Count it once, as its script and text do, and as every
+// other number that magic changes. That goes for enemies and for curses too.
+FEATURE(ARMOR_CLASS_ONCE, "armor class once", false)
+
 // clang-format on

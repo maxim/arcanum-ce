@@ -1853,8 +1853,16 @@ int object_get_ac(int64_t obj, bool a2)
             }
         }
 
-        ac = effect_adjust_stat_level(obj, STAT_AC_ADJUSTMENT, ac);
-        ac += stat_level_get(obj, STAT_AC_ADJUSTMENT);
+        // CE: the original's bonus from dexterity already includes the effects
+        // (0x43D90E), so each of them counts twice. All other numbers that
+        // effects change take them once.
+        if (feature_enabled(FEATURE_ARMOR_CLASS_ONCE)) {
+            ac += stat_base_get(obj, STAT_AC_ADJUSTMENT);
+            ac = effect_adjust_stat_level(obj, STAT_AC_ADJUSTMENT, ac);
+        } else {
+            ac = effect_adjust_stat_level(obj, STAT_AC_ADJUSTMENT, ac);
+            ac += stat_level_get(obj, STAT_AC_ADJUSTMENT);
+        }
     } else if (obj_type == OBJ_TYPE_ARMOR) {
         ac += item_armor_ac_adj(obj, OBJ_HANDLE_NULL, a2);
     }

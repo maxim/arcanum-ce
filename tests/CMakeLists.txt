@@ -104,6 +104,7 @@ add_executable(arcanum-tests
     "test_obj_id.c"
     "test_reaction.c"
     "test_effect_parse.c"
+    "test_armor_class.c"
     "test_rules_fixes.c"
     "test_compat.c"
     "test_magitech.c"
